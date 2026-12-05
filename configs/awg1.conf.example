@@ -1,0 +1,13 @@
+# Upstream AmneziaWG hop template (managed automatically via Web UI vpn:// import).
+[Interface]
+PrivateKey = REPLACE_WITH_PRIVATE_KEY
+Address = 10.8.2.2/32
+MTU = 1280
+Table = off
+
+[Peer]
+PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
+PresharedKey = REPLACE_IF_PRESENT
+Endpoint = S2_PUBLIC_IP:S2_UDP_PORT
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25

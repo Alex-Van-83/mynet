@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "system": {
+    "container_name": "auto",
+    "awg0_if": "awg0",
+    "client_subnet": "10.8.1.0/24",
+    "ui_port": 8080,
+    "timezone": "Europe/Moscow",
+    "auto_reapply_watcher": true,
+    "health_check_interval_sec": 20,
+    "handshake_max_age_sec": 180,
+    "dns_intercept": true,
+    "dns_upstreams": ["1.1.1.1", "8.8.8.8"],
+    "ru_zone_url": "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone",
+    "ru_zone_fallback_url": "https://raw.githubusercontent.com/bivlked/amneziawg-installer/v5.25.0/cascade/ru.zone",
+    "youtube_zone_url": "",
+    "metrics_retention_days": 30
+  },
+  "auth": {
+    "username": "admin",
+    "password_hash": "",
+    "salt": "",
+    "iterations": 200000
+  },
+  "tunnels": [
+    {
+      "id": "main",
+      "name": "Основной зарубежный выход (Server2)",
+      "enabled": true,
+      "mode": "weighted",
+      "is_default": true,
+      "nodes": [
+        {
+          "id": "s2_primary",
+          "name": "Server2-NL",
+          "interface": "awg1",
+          "endpoint_ip": "CHANGE_ME",
+          "endpoint_port": 51820,
+          "address": "10.8.2.2/32",
+          "conf_path": "configs/upstreams/s2_primary.conf",
+          "weight": 70,
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "youtube",
+      "name": "Туннель YouTube (Server3)",
+      "enabled": false,
+      "mode": "failover",
+      "is_default": false,
+      "nodes": []
+    }
+  ],
+  "domain_groups": [
+    {
+      "id": "youtube",
+      "name": "YouTube и Google Video",
+      "enabled": true,
+      "priority": 10,
+      "action": "tunnel:youtube",
+      "domains": [
+        "youtube.com",
+        "googlevideo.com",
+        "ytimg.com",
+        "youtu.be",
+        "ggpht.com",
+        "youtubei.googleapis.com"
+      ],
+      "cidrs": [],
+      "zone_file": "data/youtube.zone.fallback",
+      "zone_url": ""
+    }
+  ],
+  "clients": {
+    "EXAMPLE_PUBLIC_KEY_BASE64=": {
+      "public_key": "EXAMPLE_PUBLIC_KEY_BASE64=",
+      "ip": "10.8.1.2",
+      "name": "Мой ноутбук",
+      "amnezia_name": "MacBook",
+      "note": "Основное рабочее устройство",
+      "restrictions": {
+        "paused": false,
+        "default_route": "inherit",
+        "blocked_groups": [],
+        "group_routes": {},
+        "rate_limit": {
+          "download_mbps": 0,
+          "upload_mbps": 0
+        },
+        "quota": {
+          "limit_gb": 0,
+          "period": "monthly",
+          "action": "block"
+        },
+        "schedule": {
+          "enabled": false,
+          "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+          "start": "00:00",
+          "end": "23:59"
+        }
+      }
+    }
+  }
+}

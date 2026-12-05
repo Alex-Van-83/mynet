@@ -1,0 +1,414 @@
+"""Docker CLI interaction, Amnezia container discovery, peer reading, and action logging."""
+from __future__ import annotations
+
+import collections
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+AWG0_CONF_CANDIDATES = (
+    "/opt/amnezia/awg/awg0.conf",
+    "/opt/amnezia/amnezia-awg/awg0.conf",
+    "/etc/amnezia/amneziawg/awg0.conf",
+)
+
+CLIENTS_TABLE_CANDIDATES = (
+    "/opt/amnezia/awg/clientsTable",
+    "/opt/amnezia/amnezia-awg/clientsTable",
+)
+
+
+class EventLogger:
+    """Thread-safe ringbuffer of system, watcher, failover, and apply events."""
+
+    def __init__(self, max_entries: int = 400) -> None:
+        self._lock = threading.Lock()
+        self._entries: collections.deque[dict[str, Any]] = collections.deque(maxlen=max_entries)
+        self._seq = 0
+
+    def log(self, level: str, source: str, message: str, details: str = "") -> dict[str, Any]:
+        entry = {
+            "ts": int(time.time()),
+            "time_iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "level": level.upper(),
+            "source": source,
+            "message": message,
+            "details": details[-12000:] if details else "",
+        }
+        with self._lock:
+            self._seq += 1
+            entry["id"] = self._seq
+            self._entries.append(entry)
+        print(f"[{entry['time_iso']}] [{entry['level']}] [{source}] {message}", flush=True)
+        return entry
+
+    def list_entries(self, limit: int = 150) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._entries)
+        return list(reversed(items[-limit:]))
+
+
+class DockerController:
+    """Interacts with the AmneziaWG container via /var/run/docker.sock using docker CLI."""
+
+    def __init__(self, root_dir: Path, logger: EventLogger) -> None:
+        self.root_dir = root_dir
+        self.logger = logger
+        self._apply_lock = threading.RLock()
+
+    @property
+    def apply_lock(self) -> threading.RLock:
+        return self._apply_lock
+
+    @staticmethod
+    def run_cmd(
+        args: list[str],
+        timeout: int = 30,
+        input_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        merged_env = os.environ.copy()
+        if env:
+            merged_env.update(env)
+        return subprocess.run(
+            args,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env=merged_env,
+            check=False,
+        )
+
+    def docker_available(self) -> bool:
+        try:
+            res = self.run_cmd(["docker", "version", "--format", "{{.Server.Version}}"], timeout=5)
+            return res.returncode == 0 and bool(res.stdout.strip())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def find_amnezia_container(self, preferred: str = "auto") -> dict[str, Any] | None:
+        """Locate running AmneziaWG container and return basic inspect info."""
+        try:
+            res = self.run_cmd(
+                ["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"],
+                timeout=8,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+
+        rows: list[dict[str, str]] = []
+        for line in res.stdout.strip().splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                rows.append(
+                    {
+                        "id": parts[0].strip(),
+                        "name": parts[1].strip(),
+                        "image": parts[2].strip() if len(parts) > 2 else "",
+                        "status": parts[3].strip() if len(parts) > 3 else "",
+                    }
+                )
+
+        self_name = os.environ.get("SELF_CONTAINER_NAME", "mynet-ui")
+        candidates = [r for r in rows if r["name"] != self_name and "mynet" not in r["name"]]
+        if not candidates:
+            return None
+
+        chosen = None
+        if preferred and preferred != "auto":
+            chosen = next((r for r in candidates if r["name"] == preferred), None)
+
+        if not chosen:
+            for pattern in (r"^amnezia-awg2$", r"^amnezia-awg$", r"^amnezia-awg", r"(amnezia.*awg|awg)"):
+                chosen = next((r for r in candidates if re.search(pattern, r["name"])), None)
+                if chosen:
+                    break
+
+        if not chosen:
+            return None
+
+        insp = self.inspect_container(chosen["name"])
+        if insp:
+            chosen["full_id"] = insp.get("Id", chosen["id"])
+            chosen["network_mode"] = insp.get("HostConfig", {}).get("NetworkMode", "")
+            chosen["networks"] = insp.get("NetworkSettings", {}).get("Networks", {})
+        return chosen
+
+    def inspect_container(self, name_or_id: str) -> dict[str, Any] | None:
+        res = self.run_cmd(["docker", "inspect", name_or_id], timeout=8)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            arr = json.loads(res.stdout)
+            return arr[0] if isinstance(arr, list) and arr else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def exec_in(
+        self,
+        container: str,
+        shell_cmd: str,
+        timeout: int = 30,
+        input_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = ["docker", "exec"]
+        if input_text is not None:
+            cmd.append("-i")
+        if env:
+            for k, v in env.items():
+                cmd.extend(["-e", f"{k}={v}"])
+        cmd.extend([container, "sh", "-c", shell_cmd])
+        return self.run_cmd(cmd, timeout=timeout, input_text=input_text)
+
+    def copy_to(self, container: str, src: Path, dst_in_container: str) -> subprocess.CompletedProcess[str]:
+        return self.run_cmd(["docker", "cp", str(src), f"{container}:{dst_in_container}"], timeout=20)
+
+    def discover_awg0_network(self, container: str, awg0_if: str = "awg0") -> dict[str, str]:
+        """Discover awg0 gateway IP (e.g. 10.8.1.1) and client subnet (e.g. 10.8.1.0/24)."""
+        # Try reading from awg0.conf first, then fallback to live `ip -4 addr show awg0`
+        script = (
+            "for p in /opt/amnezia/awg/awg0.conf /opt/amnezia/amnezia-awg/awg0.conf /etc/amnezia/amneziawg/awg0.conf; do "
+            "  if [ -f \"$p\" ]; then grep -E '^[[:space:]]*Address[[:space:]]*=' \"$p\" | head -1; exit 0; fi; "
+            "done; "
+            f"ip -4 -o addr show dev '{awg0_if}' 2>/dev/null | awk '{{print \"Address = \"$4}}' | head -1"
+        )
+        res = self.exec_in(container, script, timeout=8)
+        line = res.stdout.strip()
+        if "=" in line:
+            cidr_raw = line.split("=", 1)[1].split(",", 1)[0].strip()
+            try:
+                iface = ipaddress.ip_interface(cidr_raw)
+                if iface.version == 4:
+                    return {
+                        "gateway_ip": str(iface.ip),
+                        "client_subnet": str(iface.network),
+                    }
+            except ValueError:
+                pass
+        return {"gateway_ip": "10.8.1.1", "client_subnet": "10.8.1.0/24"}
+
+    def find_self_container(self) -> dict[str, Any] | None:
+        """Identify our own sidecar container if running inside Docker."""
+        candidates = [
+            os.environ.get("SELF_CONTAINER_NAME", ""),
+            socket.gethostname(),
+            "mynet-ui",
+        ]
+        for cand in candidates:
+            cand = cand.strip()
+            if not cand:
+                continue
+            insp = self.inspect_container(cand)
+            if insp and insp.get("State", {}).get("Running"):
+                return insp
+        return None
+
+    def ensure_shared_network_with_amnezia(self, amnezia_info: dict[str, Any]) -> tuple[str | None, str | None]:
+        """Ensure mynet-ui container shares a Docker bridge with amnezia-awg* and return (ui_ip, amnezia_dns_ip)."""
+        amz_nets: dict[str, Any] = amnezia_info.get("networks") or {}
+        amz_dns_ip: str | None = None
+
+        # Check if amnezia-dns exists on the host
+        dns_insp = self.inspect_container("amnezia-dns")
+        if dns_insp and dns_insp.get("State", {}).get("Running"):
+            for net_obj in (dns_insp.get("NetworkSettings", {}).get("Networks") or {}).values():
+                if net_obj.get("IPAddress"):
+                    amz_dns_ip = net_obj["IPAddress"]
+                    break
+
+        if amnezia_info.get("network_mode") == "host":
+            return "127.0.0.1", amz_dns_ip
+
+        self_insp = self.find_self_container()
+        if not self_insp:
+            # Running directly on host outside Docker (e.g., dev/testing mode)
+            for net_obj in amz_nets.values():
+                gw = net_obj.get("Gateway")
+                if gw:
+                    return gw, amz_dns_ip
+            return None, amz_dns_ip
+
+        self_id = self_insp.get("Id", "")
+        self_nets: dict[str, Any] = self_insp.get("NetworkSettings", {}).get("Networks") or {}
+
+        # Prefer non-default user-defined network (e.g. amnezia-dns-net) if present, else bridge
+        ordered_net_names = sorted(amz_nets.keys(), key=lambda n: (n == "bridge", n))
+        for net_name in ordered_net_names:
+            if net_name in ("host", "none"):
+                continue
+            if net_name not in self_nets or not self_nets[net_name].get("IPAddress"):
+                self.run_cmd(["docker", "network", "connect", net_name, self_id], timeout=10)
+                refreshed = self.inspect_container(self_id)
+                if refreshed:
+                    self_nets = refreshed.get("NetworkSettings", {}).get("Networks") or {}
+            ui_ip = (self_nets.get(net_name) or {}).get("IPAddress")
+            if ui_ip:
+                return ui_ip, amz_dns_ip
+
+        return None, amz_dns_ip
+
+    def read_awg_dump_and_clients(self, container: str, awg0_if: str = "awg0") -> dict[str, Any]:
+        """Single fast exec inside Amnezia container to fetch awg show all dump, clientsTable, ipsets, and rule counters."""
+        probe_script = r"""
+echo "===AWG_DUMP==="
+awg show all dump 2>/dev/null || wg show all dump 2>/dev/null || true
+echo "===CLIENTS_TABLE==="
+for f in /opt/amnezia/awg/clientsTable /opt/amnezia/amnezia-awg/clientsTable; do
+  if [ -f "$f" ]; then cat "$f"; break; fi
+done
+echo ""
+echo "===AWG0_CONF_PEERS==="
+for f in /opt/amnezia/awg/awg0.conf /opt/amnezia/amnezia-awg/awg0.conf /etc/amnezia/amneziawg/awg0.conf; do
+  if [ -f "$f" ]; then
+    grep -E '^[[:space:]]*(PublicKey|AllowedIPs|#)' "$f" || true
+    break
+  fi
+done
+echo "===IPSETS==="
+ipset list -t 2>/dev/null || true
+echo "===MANGLE_COUNTERS==="
+iptables -t mangle -L MYNET_MANGLE -n -v -x 2>/dev/null || iptables -t mangle -L PREROUTING -n -v -x 2>/dev/null || true
+"""
+        res = self.exec_in(container, probe_script, timeout=10)
+        if res.returncode != 0 and not res.stdout:
+            return {"interfaces": {}, "peers": [], "ipsets": {}, "mangle_rules": []}
+
+        sections: dict[str, str] = {}
+        current = ""
+        buf: list[str] = []
+        for line in res.stdout.splitlines():
+            if line.startswith("===") and line.endswith("==="):
+                if current:
+                    sections[current] = "\n".join(buf)
+                current = line.strip("=")
+                buf = []
+            else:
+                buf.append(line)
+        if current:
+            sections[current] = "\n".join(buf)
+
+        # Parse clientsTable JSON for friendly names set in Amnezia app
+        amz_names: dict[str, str] = {}
+        ct_raw = sections.get("CLIENTS_TABLE", "").strip()
+        if ct_raw.startswith("["):
+            try:
+                ct_arr = json.loads(ct_raw)
+                for item in ct_arr:
+                    if isinstance(item, dict):
+                        cid = str(item.get("clientId") or "").strip()
+                        ud = item.get("userData") or {}
+                        cname = str(ud.get("clientName") or item.get("clientName") or "").strip()
+                        if cid and cname:
+                            amz_names[cid] = cname
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Parse awg0.conf peers in case a configured peer has not appeared in dump yet
+        conf_ips: dict[str, str] = {}
+        last_pk = ""
+        for line in sections.get("AWG0_CONF_PEERS", "").splitlines():
+            s = line.strip()
+            m_pk = re.match(r"(?i)^PublicKey\s*=\s*(\S+)", s)
+            if m_pk:
+                last_pk = m_pk.group(1).strip()
+                continue
+            m_ip = re.match(r"(?i)^AllowedIPs\s*=\s*([^\s,]+)", s)
+            if m_ip and last_pk:
+                conf_ips[last_pk] = m_ip.group(1).split("/", 1)[0].strip()
+
+        interfaces: dict[str, dict[str, Any]] = {}
+        client_peers: dict[str, dict[str, Any]] = {}
+
+        for line in sections.get("AWG_DUMP", "").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 5:
+                # Interface line: ifname, private_key, public_key, listen_port, fwmark
+                ifname = parts[0]
+                interfaces[ifname] = {
+                    "interface": ifname,
+                    "public_key": parts[2],
+                    "listen_port": int(parts[3] or 0),
+                    "peers": [],
+                }
+            elif len(parts) >= 9:
+                # Peer line: ifname, pubkey, psk, endpoint, allowed_ips, latest_handshake, rx, tx, keepalive
+                ifname = parts[0]
+                pubkey = parts[1]
+                endpoint = "" if parts[3] == "(none)" else parts[3]
+                allowed_ips = parts[4]
+                handshake = int(parts[5] or 0)
+                rx_bytes = int(parts[6] or 0)
+                tx_bytes = int(parts[7] or 0)
+                peer_obj = {
+                    "public_key": pubkey,
+                    "endpoint": endpoint,
+                    "allowed_ips": allowed_ips,
+                    "ip": allowed_ips.split(",", 1)[0].split("/", 1)[0].strip(),
+                    "latest_handshake": handshake,
+                    "rx_bytes": rx_bytes,
+                    "tx_bytes": tx_bytes,
+                    "amnezia_name": amz_names.get(pubkey, ""),
+                }
+                interfaces.setdefault(ifname, {"interface": ifname, "peers": []})["peers"].append(peer_obj)
+                if ifname == awg0_if:
+                    client_peers[pubkey] = peer_obj
+
+        for pk, ip_addr in conf_ips.items():
+            if pk not in client_peers:
+                client_peers[pk] = {
+                    "public_key": pk,
+                    "endpoint": "",
+                    "allowed_ips": f"{ip_addr}/32",
+                    "ip": ip_addr,
+                    "latest_handshake": 0,
+                    "rx_bytes": 0,
+                    "tx_bytes": 0,
+                    "amnezia_name": amz_names.get(pk, ""),
+                }
+
+        # Parse ipset headers
+        ipsets: dict[str, int] = {}
+        cur_set = ""
+        for line in sections.get("IPSETS", "").splitlines():
+            if line.startswith("Name:"):
+                cur_set = line.split(":", 1)[1].strip()
+            elif line.startswith("Number of entries:") and cur_set:
+                try:
+                    ipsets[cur_set] = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    ipsets[cur_set] = 0
+
+        # Parse mangle rules counters
+        mangle_rules: list[dict[str, Any]] = []
+        for line in sections.get("MANGLE_COUNTERS", "").splitlines():
+            s = line.strip()
+            if not s or s.startswith("Chain ") or s.startswith("pkts"):
+                continue
+            cols = s.split(None, 8)
+            if len(cols) >= 8 and cols[0].isdigit() and cols[1].isdigit():
+                mangle_rules.append(
+                    {
+                        "pkts": int(cols[0]),
+                        "bytes": int(cols[1]),
+                        "target": cols[2],
+                        "extra": cols[8] if len(cols) > 8 else "",
+                    }
+                )
+
+        return {
+            "interfaces": interfaces,
+            "peers": list(client_peers.values()),
+            "ipsets": ipsets,
+            "mangle_rules": mangle_rules,
+        }

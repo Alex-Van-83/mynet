@@ -1,0 +1,33 @@
+# Runtime secrets & generated configs (NEVER commit to public repo!)
+cascade.env
+.env
+.ui_secret
+.admin_initial_password
+configs/settings.json
+configs/settings.json.bak*
+configs/*.conf
+configs/upstreams/
+
+# Runtime zone downloads & SQLite metrics database
+data/ru.zone
+data/ru.zone.tmp
+data/youtube.zone
+data/youtube.zone.tmp
+data/dg_*.zone
+data/metrics.db
+data/metrics.db-shm
+data/metrics.db-wal
+data/runtime_plan.sh
+
+# Share / key files
+*.vpn
+*share*.txt
+_vpn_tmp.txt
+*.tmp
+*.tgz
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

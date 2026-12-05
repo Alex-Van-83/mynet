@@ -1,0 +1,339 @@
+"""End-to-end and unit tests for MyNet Web UI (pure Python unittest, zero external deps)."""
+from __future__ import annotations
+
+import http.cookiejar
+import json
+import os
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from webui.app import AppContext, make_handler
+from webui.auth import AuthManager, hash_password, verify_password
+from webui.dns_snooper import DNSSnooperProxy, build_dns_a_query, parse_dns_response_ipv4
+from webui.docker_ctl import DockerController, EventLogger
+from webui.engine import CascadeEngine, is_within_schedule
+from webui.metrics import MetricsStore
+from webui.settings_store import SettingsStore, normalize_domain
+from webui.share_parser import encode_vpn_url, parse_share_metadata
+
+
+def _make_sample_vpn_share(ip: str = "198.51.100.10", port: int = 41234, desc: str = "EU Node") -> str:
+    conf = f"""[Interface]
+Address = 10.9.0.2/32
+DNS = 1.1.1.1
+PrivateKey = cHJpdktleVRlc3QxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=
+Jc = 4
+Jmin = 40
+Jmax = 70
+I1 = <b 0xdeadbeef>
+I2 =
+
+[Peer]
+PublicKey = cHViS2V5VGVzdDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=
+Endpoint = {ip}:{port}
+AllowedIPs = 0.0.0.0/0, ::/0
+"""
+    payload = {
+        "description": desc,
+        "defaultContainer": "amnezia-awg2",
+        "hostName": ip,
+        "containers": [
+            {
+                "container": "amnezia-awg2",
+                "awg": {
+                    "last_config": json.dumps({"config": conf, "hostName": ip, "port": port}),
+                },
+            }
+        ],
+    }
+    return encode_vpn_url(payload)
+
+
+class TestMyNetBackend(unittest.TestCase):
+    def test_auth_and_rate_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            am = AuthManager(Path(tmp))
+            h = hash_password("SecretPass123")
+            self.assertTrue(verify_password("SecretPass123", h))
+            self.assertFalse(verify_password("WrongPass", h))
+
+            tok = am.create_session_token("admin")
+            self.assertEqual(am.verify_session_token(tok), "admin")
+            csrf = am.csrf_token_for_session(tok)
+            self.assertTrue(am.verify_csrf(tok, csrf))
+            self.assertFalse(am.verify_csrf(tok, "bad"))
+
+            am.invalidate_all_sessions()
+            self.assertIsNone(am.verify_session_token(tok))
+
+            for _ in range(8):
+                am.record_failure("10.8.1.5")
+            allowed, retry = am.check_rate_limit("10.8.1.5")
+            self.assertFalse(allowed)
+            self.assertGreater(retry, 0)
+
+    def test_domain_normalization_and_dns_response_parser(self) -> None:
+        self.assertEqual(normalize_domain("https://*.YouTube.com/watch?v=1"), "youtube.com")
+        self.assertEqual(normalize_domain("пример.рф"), "xn--e1afmkfd.xn--p1ai")
+
+        # Craft DNS response for sub.googlevideo.com with pointer compression + two A records
+        query = build_dns_a_query("rr1.googlevideo.com", txid=0xABCD)
+        resp_hdr = struct.pack(">HHHHHH", 0xABCD, 0x8180, 1, 2, 0, 0)
+        question_part = query[12:]
+        ans1 = struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton("142.250.74.10")
+        ans2 = struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton("142.250.74.11")
+        qname, ips = parse_dns_response_ipv4(resp_hdr + question_part + ans1 + ans2)
+        self.assertEqual(qname, "rr1.googlevideo.com")
+        self.assertEqual(ips, ["142.250.74.10", "142.250.74.11"])
+
+        snooper = DNSSnooperProxy()
+        snooper.update_config(
+            [{"id": "youtube", "enabled": True, "domains": ["googlevideo.com", "youtube.com"]}],
+            ["1.1.1.1"],
+        )
+        self.assertEqual(snooper.match_groups("rr1.googlevideo.com"), ["youtube"])
+        self.assertEqual(snooper.match_groups("example.org"), [])
+
+    def test_settings_migration_multinode_and_client_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "configs").mkdir()
+            (root / "data").mkdir()
+            # Write legacy cascade.env + awg1.conf to verify automatic migration
+            (root / "cascade.env").write_text("CONTAINER_NAME=amnezia-awg2\nCLIENT_SUBNET=10.8.5.0/24\n", encoding="utf-8")
+            s2_meta = parse_share_metadata(_make_sample_vpn_share("198.51.100.21", 51820, "LegacyS2"))
+            (root / "configs" / "awg1.conf").write_text(s2_meta["conf"], encoding="utf-8")
+
+            store = SettingsStore(root)
+            gen_pw = store.ensure_initialized()
+            self.assertTrue(gen_pw and len(gen_pw) == 16)
+
+            cfg = store.get_raw()
+            self.assertEqual(cfg["system"]["client_subnet"], "10.8.5.0/24")
+            self.assertEqual(len(cfg["tunnels"][0]["nodes"]), 1)
+            self.assertEqual(cfg["tunnels"][0]["nodes"][0]["endpoint_ip"], "198.51.100.21")
+
+            # Add two more servers to the same tunnel for weighted load balancing
+            n2 = store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.22", 51821, "Node2"), weight=30)
+            n3 = store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.23", 51822, "Node3"), weight=20)
+            self.assertEqual(n2["interface"], "awg2")
+            self.assertEqual(n3["interface"], "awg3")
+
+            # Merge discovered Amnezia clients and verify user custom names are preserved
+            new_cnt, _ = store.merge_discovered_clients(
+                [{"public_key": "pk_alice=", "ip": "10.8.5.2/32", "amnezia_name": "iPhone"}]
+            )
+            self.assertEqual(new_cnt, 1)
+            raw2 = store.get_raw()
+            raw2["clients"]["pk_alice="]["name"] = "Телефон Алисы"
+            store.save(raw2)
+
+            new_cnt2, merged = store.merge_discovered_clients(
+                [{"public_key": "pk_alice=", "ip": "10.8.5.2/32", "amnezia_name": "iPhone-Renamed"}]
+            )
+            self.assertEqual(new_cnt2, 0)
+            self.assertEqual(merged["pk_alice="]["name"], "Телефон Алисы")
+
+    def test_metrics_counter_reset_and_engine_script_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SettingsStore(root)
+            store.ensure_initialized()
+            store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.11", 51820, "N1"), weight=50)
+            store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.12", 51820, "N2"), weight=30)
+            store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.13", 51820, "N3"), weight=20)
+
+            metrics = MetricsStore(root / "data" / "metrics.db")
+            # First baseline snapshot
+            metrics.record_snapshot(
+                peers=[{"public_key": "pk1=", "ip": "10.8.1.2", "rx_bytes": 1000, "tx_bytes": 2000, "latest_handshake": 100}],
+                nodes_state=[],
+            )
+            # Second snapshot (growth)
+            metrics._last_sample_ts -= 10.0
+            metrics.record_snapshot(
+                peers=[{"public_key": "pk1=", "ip": "10.8.1.2", "rx_bytes": 1500, "tx_bytes": 5000, "latest_handshake": 110}],
+                nodes_state=[],
+            )
+            # Third snapshot after Amnezia container recreate (counters reset back to 200 / 400!)
+            metrics._last_sample_ts -= 10.0
+            metrics.record_snapshot(
+                peers=[{"public_key": "pk1=", "ip": "10.8.1.2", "rx_bytes": 200, "tx_bytes": 400, "latest_handshake": 120}],
+                nodes_state=[],
+            )
+            live_c, _ = metrics.get_live_state()
+            # Expected cumulative download = 2000 + 3000 + 400 = 5400; upload = 1000 + 500 + 200 = 1700
+            self.assertEqual(live_c["pk1="]["download_bytes"], 5400)
+            self.assertEqual(live_c["pk1="]["upload_bytes"], 1700)
+
+            # Configure client restrictions (rate limit, blocked group, schedule) and verify generated shell script syntax
+            raw = store.get_raw()
+            raw["clients"]["pk1="] = {
+                "public_key": "pk1=",
+                "ip": "10.8.1.2",
+                "name": "Laptop",
+                "restrictions": {
+                    "paused": False,
+                    "default_route": "inherit",
+                    "blocked_groups": ["youtube"],
+                    "group_routes": {},
+                    "rate_limit": {"download_mbps": 25.0, "upload_mbps": 10.0},
+                    "quota": {"limit_gb": 50, "period": "monthly"},
+                    "schedule": {"enabled": True, "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:00", "end": "22:00"},
+                },
+            }
+            store.save(raw)
+
+            logger = EventLogger()
+            dctl = DockerController(root, logger)
+            snooper = DNSSnooperProxy()
+            eng = CascadeEngine(root, store, dctl, metrics, logger, snooper)
+
+            cfg = store.get_raw()
+            all_nodes = []
+            node_meta = {}
+            for idx, n in enumerate(cfg["tunnels"][0]["nodes"], start=1):
+                info = {
+                    **n,
+                    "table_id": 100 + idx,
+                    "fwmark": f"0x{0x100 + idx:x}",
+                    "fwmark_int": 0x100 + idx,
+                    "rule_prio": 10000 + idx,
+                }
+                all_nodes.append(info)
+                node_meta[n["id"]] = info
+
+            script = eng._generate_full_apply_script(
+                settings=cfg,
+                awg0="awg0",
+                subnet="10.8.1.0/24",
+                gw_ip="10.8.1.1",
+                ui_ip="172.29.172.10",
+                ui_port=8080,
+                intercept_dns=True,
+                all_nodes=all_nodes,
+                node_meta=node_meta,
+                client_states={"pk1=": {"blocked": False, "reasons": []}},
+                refresh_zones=True,
+            )
+            # Check conditional probabilities 50/100 = 0.500000 and 30/50 = 0.600000
+            self.assertIn("--probability 0.500000", script)
+            self.assertIn("--probability 0.600000", script)
+            self.assertIn("tc qdisc add dev awg0 root handle 1: htb", script)
+
+            # Validate POSIX sh syntax via `sh -n`
+            chk = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
+            self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
+            # Schedule overnight test (22:00 -> 07:00)
+            sch_night = {"enabled": True, "days": ["mon"], "start": "22:00", "end": "07:00"}
+            # 2026-12-07 is Monday; 23:00 UTC is Monday night -> True; Tuesday 03:00 UTC -> True (started Monday night!)
+            self.assertTrue(is_within_schedule(sch_night, "UTC", 1796684400))  # Mon 2026-12-07 23:00 UTC
+            self.assertTrue(is_within_schedule(sch_night, "UTC", 1796698800))  # Tue 2026-12-08 03:00 UTC
+            self.assertFalse(is_within_schedule(sch_night, "UTC", 1796644800))  # Mon 2026-12-07 12:00 UTC
+
+    def test_http_api_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.environ["UI_PASSWORD"] = "TestAdminPass99"
+            try:
+                ctx = AppContext(root)
+            finally:
+                os.environ.pop("UI_PASSWORD", None)
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctx))
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+            try:
+                # 1. Static HTML loads without auth
+                with opener.open(f"{base}/") as r:
+                    html = r.read().decode("utf-8")
+                    self.assertIn("MyNet Control", html)
+
+                # 2. Protected endpoint rejects unauthenticated call with 401
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    opener.open(f"{base}/api/settings")
+                self.assertEqual(cm.exception.code, 401)
+
+                # 3. Login succeeds and returns CSRF token + session cookie
+                req_login = urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=json.dumps({"username": "admin", "password": "TestAdminPass99"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req_login) as r:
+                    login_resp = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(login_resp["ok"])
+                csrf = login_resp["csrf_token"]
+
+                # 4. Write without CSRF header fails with 403
+                req_no_csrf = urllib.request.Request(
+                    f"{base}/api/tunnels/import-node",
+                    data=json.dumps({"tunnel_id": "main", "share": _make_sample_vpn_share()}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm2:
+                    opener.open(req_no_csrf)
+                self.assertEqual(cm2.exception.code, 403)
+
+                # 5. Import node WITH CSRF succeeds
+                req_imp = urllib.request.Request(
+                    f"{base}/api/tunnels/import-node",
+                    data=json.dumps(
+                        {
+                            "tunnel_id": "main",
+                            "share": _make_sample_vpn_share("203.0.113.55", 51820, "DE-Frankfurt"),
+                            "weight": 80,
+                            "apply": False,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+                    method="POST",
+                )
+                with opener.open(req_imp) as r:
+                    imp_resp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(imp_resp["node"]["endpoint_ip"], "203.0.113.55")
+
+                # 6. Dashboard & History endpoints return valid JSON
+                with opener.open(f"{base}/api/dashboard") as r:
+                    dash = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(dash["ok"])
+                self.assertEqual(len(dash["tunnels"][0]["nodes"]), 1)
+
+                with opener.open(f"{base}/api/metrics/history?range=1h") as r:
+                    hist = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(hist["ok"])
+                self.assertEqual(len(hist["history"]["timestamps"]), 60)
+
+                # 7. Zone editor write & read
+                req_zone = urllib.request.Request(
+                    f"{base}/api/zones/youtube.zone.fallback",
+                    data=json.dumps({"content": "# test\n142.250.0.0/15\n", "apply": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+                    method="PUT",
+                )
+                with opener.open(req_zone) as r:
+                    z_resp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(z_resp["entries"], 1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
