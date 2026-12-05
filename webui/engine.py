@@ -751,11 +751,20 @@ class CascadeEngine:
         if default_tun and pool_has_nodes.get(default_tun["id"]):
             lines.append(f"iptables -t mangle -A MYNET_MANGLE -j MYNET_P_{default_tun['id'][:18]}")
 
-        # Hook MYNET_MANGLE right after MYNET_UI_PRE (and remove any legacy inline cascade rules if present)
+        # Hook MYNET_MANGLE right after MYNET_UI_PRE (and clean up any legacy inline amnezia-cascad rules if upgrading live)
+        if all_nodes:
+            lines.extend(
+                [
+                    f"while iptables -t mangle -D PREROUTING -i {q_awg0} -s {q_sub} -j MARK --set-mark 0x1 2>/dev/null; do :; done",
+                    f"while iptables -t mangle -D PREROUTING -i {q_awg0} -s {q_sub} -m set --match-set youtube dst -j MARK --set-mark 0x2 2>/dev/null; do :; done",
+                    "ip rule del priority 10000 2>/dev/null || true",
+                    "ip rule del priority 9990 2>/dev/null || true",
+                ]
+            )
         lines.extend(
             [
                 f"while iptables -t mangle -D PREROUTING -i {q_awg0} -s {q_sub} -j MYNET_MANGLE 2>/dev/null; do :; done",
-                f"iptables -t mangle -A PREROUTING -i {q_awg0} -s {q_sub} -j MYNET_MANGLE",
+                f"if iptables -t mangle -C PREROUTING -j MYNET_UI_PRE 2>/dev/null; then iptables -t mangle -I PREROUTING 2 -i {q_awg0} -s {q_sub} -j MYNET_MANGLE; else iptables -t mangle -I PREROUTING 1 -i {q_awg0} -s {q_sub} -j MYNET_MANGLE; fi",
             ]
         )
 

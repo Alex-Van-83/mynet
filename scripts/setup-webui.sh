@@ -77,6 +77,22 @@ source "${ROOT_DIR}/scripts/s1-facts.sh"
 
 mkdir -p "${ROOT_DIR}/configs/upstreams" "${ROOT_DIR}/data"
 
+# Авто-импорт настроек хопов со старой установки /opt/amnezia-cascade, если она уже есть на сервере
+LEGACY_DIR="/opt/amnezia-cascade"
+if [ ! -f "${ROOT_DIR}/configs/settings.json" ] && [ -d "${LEGACY_DIR}" ] && [ "${ROOT_DIR}" != "${LEGACY_DIR}" ]; then
+  if [ -f "${LEGACY_DIR}/cascade.env" ] && [ ! -f "${ROOT_DIR}/cascade.env" ]; then
+    echo "=== Обнаружен существующий каскад в ${LEGACY_DIR} — перенос настроек хопов ==="
+    cp -a "${LEGACY_DIR}/cascade.env" "${ROOT_DIR}/cascade.env"
+    [ -f "${LEGACY_DIR}/configs/awg1.conf" ] && cp -a "${LEGACY_DIR}/configs/awg1.conf" "${ROOT_DIR}/configs/awg1.conf"
+    [ -f "${LEGACY_DIR}/configs/awg2.conf" ] && cp -a "${LEGACY_DIR}/configs/awg2.conf" "${ROOT_DIR}/configs/awg2.conf"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled amnezia-cascade.timer >/dev/null 2>&1; then
+    echo "Отключение старого таймера amnezia-cascade.timer (теперь за каскадом следит контейнер mynet-ui)..."
+    systemctl disable --now amnezia-cascade.timer >/dev/null 2>&1 || true
+    systemctl disable amnezia-cascade.service >/dev/null 2>&1 || true
+  fi
+fi
+
 echo "=== Сборка Docker-образа mynet-ui ==="
 docker build -t mynet-ui:latest "${ROOT_DIR}"
 
