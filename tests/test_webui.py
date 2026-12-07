@@ -18,7 +18,7 @@ from pathlib import Path
 from webui.app import AppContext, make_handler
 from webui.auth import AuthManager, hash_password, verify_password
 from webui.dns_snooper import DNSSnooperProxy, build_dns_a_query, parse_dns_response_ipv4
-from webui.docker_ctl import DockerController, EventLogger
+from webui.docker_ctl import DockerController, EventLogger, parse_awg_dump
 from webui.engine import CascadeEngine, is_within_schedule
 from webui.metrics import MetricsStore
 from webui.settings_store import SettingsStore, normalize_domain
@@ -239,6 +239,96 @@ class TestMyNetBackend(unittest.TestCase):
             self.assertTrue(is_within_schedule(sch_night, "UTC", 1796684400))  # Mon 2026-12-07 23:00 UTC
             self.assertTrue(is_within_schedule(sch_night, "UTC", 1796698800))  # Tue 2026-12-08 03:00 UTC
             self.assertFalse(is_within_schedule(sch_night, "UTC", 1796644800))  # Mon 2026-12-07 12:00 UTC
+
+    def test_parse_awg_dump_wg_awg1_awg2(self) -> None:
+        # 29-field AWG 2.0 interface header (matching real amnezia-awg2 output),
+        # 14-field AWG 1.0 upstream header, and 5-field standard WG header.
+        awg2_iface = "\t".join(
+            [
+                "awg0",
+                "SERVER_PRIV_KEY_DO_NOT_LEAK=",
+                "SERVER_PUB_KEY_AWG2=",
+                "39458",
+                "4",
+                "10",
+                "50",
+                "44",
+                "128",
+                "21",
+                "17",
+                "1701704121-1796680374",
+                "1910902649-1997096846",
+                "2127757092-2146490772",
+                "2146906118-2147381350",
+                "(null)",
+                "(null)",
+                "(null)",
+                "(null)",
+                "(null)",
+                "(none)",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                "off",
+                "off",
+                "off",
+            ]
+        )
+        peer_active = "\t".join(
+            ["awg0", "CLIENT_PK_1=", "PSK1=", "198.51.100.5:51088", "10.8.1.2/32", "1796650806", "27185576", "185090592", "off"]
+        )
+        peer_idle_v6_first = "\t".join(
+            ["awg0", "CLIENT_PK_2=", "(none)", "(none)", "fd00::3/128, 10.8.1.3/32", "0", "0", "0", "25"]
+        )
+        peer_no_ips = "\t".join(
+            ["awg0", "CLIENT_PK_3=", "(none)", "[2001:db8::1]:40000", "(none)", "1796650000", "100", "200", "off"]
+        )
+        awg1_iface = "\t".join(
+            ["awg1", "UP1_PRIV=", "UP1_PUB=", "51820", "4", "40", "70", "10", "20", "1", "2", "3", "4", "off"]
+        )
+        awg1_peer = "\t".join(
+            ["awg1", "UP1_REMOTE_PUB=", "(none)", "203.0.113.10:51820", "0.0.0.0/0, ::/0", "1796650900", "5000", "9000", "25"]
+        )
+        wg_iface = "\t".join(["wg2", "WG2_PRIV=", "WG2_PUB=", "51821", "0x102"])
+
+        raw_dump = "\n".join([awg2_iface, peer_active, peer_idle_v6_first, peer_no_ips, awg1_iface, awg1_peer, wg_iface])
+        interfaces, client_peers = parse_awg_dump(
+            raw_dump,
+            awg0_if="awg0",
+            amz_names={"CLIENT_PK_1=": "Alex Phone"},
+        )
+
+        # All 3 interfaces recognized with correct listen_port and public_key
+        self.assertEqual(set(interfaces.keys()), {"awg0", "awg1", "wg2"})
+        self.assertEqual(interfaces["awg0"]["public_key"], "SERVER_PUB_KEY_AWG2=")
+        self.assertEqual(interfaces["awg0"]["listen_port"], 39458)
+        self.assertEqual(interfaces["awg1"]["listen_port"], 51820)
+        self.assertEqual(interfaces["wg2"]["listen_port"], 51821)
+
+        # Interface private key must never appear as a peer
+        self.assertNotIn("SERVER_PRIV_KEY_DO_NOT_LEAK=", client_peers)
+        self.assertEqual(set(client_peers.keys()), {"CLIENT_PK_1=", "CLIENT_PK_2=", "CLIENT_PK_3="})
+        self.assertEqual(client_peers["CLIENT_PK_1="]["ip"], "10.8.1.2")
+        self.assertEqual(client_peers["CLIENT_PK_1="]["amnezia_name"], "Alex Phone")
+        self.assertEqual(client_peers["CLIENT_PK_2="]["ip"], "10.8.1.3")
+        self.assertEqual(client_peers["CLIENT_PK_2="]["endpoint"], "")
+        self.assertEqual(client_peers["CLIENT_PK_3="]["ip"], "")
+        self.assertEqual(client_peers["CLIENT_PK_3="]["endpoint"], "[2001:db8::1]:40000")
+        self.assertEqual(len(interfaces["awg1"]["peers"]), 1)
+
+        # Merging discovered AWG 2.0 clients into SettingsStore must succeed cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SettingsStore(Path(tmp))
+            store.ensure_initialized()
+            new_cnt, merged = store.merge_discovered_clients(list(client_peers.values()))
+            self.assertEqual(new_cnt, 3)
+            self.assertEqual(merged["CLIENT_PK_1="]["ip"], "10.8.1.2")
+            self.assertEqual(merged["CLIENT_PK_1="]["name"], "Alex Phone")
+            self.assertEqual(merged["CLIENT_PK_2="]["ip"], "10.8.1.3")
+            self.assertEqual(merged["CLIENT_PK_3="]["ip"], "")
 
     def test_http_api_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

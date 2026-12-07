@@ -25,6 +25,87 @@ CLIENTS_TABLE_CANDIDATES = (
 )
 
 
+def _extract_peer_ipv4(allowed_ips: str) -> str:
+    """Return the first valid IPv4 address from a WireGuard/AWG AllowedIPs field, or empty string."""
+    raw = (allowed_ips or "").strip()
+    if not raw or raw == "(none)":
+        return ""
+    for token in raw.split(","):
+        cand = token.strip().split("/", 1)[0].strip()
+        if not cand:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(cand)
+            if ip_obj.version == 4:
+                return str(ip_obj)
+        except ValueError:
+            continue
+    return ""
+
+
+def parse_awg_dump(
+    raw_dump: str,
+    awg0_if: str = "awg0",
+    amz_names: dict[str, str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Parse `awg show all dump` / `wg show all dump` across WG, AWG 1.0, AWG 1.5, and AWG 2.0.
+
+    Each interface begins with a header line (5 fields in WG; 14..29+ fields in AWG 1.0/1.5/2.0
+    where parts[3] is the numeric listen_port), followed by peer lines (9 fields where parts[3]
+    is the endpoint "(none)" or "host:port", and parts[5..7] are handshake/rx/tx integers).
+    """
+    names = amz_names or {}
+    interfaces: dict[str, dict[str, Any]] = {}
+    client_peers: dict[str, dict[str, Any]] = {}
+
+    for line in raw_dump.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        ifname = parts[0].strip()
+        if not ifname:
+            continue
+
+        is_peer_line = (
+            len(parts) >= 9
+            and (parts[3] == "(none)" or ":" in parts[3])
+            and parts[5].isdigit()
+            and parts[6].isdigit()
+            and parts[7].isdigit()
+        )
+        if is_peer_line:
+            pubkey = parts[1].strip()
+            if not pubkey:
+                continue
+            endpoint = "" if parts[3] == "(none)" else parts[3]
+            allowed_ips = parts[4]
+            peer_obj = {
+                "public_key": pubkey,
+                "endpoint": endpoint,
+                "allowed_ips": allowed_ips,
+                "ip": _extract_peer_ipv4(allowed_ips),
+                "latest_handshake": int(parts[5]),
+                "rx_bytes": int(parts[6]),
+                "tx_bytes": int(parts[7]),
+                "amnezia_name": names.get(pubkey, ""),
+            }
+            interfaces.setdefault(ifname, {"interface": ifname, "peers": []})["peers"].append(peer_obj)
+            if ifname == awg0_if:
+                client_peers[pubkey] = peer_obj
+        elif parts[3].isdigit() or parts[3] == "(none)":
+            # Interface line: ifname, private_key, public_key, listen_port, [jc, jmin, ...,] fwmark, ...
+            interfaces[ifname] = {
+                "interface": ifname,
+                "public_key": parts[2].strip(),
+                "listen_port": int(parts[3]) if parts[3].isdigit() else 0,
+                "peers": [],
+            }
+
+    return interfaces, client_peers
+
+
 class EventLogger:
     """Thread-safe ringbuffer of system, watcher, failover, and apply events."""
 
@@ -323,46 +404,17 @@ iptables -t mangle -L MYNET_MANGLE -n -v -x 2>/dev/null || iptables -t mangle -L
             if m_pk:
                 last_pk = m_pk.group(1).strip()
                 continue
-            m_ip = re.match(r"(?i)^AllowedIPs\s*=\s*([^\s,]+)", s)
+            m_ip = re.match(r"(?i)^AllowedIPs\s*=\s*(.+)", s)
             if m_ip and last_pk:
-                conf_ips[last_pk] = m_ip.group(1).split("/", 1)[0].strip()
+                ip_v4 = _extract_peer_ipv4(m_ip.group(1))
+                if ip_v4:
+                    conf_ips[last_pk] = ip_v4
 
-        interfaces: dict[str, dict[str, Any]] = {}
-        client_peers: dict[str, dict[str, Any]] = {}
-
-        for line in sections.get("AWG_DUMP", "").splitlines():
-            parts = line.split("\t")
-            if len(parts) == 5:
-                # Interface line: ifname, private_key, public_key, listen_port, fwmark
-                ifname = parts[0]
-                interfaces[ifname] = {
-                    "interface": ifname,
-                    "public_key": parts[2],
-                    "listen_port": int(parts[3] or 0),
-                    "peers": [],
-                }
-            elif len(parts) >= 9:
-                # Peer line: ifname, pubkey, psk, endpoint, allowed_ips, latest_handshake, rx, tx, keepalive
-                ifname = parts[0]
-                pubkey = parts[1]
-                endpoint = "" if parts[3] == "(none)" else parts[3]
-                allowed_ips = parts[4]
-                handshake = int(parts[5] or 0)
-                rx_bytes = int(parts[6] or 0)
-                tx_bytes = int(parts[7] or 0)
-                peer_obj = {
-                    "public_key": pubkey,
-                    "endpoint": endpoint,
-                    "allowed_ips": allowed_ips,
-                    "ip": allowed_ips.split(",", 1)[0].split("/", 1)[0].strip(),
-                    "latest_handshake": handshake,
-                    "rx_bytes": rx_bytes,
-                    "tx_bytes": tx_bytes,
-                    "amnezia_name": amz_names.get(pubkey, ""),
-                }
-                interfaces.setdefault(ifname, {"interface": ifname, "peers": []})["peers"].append(peer_obj)
-                if ifname == awg0_if:
-                    client_peers[pubkey] = peer_obj
+        interfaces, client_peers = parse_awg_dump(
+            sections.get("AWG_DUMP", ""),
+            awg0_if=awg0_if,
+            amz_names=amz_names,
+        )
 
         for pk, ip_addr in conf_ips.items():
             if pk not in client_peers:
