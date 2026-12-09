@@ -143,10 +143,32 @@ if custom_pw:
 
 s2_raw = os.environ.get("S2_RAW", "").strip()
 if s2_raw:
+    cfg = store.get_raw()
+    if not any(t["id"] == "main" for t in cfg["tunnels"]):
+        cfg["tunnels"].append({
+            "id": "main",
+            "name": "Основной зарубежный туннель (S2)",
+            "enabled": True,
+            "mode": "weighted",
+            "is_default": not any(t.get("is_default") for t in cfg["tunnels"]),
+            "nodes": [],
+        })
+        store.save(cfg)
     store.import_node_into_tunnel("main", s2_raw)
 
 s3_raw = os.environ.get("S3_RAW", "").strip()
 if s3_raw:
+    cfg = store.get_raw()
+    if not any(t["id"] == "youtube" for t in cfg["tunnels"]):
+        cfg["tunnels"].append({
+            "id": "youtube",
+            "name": "Туннель YouTube (S3)",
+            "enabled": True,
+            "mode": "failover",
+            "is_default": False,
+            "nodes": [],
+        })
+        store.save(cfg)
     store.import_node_into_tunnel("youtube", s3_raw)
 
 uname = store.get_raw()["auth"]["username"]

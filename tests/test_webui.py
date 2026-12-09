@@ -147,9 +147,23 @@ class TestMyNetBackend(unittest.TestCase):
             root = Path(tmp)
             store = SettingsStore(root)
             store.ensure_initialized()
-            store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.11", 51820, "N1"), weight=50)
-            store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.12", 51820, "N2"), weight=30)
-            store.import_node_into_tunnel("main", _make_sample_vpn_share("198.51.100.13", 51820, "N3"), weight=20)
+            # Fresh install starts with no pre-created placeholder tunnels
+            raw_init = store.get_raw()
+            self.assertEqual(raw_init["tunnels"], [])
+            raw_init["tunnels"].append(
+                {
+                    "id": "eu",
+                    "name": "EU",
+                    "enabled": True,
+                    "mode": "weighted",
+                    "is_default": True,
+                    "nodes": [],
+                }
+            )
+            store.save(raw_init)
+            store.import_node_into_tunnel("eu", _make_sample_vpn_share("198.51.100.11", 51820, "N1"), weight=50)
+            store.import_node_into_tunnel("eu", _make_sample_vpn_share("198.51.100.12", 51820, "N2"), weight=30)
+            store.import_node_into_tunnel("eu", _make_sample_vpn_share("198.51.100.13", 51820, "N3"), weight=20)
 
             metrics = MetricsStore(root / "data" / "metrics.db")
             # First baseline snapshot
@@ -371,9 +385,21 @@ class TestMyNetBackend(unittest.TestCase):
                 csrf = login_resp["csrf_token"]
 
                 # 4. Write without CSRF header fails with 403
+                raw_cfg = ctx.store.get_raw()
+                raw_cfg["tunnels"].append(
+                    {
+                        "id": "eu",
+                        "name": "EU",
+                        "enabled": True,
+                        "mode": "weighted",
+                        "is_default": True,
+                        "nodes": [],
+                    }
+                )
+                ctx.store.save(raw_cfg)
                 req_no_csrf = urllib.request.Request(
                     f"{base}/api/tunnels/import-node",
-                    data=json.dumps({"tunnel_id": "main", "share": _make_sample_vpn_share()}).encode("utf-8"),
+                    data=json.dumps({"tunnel_id": "eu", "share": _make_sample_vpn_share()}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
@@ -386,7 +412,7 @@ class TestMyNetBackend(unittest.TestCase):
                     f"{base}/api/tunnels/import-node",
                     data=json.dumps(
                         {
-                            "tunnel_id": "main",
+                            "tunnel_id": "eu",
                             "share": _make_sample_vpn_share("203.0.113.55", 51820, "DE-Frankfurt"),
                             "weight": 80,
                             "apply": False,

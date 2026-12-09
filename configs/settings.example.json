@@ -22,43 +22,14 @@
     "salt": "",
     "iterations": 200000
   },
-  "tunnels": [
-    {
-      "id": "main",
-      "name": "Основной зарубежный выход (Server2)",
-      "enabled": true,
-      "mode": "weighted",
-      "is_default": true,
-      "nodes": [
-        {
-          "id": "s2_primary",
-          "name": "Server2-NL",
-          "interface": "awg1",
-          "endpoint_ip": "CHANGE_ME",
-          "endpoint_port": 51820,
-          "address": "10.8.2.2/32",
-          "conf_path": "configs/upstreams/s2_primary.conf",
-          "weight": 70,
-          "enabled": true
-        }
-      ]
-    },
-    {
-      "id": "youtube",
-      "name": "Туннель YouTube (Server3)",
-      "enabled": false,
-      "mode": "failover",
-      "is_default": false,
-      "nodes": []
-    }
-  ],
+  "tunnels": [],
   "domain_groups": [
     {
       "id": "youtube",
       "name": "YouTube и Google Video",
       "enabled": true,
       "priority": 10,
-      "action": "tunnel:youtube",
+      "action": "none",
       "domains": [
         "youtube.com",
         "googlevideo.com",

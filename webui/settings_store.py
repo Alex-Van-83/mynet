@@ -115,31 +115,14 @@ def default_settings() -> dict[str, Any]:
             "salt": "",
             "iterations": 200_000,
         },
-        "tunnels": [
-            {
-                "id": "main",
-                "name": "Основной зарубежный туннель (S2)",
-                "enabled": True,
-                "mode": "weighted",  # weighted | failover | single
-                "is_default": True,
-                "nodes": [],
-            },
-            {
-                "id": "youtube",
-                "name": "Туннель YouTube (S3)",
-                "enabled": True,
-                "mode": "failover",
-                "is_default": False,
-                "nodes": [],
-            },
-        ],
+        "tunnels": [],
         "domain_groups": [
             {
                 "id": "youtube",
                 "name": "YouTube и Google Video",
                 "enabled": True,
                 "priority": 10,
-                "action": "tunnel:youtube",
+                "action": "none",
                 "domains": [
                     "youtube.com",
                     "googlevideo.com",
@@ -244,7 +227,18 @@ class SettingsStore:
                 meta = parse_share_metadata(awg1.read_text(encoding="utf-8"))
                 dest_rel = "configs/upstreams/s2_migrated.conf"
                 self._write_secret_file(self.root_dir / dest_rel, meta["conf"])
-                target["tunnels"][0]["nodes"].append(
+                main_tun = next((t for t in target["tunnels"] if t["id"] == "main"), None)
+                if main_tun is None:
+                    main_tun = {
+                        "id": "main",
+                        "name": "Основной зарубежный туннель (S2)",
+                        "enabled": True,
+                        "mode": "weighted",
+                        "is_default": True,
+                        "nodes": [],
+                    }
+                    target["tunnels"].append(main_tun)
+                main_tun["nodes"].append(
                     {
                         "id": "s2_migrated",
                         "name": f"Server2 ({meta['endpoint_ip']})",
@@ -267,8 +261,19 @@ class SettingsStore:
                 meta = parse_share_metadata(awg2.read_text(encoding="utf-8"))
                 dest_rel = "configs/upstreams/s3_migrated.conf"
                 self._write_secret_file(self.root_dir / dest_rel, meta["conf"])
-                target["tunnels"][1]["enabled"] = True
-                target["tunnels"][1]["nodes"].append(
+                yt_tun = next((t for t in target["tunnels"] if t["id"] == "youtube"), None)
+                if yt_tun is None:
+                    yt_tun = {
+                        "id": "youtube",
+                        "name": "Туннель YouTube (S3)",
+                        "enabled": True,
+                        "mode": "failover",
+                        "is_default": False,
+                        "nodes": [],
+                    }
+                    target["tunnels"].append(yt_tun)
+                yt_tun["enabled"] = True
+                yt_tun["nodes"].append(
                     {
                         "id": "s3_migrated",
                         "name": f"Server3 ({meta['endpoint_ip']})",
@@ -387,7 +392,7 @@ class SettingsStore:
 
         # 2. Tunnels & Nodes
         tunnels_in = incoming.get("tunnels")
-        if not isinstance(tunnels_in, list) or not tunnels_in:
+        if not isinstance(tunnels_in, list):
             tunnels_in = base["tunnels"]
 
         seen_tunnel_ids: set[str] = set()

@@ -245,8 +245,10 @@
 
     // Tunnels live list
     const tBox = $("#dash-tunnels-list");
-    tBox.innerHTML = (dash.tunnels || [])
-      .map((t) => {
+    const dashTunnels = dash.tunnels || [];
+    tBox.innerHTML = dashTunnels.length
+      ? dashTunnels
+          .map((t) => {
         const modeLabels = { weighted: "Балансировка по весам", failover: "Основной + Резерв", single: "Одиночный" };
         const nodesHtml = (t.nodes || []).length
           ? t.nodes
@@ -282,7 +284,8 @@
           ${nodesHtml}
         </div>`;
       })
-      .join("");
+      .join("")
+      : `<div class="muted" style="padding:8px 0;">Туннели не настроены — перейдите во вкладку «Туннели и балансировка».</div>`;
 
     // Clients quick summary on dashboard
     const cBox = $("#dash-clients-list");
@@ -407,8 +410,9 @@
     if (!state.settings) return;
     const tunnels = state.settings.tunnels || [];
 
-    box.innerHTML = tunnels
-      .map((t, tIdx) => {
+    box.innerHTML = tunnels.length
+      ? tunnels
+          .map((t, tIdx) => {
         const enabledNodes = (t.nodes || []).filter((n) => n.enabled);
         const weightSum = enabledNodes.reduce((s, n) => s + Number(n.weight || 100), 0) || 1;
 
@@ -463,13 +467,14 @@
                 <option value="single" ${t.mode === "single" ? "selected" : ""}>Только первый сервер</option>
               </select>
               <button type="button" class="btn btn-primary btn-sm btn-open-add-node" data-tid="${esc(t.id)}">+ Добавить сервер (vpn://)</button>
-              ${tunnels.length > 1 ? `<button type="button" class="btn btn-danger btn-sm btn-del-tun" data-tidx="${tIdx}">Удалить туннель</button>` : ""}
+              <button type="button" class="btn btn-danger btn-sm btn-del-tun" data-tidx="${tIdx}">Удалить туннель</button>
             </div>
           </div>
           ${nodesHtml}
         </div>`;
       })
-      .join("");
+      .join("")
+      : `<div class="muted" style="padding:12px 0;">Туннели не настроены. Нажмите «+ Добавить туннель», чтобы создать первый туннель.</div>`;
 
     // Bind events inside tunnels editor
     $$(".tun-name-in").forEach((el) =>
@@ -1069,7 +1074,7 @@
         name: name.trim(),
         enabled: true,
         mode: "weighted",
-        is_default: false,
+        is_default: state.settings.tunnels.length === 0,
         nodes: [],
       });
       renderTunnelsEditor();
