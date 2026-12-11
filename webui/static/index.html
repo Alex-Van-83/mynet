@@ -88,9 +88,9 @@
             <div class="kpi-sub muted" id="kpi-tunnels-sub">Туннелей: 0</div>
           </div>
           <div class="card kpi-card">
-            <div class="kpi-label">Списки префиксов (ipset)</div>
-            <div class="kpi-value" id="kpi-ipsets">RU: 0</div>
-            <div class="kpi-sub muted" id="kpi-ipsets-sub">Групп: 0</div>
+            <div class="kpi-label">Доменные группы (ipset)</div>
+            <div class="kpi-value" id="kpi-ipsets">0 групп</div>
+            <div class="kpi-sub muted" id="kpi-ipsets-sub">Префиксов: 0</div>
           </div>
         </div>
 
@@ -250,14 +250,6 @@
               <div class="field">
                 <label>Хранение истории метрик (дней)</label>
                 <input type="number" id="sys-retention" min="1" max="365" value="30" />
-              </div>
-              <div class="field full-span">
-                <label>URL списка подсетей РФ (<code>RU_ZONE_URL</code>)</label>
-                <input type="url" id="sys-ru-url" />
-              </div>
-              <div class="field full-span">
-                <label>Резервный URL подсетей РФ (<code>RU_ZONE_FALLBACK_URL</code>)</label>
-                <input type="url" id="sys-ru-fb-url" />
               </div>
               <div class="field full-span checkbox-row">
                 <label><input type="checkbox" id="sys-watcher" checked /> Автоматически восстанавливать каскад при обновлении / пересоздании контейнера Amnezia (Docker Watcher)</label>

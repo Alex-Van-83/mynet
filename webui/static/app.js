@@ -236,11 +236,10 @@
     $("#kpi-tunnels-sub").textContent = `Логических туннелей: ${(dash.tunnels || []).length}`;
 
     const ipsets = dash.ipsets || {};
-    const ruCnt = ipsets.ru || 0;
     const grpKeys = Object.keys(ipsets).filter((k) => k.startsWith("dg_"));
     const grpSum = grpKeys.reduce((acc, k) => acc + (ipsets[k] || 0), 0);
-    $("#kpi-ipsets").textContent = `RU: ${ruCnt.toLocaleString("ru-RU")} подсетей`;
-    $("#kpi-ipsets-sub").textContent = `Доменных групп в ipset: ${grpKeys.length} (${grpSum.toLocaleString("ru-RU")} префиксов)`;
+    $("#kpi-ipsets").textContent = `${grpKeys.length} групп`;
+    $("#kpi-ipsets-sub").textContent = `Префиксов в ipset: ${grpSum.toLocaleString("ru-RU")}`;
 
     // Tunnels live list
     const tBox = $("#dash-tunnels-list");
@@ -638,7 +637,6 @@
         const routeMap = {
           inherit: "Общий каскад",
           direct: "Напрямую (S1)",
-          ru_only: "Только РФ",
         };
         const routeTxt = routeMap[r.default_route] || r.default_route;
 
@@ -734,9 +732,8 @@
       .map((t) => `<option value="tunnel:${esc(t.id)}">Весь трафик через туннель: ${esc(t.name)}</option>`)
       .join("");
     rtSel.innerHTML = `
-      <option value="inherit">По общим правилам каскада (RU → S1, группы → туннели)</option>
+      <option value="inherit">По общим правилам каскада (доменные группы и туннель по умолчанию)</option>
       <option value="direct">Всё напрямую через Server1 (без каскада)</option>
-      <option value="ru_only">Разрешить только РФ (заблокировать зарубежные сайты)</option>
       ${tunOpts}
     `;
     rtSel.value = r.default_route || "inherit";
@@ -911,8 +908,6 @@
     $("#sys-hs-age").value = s.handshake_max_age_sec || 180;
     $("#sys-dns").value = (s.dns_upstreams || ["1.1.1.1", "8.8.8.8"]).join(", ");
     $("#sys-retention").value = s.metrics_retention_days || 30;
-    $("#sys-ru-url").value = s.ru_zone_url || "";
-    $("#sys-ru-fb-url").value = s.ru_zone_fallback_url || "";
     $("#sys-watcher").checked = Boolean(s.auto_reapply_watcher);
     $("#sys-dns-intercept").checked = Boolean(s.dns_intercept);
     $("#pw-username").value = (state.settings.auth && state.settings.auth.username) || state.username || "admin";
@@ -931,8 +926,6 @@
       .map((x) => x.trim())
       .filter(Boolean);
     s.metrics_retention_days = Number($("#sys-retention").value || 30);
-    s.ru_zone_url = $("#sys-ru-url").value.trim();
-    s.ru_zone_fallback_url = $("#sys-ru-fb-url").value.trim();
     s.auto_reapply_watcher = $("#sys-watcher").checked;
     s.dns_intercept = $("#sys-dns-intercept").checked;
   }

@@ -316,15 +316,10 @@ class CascadeEngine:
                 all_enabled_nodes.append(info)
                 node_meta[n["id"]] = info
 
-            # Prepare container directory and copy upstream configs + fallback zones
+            # Prepare container directory and copy upstream configs
             self.docker.exec_in(cname, f"mkdir -p '{CONTAINER_CASCADE_DIR}/upstreams' '{CONTAINER_CASCADE_DIR}/zones'", timeout=10)
             for info in all_enabled_nodes:
                 self.docker.copy_to(cname, info["host_conf_path"], f"{CONTAINER_CASCADE_DIR}/upstreams/{info['interface']}.conf")
-
-            for zf in ("ru.zone.fallback", "youtube.zone.fallback"):
-                zp = self.root_dir / "data" / zf
-                if zp.is_file():
-                    self.docker.copy_to(cname, zp, f"{CONTAINER_CASCADE_DIR}/zones/{zf}")
 
             # Resolve domain groups and assemble ipset files on host, then copy to container
             group_entries_map: dict[str, set[str]] = {}
@@ -599,36 +594,12 @@ class CascadeEngine:
             ]
         )
 
-        # Download/refresh RU ipset
-        ru_url = shlex.quote(sys_cfg.get("ru_zone_url") or "")
-        ru_fb_url = shlex.quote(sys_cfg.get("ru_zone_fallback_url") or "")
-        if refresh_zones:
-            lines.extend(
-                [
-                    "if [ ! -s \"$CASCADE_DIR/ru.zone\" ] || [ \"1\" = \"1\" ]; then",
-                    f"  if [ -n {ru_url} ] && curl -fsS --retry 2 --connect-timeout 8 -o \"$CASCADE_DIR/ru.zone.tmp\" {ru_url} && [ -s \"$CASCADE_DIR/ru.zone.tmp\" ]; then",
-                    "    mv -f \"$CASCADE_DIR/ru.zone.tmp\" \"$CASCADE_DIR/ru.zone\"",
-                    f"  elif [ -n {ru_fb_url} ] && curl -fsS --retry 2 --connect-timeout 8 -o \"$CASCADE_DIR/ru.zone.tmp\" {ru_fb_url} && [ -s \"$CASCADE_DIR/ru.zone.tmp\" ]; then",
-                    "    mv -f \"$CASCADE_DIR/ru.zone.tmp\" \"$CASCADE_DIR/ru.zone\"",
-                    "  elif [ -s \"$CASCADE_DIR/zones/ru.zone.fallback\" ]; then",
-                    "    cp -f \"$CASCADE_DIR/zones/ru.zone.fallback\" \"$CASCADE_DIR/ru.zone\"",
-                    "  fi",
-                    "  rm -f \"$CASCADE_DIR/ru.zone.tmp\"",
-                    "fi",
-                ]
-            )
-        lines.extend(
-            [
-                "if [ -s \"$CASCADE_DIR/ru.zone\" ]; then load_ipset_fast ru \"$CASCADE_DIR/ru.zone\"; else ipset create ru hash:net -exist; fi",
-            ]
-        )
-
         # Load domain group ipsets (fetching optional remote zone_url too)
         for g in settings["domain_groups"]:
             if not g.get("enabled"):
                 continue
             gid = g["id"]
-            z_url = g.get("zone_url") or (sys_cfg.get("youtube_zone_url") if gid == "youtube" else "")
+            z_url = g.get("zone_url") or ""
             local_f = f"$CASCADE_DIR/zones/dg_{gid}.zone"
             if z_url and refresh_zones:
                 lines.extend(
@@ -719,20 +690,15 @@ class CascadeEngine:
                         lines.append(f"iptables -t mangle -A MYNET_MANGLE -s {shlex.quote(cip)} -m set --match-set 'dg_{gid}' dst -j MYNET_P_{tid[:18]}")
             # Per-client default route override
             def_rt = r.get("default_route", "inherit")
-            if def_rt in ("direct", "ru_only"):
+            if def_rt == "direct":
                 lines.append(f"iptables -t mangle -A MYNET_MANGLE -s {shlex.quote(cip)} -j RETURN")
             elif def_rt.startswith("tunnel:"):
                 tid = def_rt.split(":", 1)[1]
                 if pool_has_nodes.get(tid):
-                    # Still keep RU direct unless user explicitly disables RU? Wait: explicit tunnel:<id> on client routes foreign or all?
-                    # Keep RU direct first for convenience? No — if user explicitly chooses "Весь трафик через туннель X" for a client, send it through tunnel X!
                     lines.append(f"iptables -t mangle -A MYNET_MANGLE -s {shlex.quote(cip)} -j MYNET_P_{tid[:18]}")
                     lines.append(f"iptables -t mangle -A MYNET_MANGLE -s {shlex.quote(cip)} -j RETURN")
 
-        # d) Global RU direct rule
-        lines.append("iptables -t mangle -A MYNET_MANGLE -m set --match-set ru dst -j RETURN")
-
-        # e) Global domain groups in priority order
+        # d) Global domain groups in priority order
         for g in settings["domain_groups"]:
             if not g.get("enabled"):
                 continue
@@ -798,8 +764,6 @@ class CascadeEngine:
             if st.get("blocked"):
                 lines.append(f"iptables -A MYNET_FORWARD -i {q_awg0} -s {q_cip} -j REJECT")
                 continue
-            if r.get("default_route") == "ru_only":
-                lines.append(f"iptables -A MYNET_FORWARD -i {q_awg0} -s {q_cip} -m set ! --match-set ru dst -j REJECT")
             for bg in r.get("blocked_groups") or []:
                 lines.append(f"iptables -A MYNET_FORWARD -i {q_awg0} -s {q_cip} -m set --match-set 'dg_{bg}' dst -j REJECT")
             for gid, act in (r.get("group_routes") or {}).items():

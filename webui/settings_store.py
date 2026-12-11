@@ -68,7 +68,7 @@ def normalize_ipv4_cidr(raw: str) -> str:
 def default_client_restrictions() -> dict[str, Any]:
     return {
         "paused": False,
-        "default_route": "inherit",  # inherit | direct | ru_only | tunnel:<id>
+        "default_route": "inherit",  # inherit | direct | tunnel:<id>
         "blocked_groups": [],
         "group_routes": {},  # group_id -> direct | block | tunnel:<id>
         "rate_limit": {
@@ -104,9 +104,6 @@ def default_settings() -> dict[str, Any]:
             "handshake_max_age_sec": 180,
             "dns_intercept": True,
             "dns_upstreams": ["1.1.1.1", "8.8.8.8"],
-            "ru_zone_url": "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone",
-            "ru_zone_fallback_url": "https://raw.githubusercontent.com/bivlked/amneziawg-installer/v5.25.0/cascade/ru.zone",
-            "youtube_zone_url": "",
             "metrics_retention_days": 30,
         },
         "auth": {
@@ -193,15 +190,6 @@ class SettingsStore:
                     sys_cfg["client_subnet"] = normalize_ipv4_cidr(env["CLIENT_SUBNET"])
                 except ValueError:
                     pass
-            if env.get("RU_ZONE_URL"):
-                sys_cfg["ru_zone_url"] = env["RU_ZONE_URL"]
-            if env.get("RU_ZONE_FALLBACK_URL"):
-                sys_cfg["ru_zone_fallback_url"] = env["RU_ZONE_FALLBACK_URL"]
-            if env.get("YOUTUBE_ZONE_URL"):
-                sys_cfg["youtube_zone_url"] = env["YOUTUBE_ZONE_URL"]
-                yt_grp = next((g for g in target["domain_groups"] if g["id"] == "youtube"), None)
-                if yt_grp is not None:
-                    yt_grp["zone_url"] = env["YOUTUBE_ZONE_URL"]
 
         # Import legacy configs/awg1.conf and configs/awg2.conf if present
         awg1 = self.configs_dir / "awg1.conf"
@@ -364,12 +352,6 @@ class SettingsStore:
                     raise ValueError(f"DNS upstream должен быть IPv4: {ip_s}")
                 dns_list.append(ip_s)
             sys_out["dns_upstreams"] = dns_list or ["1.1.1.1", "8.8.8.8"]
-
-        for url_key in ("ru_zone_url", "ru_zone_fallback_url", "youtube_zone_url"):
-            val = str(sys_in.get(url_key, sys_out[url_key]) or "").strip()
-            if val and not (val.startswith("http://") or val.startswith("https://")):
-                raise ValueError(f"Поле {url_key} должно начинаться с http:// или https://")
-            sys_out[url_key] = val
 
         sys_out["metrics_retention_days"] = max(1, min(365, int(sys_in.get("metrics_retention_days") or 30)))
 
@@ -540,7 +522,7 @@ class SettingsStore:
         if not isinstance(clients_in, dict):
             raise ValueError("Секция clients должна быть объектом")
 
-        valid_client_routes = {"inherit", "direct", "ru_only"} | {f"tunnel:{t['id']}" for t in out["tunnels"]}
+        valid_client_routes = {"inherit", "direct"} | {f"tunnel:{t['id']}" for t in out["tunnels"]}
 
         for pub_key, c_raw in clients_in.items():
             if not isinstance(c_raw, dict):
@@ -689,9 +671,6 @@ class SettingsStore:
             "TABLE_ID_YT=102",
             "FWMARK_YT=0x102",
             "RULE_PRIO_YT=10090",
-            f"RU_ZONE_URL={sys_cfg['ru_zone_url']}",
-            f"RU_ZONE_FALLBACK_URL={sys_cfg['ru_zone_fallback_url']}",
-            f"YOUTUBE_ZONE_URL={sys_cfg['youtube_zone_url']}",
             "CONTAINER_CASCADE_DIR=/opt/mynet-cascade",
             f"UI_PORT={sys_cfg['ui_port']}",
         ]
