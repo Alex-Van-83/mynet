@@ -5,6 +5,7 @@ import http.cookies
 import json
 import mimetypes
 import os
+import time
 import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -335,6 +336,80 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/logs":
                     self._send_json({"ok": True, "logs": ctx.logger.list_entries(limit=200)})
+                    return
+
+                if path == "/api/diagnostics":
+                    raw_cfg = ctx.store.get_raw()
+                    sys_cfg = raw_cfg["system"]
+                    amz = ctx.docker.find_amnezia_container(sys_cfg["container_name"])
+                    if not amz:
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "docker_available": ctx.docker.docker_available(),
+                                "container": None,
+                                "warning": "Контейнер AmneziaWG не найден или не запущен",
+                                "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "ipsets": [],
+                                "sections": {
+                                    "ipset": "",
+                                    "iptables_mangle": "",
+                                    "iptables_nat": "",
+                                    "iptables_filter": "",
+                                    "iptables_save": "",
+                                    "ip_rule": "",
+                                    "ip_route": "",
+                                    "awg_tc": "",
+                                },
+                            }
+                        )
+                        return
+                    diag_data = ctx.docker.collect_network_diagnostics(amz["name"], sys_cfg["awg0_if"])
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "docker_available": True,
+                            "container": {
+                                "name": amz["name"],
+                                "id": amz["id"],
+                                "image": amz.get("image", ""),
+                                "status": amz.get("status", ""),
+                            },
+                            **diag_data,
+                        }
+                    )
+                    return
+
+                if path == "/api/diagnostics/ipset":
+                    set_name = (qs.get("name") or [""])[0]
+                    q_filter = (qs.get("q") or [""])[0]
+                    limit_raw = (qs.get("limit") or ["500"])[0]
+                    limit_val = int(limit_raw) if str(limit_raw).isdigit() else 500
+                    raw_cfg = ctx.store.get_raw()
+                    amz = ctx.docker.find_amnezia_container(raw_cfg["system"]["container_name"])
+                    if not amz:
+                        self._send_json(
+                            {"ok": False, "error": "Контейнер AmneziaWG не найден или не запущен"},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    data = ctx.docker.read_ipset_entries(amz["name"], set_name, query=q_filter, limit=limit_val)
+                    self._send_json({"ok": True, "container": amz["name"], **data})
+                    return
+
+                if path == "/api/diagnostics/probe":
+                    target_ip = (qs.get("ip") or [""])[0]
+                    mark = (qs.get("mark") or [""])[0]
+                    raw_cfg = ctx.store.get_raw()
+                    amz = ctx.docker.find_amnezia_container(raw_cfg["system"]["container_name"])
+                    if not amz:
+                        self._send_json(
+                            {"ok": False, "error": "Контейнер AmneziaWG не найден или не запущен"},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    data = ctx.docker.probe_ip_routing(amz["name"], target_ip, fwmark=mark)
+                    self._send_json({"ok": True, "container": amz["name"], **data})
                     return
 
                 self._send_json({"ok": False, "error": "Маршрут не найден"}, status=HTTPStatus.NOT_FOUND)

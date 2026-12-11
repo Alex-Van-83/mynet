@@ -7,6 +7,9 @@
     username: "admin",
     settings: null,
     dashboard: null,
+    diagnostics: null,
+    diagSection: "ipset",
+    diagLoading: false,
     activeTab: "dashboard",
     chartRange: "24h",
     chartPubkey: "",
@@ -128,6 +131,9 @@
           loadDashboard(true);
           if (state.activeTab === "dashboard") loadHistoryChart(true);
           if (state.activeTab === "settings") loadLogs(true);
+          if (state.activeTab === "diagnostics" && $("#diag-auto-refresh") && $("#diag-auto-refresh").checked) {
+            loadDiagnostics(true);
+          }
         }
       }, 5000);
     }
@@ -947,10 +953,232 @@
     renderRawJson();
     populateChartClientFilter();
     await loadDashboard(true);
+    if (state.activeTab === "diagnostics") {
+      await loadDiagnostics(true);
+    }
     if (res.apply_result && res.apply_result.ok === false) {
       toast(`Сохранено, но применение вернуло ошибку: ${res.apply_result.error}`, "err");
     }
     return res;
+  }
+
+  /* Diagnostics Tab (ipset, iptables, ip rule, ip route) */
+  function getDiagCliHint(section, containerName) {
+    const c = containerName || "amnezia-awg2";
+    const map = {
+      ipset: `docker exec ${c} ipset list -t`,
+      iptables_mangle: `docker exec ${c} iptables -t mangle -L -n -v --line-numbers`,
+      iptables_nat: `docker exec ${c} iptables -t nat -L -n -v --line-numbers`,
+      iptables_filter: `docker exec ${c} iptables -t filter -L -n -v --line-numbers`,
+      iptables_save: `docker exec ${c} iptables-save -c`,
+      ip_rule: `docker exec ${c} ip rule show`,
+      ip_route: `docker exec ${c} ip route show table main`,
+      awg_tc: `docker exec ${c} awg show`,
+    };
+    return map[section] || `docker exec ${c} sh`;
+  }
+
+  async function loadDiagnostics(silent = false) {
+    if (state.diagLoading) return;
+    state.diagLoading = true;
+    const btn = $("#btn-diag-refresh");
+    if (btn && !silent) {
+      btn.disabled = true;
+      btn.textContent = "Загрузка...";
+    }
+    try {
+      const res = await api("/api/diagnostics");
+      state.diagnostics = res;
+      const badge = $("#diag-meta-badge");
+      const warnBox = $("#diag-warning-box");
+      if (res.container && res.container.name) {
+        badge.className = "status-pill status-ok";
+        badge.textContent = `${res.container.name} · ${res.collected_at || ""}`;
+        warnBox.classList.add("hidden");
+      } else {
+        badge.className = "status-pill status-warn";
+        badge.textContent = "Контейнер не найден";
+        warnBox.textContent = res.warning || "Контейнер AmneziaWG не найден или не запущен.";
+        warnBox.classList.remove("hidden");
+      }
+      renderDiagnosticsView();
+    } catch (err) {
+      if (!silent) toast(err.message, "err");
+    } finally {
+      state.diagLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Обновить данные";
+      }
+    }
+  }
+
+  function renderDiagnosticsIpsetTable(ipsets) {
+    const tbody = $("#diag-ipsets-tbody");
+    const sel = $("#diag-ipset-select");
+    if (!tbody || !sel) return;
+
+    const prevSel = sel.value;
+    if (!ipsets.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">В контейнере пока нет созданных наборов ipset</td></tr>`;
+      sel.innerHTML = `<option value="">Наборы ipset отсутствуют</option>`;
+      return;
+    }
+
+    tbody.innerHTML = ipsets
+      .map(
+        (s) => `
+        <tr>
+          <td><code>${esc(s.name)}</code></td>
+          <td>${esc(s.type || "—")}</td>
+          <td><strong>${Number(s.entries || 0).toLocaleString("ru-RU")}</strong></td>
+          <td class="muted">${fmtBytes(s.size_bytes || 0)}</td>
+          <td class="muted">${esc(s.references ?? 0)}</td>
+          <td>
+            <button type="button" class="btn btn-secondary btn-sm btn-inspect-ipset" data-set="${esc(s.name)}">
+              Показать записи
+            </button>
+          </td>
+        </tr>`
+      )
+      .join("");
+
+    sel.innerHTML = ipsets
+      .map(
+        (s) =>
+          `<option value="${esc(s.name)}">${esc(s.name)} (${Number(s.entries || 0).toLocaleString("ru-RU")} зап.)</option>`
+      )
+      .join("");
+    if (prevSel && ipsets.some((s) => s.name === prevSel)) {
+      sel.value = prevSel;
+    }
+
+    $$(".btn-inspect-ipset").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        const setName = e.currentTarget.dataset.set;
+        sel.value = setName;
+        loadIpsetEntries(setName);
+      })
+    );
+  }
+
+  function renderDiagnosticsView() {
+    const diag = state.diagnostics;
+    const cname = (diag && diag.container && diag.container.name) || "amnezia-awg2";
+    $("#diag-cmd-text").textContent = getDiagCliHint(state.diagSection, cname);
+
+    const ipsetInspector = $("#diag-ipset-inspector");
+    if (state.diagSection === "ipset") {
+      ipsetInspector.classList.remove("hidden");
+      renderDiagnosticsIpsetTable((diag && diag.ipsets) || []);
+    } else {
+      ipsetInspector.classList.add("hidden");
+    }
+
+    const sections = (diag && diag.sections) || {};
+    const rawText = String(sections[state.diagSection] || "").trim();
+    const q = ($("#diag-line-filter").value || "").trim().toLowerCase();
+    const countEl = $("#diag-lines-count");
+    const pre = $("#diag-output-pre");
+
+    if (!diag) {
+      pre.textContent = "Загрузка данных контейнера...";
+      countEl.textContent = "";
+      return;
+    }
+
+    if (!rawText) {
+      pre.textContent = diag.container
+        ? "(Пустой вывод для выбранного раздела)"
+        : "(Нет данных: контейнер AmneziaWG не запущен)";
+      countEl.textContent = "Строк: 0";
+      return;
+    }
+
+    const lines = rawText.split("\n");
+    if (!q) {
+      pre.textContent = rawText;
+      countEl.textContent = `Строк: ${lines.length}`;
+    } else {
+      const matched = lines.filter((line) => line.toLowerCase().includes(q));
+      pre.textContent = matched.length ? matched.join("\n") : `(Нет строк, содержащих «${$("#diag-line-filter").value.trim()}»)`;
+      countEl.textContent = `Строк: ${matched.length} из ${lines.length}`;
+    }
+  }
+
+  async function loadIpsetEntries(setNameOverride = "") {
+    const sel = $("#diag-ipset-select");
+    const setName = (setNameOverride || (sel && sel.value) || "").trim();
+    if (!setName) {
+      toast("Выберите набор ipset для просмотра", "info");
+      return;
+    }
+    const q = ($("#diag-ipset-query").value || "").trim();
+    const metaEl = $("#diag-ipset-entries-meta");
+    const preEl = $("#diag-ipset-entries-pre");
+    metaEl.textContent = "Загрузка...";
+    try {
+      const params = new URLSearchParams({ name: setName, limit: "500" });
+      if (q) params.set("q", q);
+      const res = await api(`/api/diagnostics/ipset?${params.toString()}`);
+      const truncNote = res.truncated ? ` (показаны первые ${res.limit})` : "";
+      metaEl.textContent = `Набор ${res.name}: ${res.shown_entries} из ${res.matched_entries} совпадений (всего: ${res.total_entries})${truncNote}`;
+      preEl.textContent = (res.entries || []).length ? res.entries.join("\n") : "(Записи не найдены)";
+      preEl.classList.remove("hidden");
+    } catch (err) {
+      metaEl.textContent = "";
+      toast(err.message, "err");
+    }
+  }
+
+  async function runIpProbe(ipOverride = "") {
+    const ipIn = $("#diag-probe-ip");
+    if (ipOverride) ipIn.value = ipOverride;
+    const ip = (ipIn.value || "").trim();
+    if (!ip) return;
+    const mark = ($("#diag-probe-mark").value || "").trim();
+    const box = $("#diag-probe-result");
+    const btn = $("#btn-diag-probe");
+    btn.disabled = true;
+    try {
+      const params = new URLSearchParams({ ip });
+      if (mark) params.set("mark", mark);
+      const res = await api(`/api/diagnostics/probe?${params.toString()}`);
+      const sets = res.matched_ipsets || [];
+      const setsHtml = sets.length
+        ? sets.map((s) => `<span class="status-pill status-ok">${esc(s)}</span>`).join(" ")
+        : `<span class="status-pill status-neutral">Не входит ни в один ipset</span>`;
+
+      const markedHtml = (res.marked_routes || []).length
+        ? res.marked_routes
+            .map(
+              (mr) => `
+              <div style="margin-top: 8px;">
+                <span class="muted">С меткой <code>fwmark ${esc(mr.mark)}</code>:</span>
+                <div class="diag-route-line">${esc(mr.route || "—")}</div>
+              </div>`
+            )
+            .join("")
+        : `<div class="muted" style="margin-top:8px;">Активные правила fwmark в ip rule не обнаружены.</div>`;
+
+      box.innerHTML = `
+        <div class="toolbar-row" style="margin-bottom: 8px;">
+          <strong>IP: <code>${esc(res.ip)}</code></strong>
+          <span class="muted">Совпадения в ipset:</span>
+          ${setsHtml}
+        </div>
+        <div>
+          <span class="muted">Прямой маршрут без метки (<code>ip -4 route get ${esc(res.ip)}</code>):</span>
+          <div class="diag-route-line">${esc(res.direct_route || "—")}</div>
+        </div>
+        ${markedHtml}
+      `;
+      box.classList.remove("hidden");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   /* Event Listeners Setup */
@@ -961,12 +1189,54 @@
         state.activeTab = btn.dataset.tab;
         $$("#main-tabs .tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
         $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${state.activeTab}`));
+        if (state.activeTab === "diagnostics") {
+          loadDiagnostics(Boolean(state.diagnostics));
+        }
         if (state.activeTab === "settings") {
           renderRawJson();
           loadLogs(true);
         }
       })
     );
+
+    // Diagnostics tab controls
+    $("#btn-diag-refresh").addEventListener("click", () => loadDiagnostics(false));
+    $$("#diag-section-tabs .seg-btn").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.diagSection = btn.dataset.diagSec;
+        $$("#diag-section-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        renderDiagnosticsView();
+      })
+    );
+    $("#diag-line-filter").addEventListener("input", () => renderDiagnosticsView());
+    $("#btn-diag-copy").addEventListener("click", async () => {
+      const text = $("#diag-output-pre").textContent || "";
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("Вывод скопирован в буфер обмена", "ok");
+      } catch {
+        // Fallback for plain-HTTP origins where Clipboard API is unavailable
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        toast(ok ? "Вывод скопирован в буфер обмена" : "Не удалось скопировать", ok ? "ok" : "err");
+      }
+    });
+    $("#btn-diag-load-ipset").addEventListener("click", () => loadIpsetEntries());
+    $("#diag-ipset-query").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        loadIpsetEntries();
+      }
+    });
+    $("#form-diag-probe").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runIpProbe();
+    });
+    $$(".btn-probe-preset").forEach((btn) => btn.addEventListener("click", () => runIpProbe(btn.dataset.ip)));
 
     // Close modals
     $$("[data-close]").forEach((btn) =>
@@ -1016,6 +1286,7 @@
         const res = await api("/api/actions/apply", { method: "POST", body: { refresh_zones: false } });
         toast(`Каскад применен за ${res.elapsed_sec}с`, "ok");
         await loadDashboard(true);
+        if (state.activeTab === "diagnostics") await loadDiagnostics(true);
       } catch (err) {
         toast(err.message, "err");
       } finally {

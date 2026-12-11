@@ -735,11 +735,102 @@ textarea:focus {
   margin-top: 16px;
 }
 
+/* Diagnostics Tab */
+.diag-seg-wrap {
+  flex-wrap: wrap;
+}
+
+.diag-filter-input {
+  min-width: 240px;
+}
+
+.diag-cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 12px;
+}
+
+.diag-pre {
+  background: var(--bg-input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 540px;
+  white-space: pre;
+  margin-top: 10px;
+}
+
+.diag-pre-compact {
+  max-height: 260px;
+}
+
+.diag-ipset-box {
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.diag-probe-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diag-probe-ip-in {
+  width: 280px;
+  max-width: 100%;
+}
+
+.diag-probe-mark-in {
+  width: 160px;
+  max-width: 100%;
+}
+
+.diag-probe-result {
+  margin-top: 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.diag-route-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 5px 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin-top: 6px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 @media (max-width: 768px) {
   .two-col-grid {
     grid-template-columns: 1fr;
   }
   .main-content {
     padding: 12px;
+  }
+  .diag-filter-input,
+  .diag-probe-ip-in,
+  .diag-probe-mark-in {
+    width: 100%;
+    min-width: 0;
   }
 }

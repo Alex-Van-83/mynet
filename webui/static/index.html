@@ -51,6 +51,7 @@
         <button class="tab-btn" data-tab="tunnels">Туннели и балансировка</button>
         <button class="tab-btn" data-tab="clients">Клиенты и ограничения</button>
         <button class="tab-btn" data-tab="groups">Доменные группы</button>
+        <button class="tab-btn" data-tab="diagnostics">Диагностика</button>
         <button class="tab-btn" data-tab="settings">Файл настроек и система</button>
       </nav>
 
@@ -210,7 +211,98 @@
         </div>
       </section>
 
-      <!-- ВКЛАДКА 5: ФАЙЛ НАСТРОЕК И СИСТЕМА -->
+      <!-- ВКЛАДКА 5: ДИАГНОСТИКА КОНТЕЙНЕРА -->
+      <section id="tab-diagnostics" class="tab-panel">
+        <div class="section-header page-header">
+          <div>
+            <h2>Диагностика контейнера AmneziaWG</h2>
+            <p class="muted">Живой просмотр таблиц <code>ipset</code>, цепочек и счётчиков <code>iptables</code>, правил <code>ip rule</code> и маршрутов <code>ip route</code> внутри контейнера</p>
+          </div>
+          <div class="toolbar-row">
+            <span id="diag-meta-badge" class="status-pill status-neutral">Не загружено</span>
+            <label class="checkbox-row"><input type="checkbox" id="diag-auto-refresh" /> Авто (5с)</label>
+            <button type="button" id="btn-diag-copy" class="btn btn-secondary">Копировать вывод</button>
+            <button type="button" id="btn-diag-refresh" class="btn btn-primary">Обновить данные</button>
+          </div>
+        </div>
+
+        <div id="diag-warning-box" class="alert alert-error hidden"></div>
+
+        <!-- Быстрая проверка IP по ipset и ip route get -->
+        <div class="card section-card">
+          <div class="section-header">
+            <div>
+              <h2>Проверка маршрута и ipset по IP-адресу</h2>
+              <p class="muted">Проверяет попадание адреса во все наборы <code>ipset test</code> и показывает решение ядра <code>ip -4 route get</code> (напрямую и с метками <code>fwmark</code>)</p>
+            </div>
+          </div>
+          <form id="form-diag-probe" class="diag-probe-row">
+            <input id="diag-probe-ip" type="text" class="diag-probe-ip-in" placeholder="IPv4-адрес (например: 77.88.55.242 или 1.1.1.1)" required />
+            <input id="diag-probe-mark" type="text" class="diag-probe-mark-in" placeholder="fwmark (авто: все)" />
+            <button type="submit" id="btn-diag-probe" class="btn btn-primary">Проверить IP</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-probe-preset" data-ip="77.88.55.242">77.88.55.242 (РФ)</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-probe-preset" data-ip="1.1.1.1">1.1.1.1 (Зарубеж)</button>
+          </form>
+          <div id="diag-probe-result" class="diag-probe-result hidden"></div>
+        </div>
+
+        <!-- Сетевые таблицы: ipset, iptables, ip rule, ip route -->
+        <div class="card section-card">
+          <div class="section-header">
+            <div class="seg-group diag-seg-wrap" id="diag-section-tabs">
+              <button type="button" class="seg-btn active" data-diag-sec="ipset">ipset</button>
+              <button type="button" class="seg-btn" data-diag-sec="iptables_mangle">iptables (mangle)</button>
+              <button type="button" class="seg-btn" data-diag-sec="iptables_nat">iptables (nat)</button>
+              <button type="button" class="seg-btn" data-diag-sec="iptables_filter">iptables (filter)</button>
+              <button type="button" class="seg-btn" data-diag-sec="iptables_save">iptables-save</button>
+              <button type="button" class="seg-btn" data-diag-sec="ip_rule">ip rule</button>
+              <button type="button" class="seg-btn" data-diag-sec="ip_route">ip route</button>
+              <button type="button" class="seg-btn" data-diag-sec="awg_tc">awg / tc</button>
+            </div>
+            <input id="diag-line-filter" type="search" class="input-sm diag-filter-input" placeholder="Фильтр строк (MYNET, dg_, 0x101)..." />
+          </div>
+
+          <div class="diag-cmd-bar">
+            <span class="muted">Команда в консоли: <code id="diag-cmd-text">docker exec amnezia-awg2 ipset list -t</code></span>
+            <span id="diag-lines-count" class="muted"></span>
+          </div>
+
+          <!-- Инспектор записей ipset (только на вкладке ipset) -->
+          <div id="diag-ipset-inspector" class="diag-ipset-box">
+            <div class="table-wrap" style="margin-bottom: 12px;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Набор ipset</th>
+                    <th>Тип</th>
+                    <th>Записей</th>
+                    <th>Память</th>
+                    <th>Ссылки</th>
+                    <th>Содержимое</th>
+                  </tr>
+                </thead>
+                <tbody id="diag-ipsets-tbody">
+                  <tr><td colspan="6" class="muted">Нет данных</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="toolbar-row">
+              <select id="diag-ipset-select" class="input-sm">
+                <option value="">Выберите набор ipset...</option>
+              </select>
+              <input id="diag-ipset-query" type="search" class="input-sm" placeholder="Поиск префикса / IP в наборе..." />
+              <button type="button" id="btn-diag-load-ipset" class="btn btn-secondary btn-sm">Показать записи набора</button>
+              <span id="diag-ipset-entries-meta" class="muted"></span>
+            </div>
+            <pre id="diag-ipset-entries-pre" class="diag-pre diag-pre-compact hidden"></pre>
+          </div>
+
+          <pre id="diag-output-pre" class="diag-pre">Откройте вкладку или нажмите «Обновить данные» для чтения состояния контейнера...</pre>
+        </div>
+      </section>
+
+      <!-- ВКЛАДКА 6: ФАЙЛ НАСТРОЕК И СИСТЕМА -->
       <section id="tab-settings" class="tab-panel">
         <div class="two-col-grid">
           <div class="card section-card">

@@ -451,6 +451,55 @@ class TestMyNetBackend(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_diagnostics_parsers_validation_and_scripts(self) -> None:
+        ctl = DockerController(Path(tempfile.gettempdir()), EventLogger())
+
+        ipset_raw = (
+            "Name: dg_ru\nType: hash:net\nRevision: 7\nHeader: family inet hashsize 1024\n"
+            "Size in memory: 245000\nReferences: 2\nNumber of entries: 12345\n\n"
+            "Name: dg_youtube\nType: hash:net\nSize in memory: 1200\nReferences: 0\nNumber of entries: 3\n"
+        )
+        sets = ctl.parse_ipset_headers_detailed(ipset_raw)
+        self.assertEqual([s["name"] for s in sets], ["dg_ru", "dg_youtube"])
+        self.assertEqual(sets[0]["entries"], 12345)
+        self.assertEqual(sets[0]["references"], 2)
+        self.assertEqual(sets[1]["type"], "hash:net")
+
+        sections = ctl._parse_marker_sections("===A===\nline1\nline2\n===B===\nx\n")
+        self.assertEqual(sections["A"], "line1\nline2")
+        self.assertEqual(sections["B"], "x")
+
+        # Generated shell scripts must be syntactically valid POSIX sh
+        for script in (
+            ctl.build_diagnostics_script("awg0"),
+            ctl.build_probe_ip_script("77.88.55.242", ""),
+            ctl.build_probe_ip_script("1.1.1.1", "0x101"),
+        ):
+            res = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        # Untrusted query params must be rejected before reaching docker exec
+        with self.assertRaises(ValueError):
+            ctl.read_ipset_entries("c", "dg_ru; rm -rf /")
+        with self.assertRaises(ValueError):
+            ctl.probe_ip_routing("c", "1.1.1.1; reboot")
+        with self.assertRaises(ValueError):
+            ctl.probe_ip_routing("c", "::1")
+        with self.assertRaises(ValueError):
+            ctl.probe_ip_routing("c", "1.1.1.1", fwmark="0x1 && id")
+
+        # ipset entries filtering with a stubbed exec
+        class _Res:
+            returncode = 0
+            stderr = ""
+            stdout = "Name: dg_ru\nType: hash:net\nNumber of entries: 3\nMembers:\n5.8.0.0/16\n77.88.0.0/18\n95.0.0.0/8\n"
+
+        ctl.exec_in = lambda *a, **kw: _Res()  # type: ignore[method-assign]
+        data = ctl.read_ipset_entries("c", "dg_ru", query="77.", limit=10)
+        self.assertEqual(data["total_entries"], 3)
+        self.assertEqual(data["entries"], ["77.88.0.0/18"])
+        self.assertFalse(data["truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()
