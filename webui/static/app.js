@@ -121,7 +121,6 @@
     $("#login-screen").classList.add("hidden");
     $("#app-shell").classList.remove("hidden");
     await Promise.all([loadSettings(), loadDashboard(), loadHistoryChart()]);
-    loadZoneEditor($("#zone-file-select").value);
     loadLogs();
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
@@ -786,112 +785,118 @@
     $("#modal-client").classList.remove("hidden");
   }
 
-  /* Domain Groups & Zones Tab */
+  /* Domain Groups Tab */
+  function formatGroupAction(action, tunnels) {
+    if (action === "direct") return "Напрямую (S1)";
+    if (action === "block") return "Блокировка";
+    if (action === "none") return "Только правила клиентов";
+    if (action && action.startsWith("tunnel:")) {
+      const tid = action.slice(7);
+      const t = (tunnels || []).find((x) => x.id === tid);
+      return `Туннель: ${t ? t.name : tid}`;
+    }
+    return action || "—";
+  }
+
   function renderGroupsEditor() {
-    const box = $("#groups-editor-list");
-    if (!state.settings) return;
+    const tbody = $("#groups-tbody");
+    if (!tbody || !state.settings) return;
     const groups = state.settings.domain_groups || [];
     const tunnels = state.settings.tunnels || [];
 
     if (!groups.length) {
-      box.innerHTML = `<div class="card muted">Доменных групп пока нет. Нажмите «+ Новая доменная группа».</div>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="muted">Доменных групп пока нет. Нажмите «+ Новая доменная группа».</td></tr>`;
       return;
     }
 
-    box.innerHTML = groups
+    tbody.innerHTML = groups
       .map((g, idx) => {
-        const tunOpts = tunnels
-          .map(
-            (t) =>
-              `<option value="tunnel:${esc(t.id)}" ${g.action === `tunnel:${t.id}` ? "selected" : ""}>В туннель: ${esc(t.name)}</option>`
-          )
-          .join("");
+        const statusHtml = g.enabled
+          ? `<span class="status-pill status-ok">Активна</span>`
+          : `<span class="status-pill status-neutral">Выключена</span>`;
+        const doms = g.domains || [];
+        const cidrs = g.cidrs || [];
+        const preview = doms.slice(0, 3).map((d) => `<code>${esc(d)}</code>`).join(" ");
+        const extraParts = [];
+        if (doms.length > 3) extraParts.push(`+${doms.length - 3} дом.`);
+        if (cidrs.length) extraParts.push(`${cidrs.length} CIDR`);
+        if (g.zone_file) extraParts.push(`файл`);
+        if (g.zone_url) extraParts.push(`URL`);
+        const summaryHtml =
+          preview || extraParts.length
+            ? `${preview}${extraParts.length ? ` <span class="muted">(${esc(extraParts.join(", "))})</span>` : ""}`
+            : `<span class="muted">—</span>`;
 
         return `
-        <div class="tunnel-box">
-          <div class="section-header">
+        <tr>
+          <td>${statusHtml}</td>
+          <td>
+            <strong>${esc(g.name)}</strong>
+            <div class="muted" style="font-size:12px;"><code>dg_${esc(g.id)}</code> · приоритет ${esc(g.priority)}</div>
+          </td>
+          <td>${esc(formatGroupAction(g.action, tunnels))}</td>
+          <td>${summaryHtml}</td>
+          <td>
             <div class="toolbar-row">
-              <input type="text" class="grp-name-in input-sm" data-idx="${idx}" value="${esc(g.name)}" style="font-weight:700; width:230px;" />
-              <code>ipset: dg_${esc(g.id)}</code>
-              <label class="checkbox-row"><input type="checkbox" class="grp-en-in" data-idx="${idx}" ${g.enabled ? "checked" : ""} /> Активна</label>
-              <label class="muted">Приоритет:
-                <input type="number" class="grp-prio-in input-sm" data-idx="${idx}" value="${esc(g.priority)}" min="1" max="9999" style="width:70px;" />
-              </label>
-            </div>
-            <div class="toolbar-row">
-              <select class="grp-act-in input-sm" data-idx="${idx}">
-                <option value="direct" ${g.action === "direct" ? "selected" : ""}>Напрямую через S1 (мимо каскада)</option>
-                ${tunOpts}
-                <option value="block" ${g.action === "block" ? "selected" : ""}>Заблокировать всем клиентам</option>
-                <option value="none" ${g.action === "none" ? "selected" : ""}>Только для персональных правил клиентов</option>
-              </select>
+              <button type="button" class="btn btn-secondary btn-sm btn-edit-grp" data-idx="${idx}">Настроить</button>
               <button type="button" class="btn btn-danger btn-sm btn-del-grp" data-idx="${idx}">Удалить</button>
             </div>
-          </div>
-          <div class="two-col-grid compact">
-            <div class="field">
-              <label>Домены (по одному в строке или через запятую; поддомены включаются автоматически)</label>
-              <textarea class="grp-dom-in code-textarea" data-idx="${idx}" rows="4" placeholder="example.com&#10;openai.com">${esc((g.domains || []).join("\n"))}</textarea>
-            </div>
-            <div class="field">
-              <label>Дополнительные IPv4 / CIDR подсети</label>
-              <textarea class="grp-cidr-in code-textarea" data-idx="${idx}" rows="4" placeholder="203.0.113.0/24">${esc((g.cidrs || []).join("\n"))}</textarea>
-            </div>
-          </div>
-          <div class="two-col-grid compact">
-            <div class="field">
-              <label>Локальный файл зоны (опционально)</label>
-              <input type="text" class="grp-zf-in" data-idx="${idx}" value="${esc(g.zone_file || "")}" placeholder="data/youtube.zone.fallback" />
-            </div>
-            <div class="field">
-              <label>Удаленный URL списка подсетей (опционально)</label>
-              <input type="url" class="grp-zu-in" data-idx="${idx}" value="${esc(g.zone_url || "")}" placeholder="https://..." />
-            </div>
-          </div>
-        </div>`;
+          </td>
+        </tr>`;
       })
       .join("");
 
-    $$(".grp-name-in").forEach((el) => el.addEventListener("input", (e) => (state.settings.domain_groups[+e.target.dataset.idx].name = e.target.value)));
-    $$(".grp-en-in").forEach((el) => el.addEventListener("change", (e) => (state.settings.domain_groups[+e.target.dataset.idx].enabled = e.target.checked)));
-    $$(".grp-prio-in").forEach((el) => el.addEventListener("change", (e) => (state.settings.domain_groups[+e.target.dataset.idx].priority = +e.target.value || 10)));
-    $$(".grp-act-in").forEach((el) => el.addEventListener("change", (e) => (state.settings.domain_groups[+e.target.dataset.idx].action = e.target.value)));
-    $$(".grp-dom-in").forEach((el) =>
-      el.addEventListener("change", (e) => {
-        state.settings.domain_groups[+e.target.dataset.idx].domains = e.target.value
-          .split(/[\s,;]+/)
-          .map((x) => x.trim())
-          .filter(Boolean);
-      })
+    $$(".btn-edit-grp").forEach((el) =>
+      el.addEventListener("click", (e) => openGroupModal(+e.currentTarget.dataset.idx))
     );
-    $$(".grp-cidr-in").forEach((el) =>
-      el.addEventListener("change", (e) => {
-        state.settings.domain_groups[+e.target.dataset.idx].cidrs = e.target.value
-          .split(/[\s,;]+/)
-          .map((x) => x.trim())
-          .filter(Boolean);
-      })
-    );
-    $$(".grp-zf-in").forEach((el) => el.addEventListener("input", (e) => (state.settings.domain_groups[+e.target.dataset.idx].zone_file = e.target.value.trim())));
-    $$(".grp-zu-in").forEach((el) => el.addEventListener("input", (e) => (state.settings.domain_groups[+e.target.dataset.idx].zone_url = e.target.value.trim())));
     $$(".btn-del-grp").forEach((el) =>
-      el.addEventListener("click", (e) => {
+      el.addEventListener("click", async (e) => {
         const idx = +e.currentTarget.dataset.idx;
-        if (confirm(`Удалить группу «${state.settings.domain_groups[idx].name}»?`)) {
-          state.settings.domain_groups.splice(idx, 1);
-          renderGroupsEditor();
+        const grp = state.settings.domain_groups[idx];
+        if (!grp || !confirm(`Удалить группу «${grp.name}»?`)) return;
+        state.settings.domain_groups.splice(idx, 1);
+        try {
+          await saveSettings(true);
+          toast(`Группа «${grp.name}» удалена`, "ok");
+        } catch (err) {
+          toast(err.message, "err");
+          await loadSettings();
         }
       })
     );
   }
 
-  async function loadZoneEditor(zoneName) {
-    try {
-      const res = await api(`/api/zones/${encodeURIComponent(zoneName)}`);
-      $("#zone-editor-textarea").value = res.content || "";
-    } catch (err) {
-      toast(err.message, "err");
-    }
+  function openGroupModal(idx) {
+    const tunnels = (state.settings && state.settings.tunnels) || [];
+    const groups = (state.settings && state.settings.domain_groups) || [];
+    const isEdit = idx !== null && idx !== undefined && groups[idx];
+    const g = isEdit ? groups[idx] : null;
+
+    const tunOpts = tunnels
+      .map((t) => `<option value="tunnel:${esc(t.id)}">В туннель: ${esc(t.name)}</option>`)
+      .join("");
+    $("#grp-action").innerHTML = `
+      <option value="direct">Напрямую через S1 (мимо каскада)</option>
+      ${tunOpts}
+      <option value="block">Заблокировать всем клиентам</option>
+      <option value="none">Только для персональных правил клиентов</option>
+    `;
+
+    $("#grp-edit-idx").value = isEdit ? String(idx) : "";
+    $("#modal-group-title").textContent = isEdit ? `Настройка группы: ${g.name}` : "Новая доменная группа";
+    $("#grp-name").value = g ? g.name : "";
+    $("#grp-priority").value = g ? g.priority : (groups.length + 1) * 10;
+    $("#grp-enabled").checked = g ? Boolean(g.enabled) : true;
+    const defAction = tunnels[0] ? `tunnel:${tunnels[0].id}` : "direct";
+    $("#grp-action").value = g ? g.action || "none" : defAction;
+    $("#grp-domains").value = g ? (g.domains || []).join("\n") : "";
+    $("#grp-cidrs").value = g ? (g.cidrs || []).join("\n") : "";
+    $("#grp-zone-file").value = g ? g.zone_file || "" : "";
+    $("#grp-zone-url").value = g ? g.zone_url || "" : "";
+    $("#grp-advanced").open = Boolean(g && (g.zone_file || g.zone_url));
+
+    $("#modal-group").classList.remove("hidden");
+    $("#grp-name").focus();
   }
 
   /* Settings & System Tab */
@@ -1234,47 +1239,55 @@
       }
     });
 
-    // Domain groups & zones actions
-    $("#btn-add-group").addEventListener("click", () => {
-      const name = prompt("Название новой доменной группы (например: Нейросети, Соцсети, Рабочие сервисы):");
-      if (!name) return;
-      const defTun = (state.settings.tunnels || [])[0];
-      state.settings.domain_groups.push({
-        id: name.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 18) || `grp_${Date.now() % 1000}`,
-        name: name.trim(),
-        enabled: true,
-        priority: (state.settings.domain_groups.length + 1) * 10,
-        action: defTun ? `tunnel:${defTun.id}` : "direct",
-        domains: [],
-        cidrs: [],
-        zone_file: "",
-        zone_url: "",
-      });
-      renderGroupsEditor();
-    });
+    // Domain groups actions
+    $("#btn-add-group").addEventListener("click", () => openGroupModal(null));
 
-    $("#btn-save-groups").addEventListener("click", async () => {
+    $("#form-group-edit").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("#grp-name").value.trim();
+      if (!name) return;
+      const idxRaw = $("#grp-edit-idx").value;
+      const domains = $("#grp-domains")
+        .value.split(/[\s,;]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const cidrs = $("#grp-cidrs")
+        .value.split(/[\s,;]+/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const payload = {
+        name,
+        enabled: $("#grp-enabled").checked,
+        priority: Number($("#grp-priority").value || 10),
+        action: $("#grp-action").value,
+        domains,
+        cidrs,
+        zone_file: $("#grp-zone-file").value.trim(),
+        zone_url: $("#grp-zone-url").value.trim(),
+      };
+
+      if (idxRaw === "") {
+        const gid =
+          name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "")
+            .slice(0, 18) || `grp_${Date.now() % 1000}`;
+        state.settings.domain_groups.push({ id: gid, ...payload });
+      } else {
+        const idx = Number(idxRaw);
+        const existing = state.settings.domain_groups[idx];
+        if (!existing) return;
+        Object.assign(existing, payload);
+      }
+
       try {
         await saveSettings(true);
-        toast("Доменные группы сохранены и применены", "ok");
+        $("#modal-group").classList.add("hidden");
+        toast(`Доменная группа «${name}» сохранена и применена`, "ok");
       } catch (err) {
         toast(err.message, "err");
-      }
-    });
-
-    $("#zone-file-select").addEventListener("change", (e) => loadZoneEditor(e.target.value));
-
-    $("#btn-save-zone").addEventListener("click", async () => {
-      const zname = $("#zone-file-select").value;
-      try {
-        const res = await api(`/api/zones/${encodeURIComponent(zname)}`, {
-          method: "PUT",
-          body: { content: $("#zone-editor-textarea").value, apply: true },
-        });
-        toast(`Сохранено ${res.entries} префиксов в ${zname}`, "ok");
-        await loadDashboard(true);
-      } catch (err) {
-        toast(err.message, "err");
+        await loadSettings();
       }
     });
 

@@ -1,4 +1,5 @@
 # Runtime secrets & generated configs (NEVER commit to public repo!)
+AGENTS.md
 cascade.env
 .env
 .ui_secret
