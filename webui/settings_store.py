@@ -116,26 +116,7 @@ def default_settings() -> dict[str, Any]:
             "iterations": 200_000,
         },
         "tunnels": [],
-        "domain_groups": [
-            {
-                "id": "youtube",
-                "name": "YouTube и Google Video",
-                "enabled": True,
-                "priority": 10,
-                "action": "none",
-                "domains": [
-                    "youtube.com",
-                    "googlevideo.com",
-                    "ytimg.com",
-                    "youtu.be",
-                    "ggpht.com",
-                    "youtubei.googleapis.com",
-                ],
-                "cidrs": [],
-                "zone_file": "data/youtube.zone.fallback",
-                "zone_url": "",
-            }
-        ],
+        "domain_groups": [],
         "clients": {},
     }
 
@@ -218,7 +199,9 @@ class SettingsStore:
                 sys_cfg["ru_zone_fallback_url"] = env["RU_ZONE_FALLBACK_URL"]
             if env.get("YOUTUBE_ZONE_URL"):
                 sys_cfg["youtube_zone_url"] = env["YOUTUBE_ZONE_URL"]
-                target["domain_groups"][0]["zone_url"] = env["YOUTUBE_ZONE_URL"]
+                yt_grp = next((g for g in target["domain_groups"] if g["id"] == "youtube"), None)
+                if yt_grp is not None:
+                    yt_grp["zone_url"] = env["YOUTUBE_ZONE_URL"]
 
         # Import legacy configs/awg1.conf and configs/awg2.conf if present
         awg1 = self.configs_dir / "awg1.conf"

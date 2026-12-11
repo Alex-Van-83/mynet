@@ -23,26 +23,7 @@
     "iterations": 200000
   },
   "tunnels": [],
-  "domain_groups": [
-    {
-      "id": "youtube",
-      "name": "YouTube и Google Video",
-      "enabled": true,
-      "priority": 10,
-      "action": "none",
-      "domains": [
-        "youtube.com",
-        "googlevideo.com",
-        "ytimg.com",
-        "youtu.be",
-        "ggpht.com",
-        "youtubei.googleapis.com"
-      ],
-      "cidrs": [],
-      "zone_file": "data/youtube.zone.fallback",
-      "zone_url": ""
-    }
-  ],
+  "domain_groups": [],
   "clients": {
     "EXAMPLE_PUBLIC_KEY_BASE64=": {
       "public_key": "EXAMPLE_PUBLIC_KEY_BASE64=",

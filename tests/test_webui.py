@@ -147,9 +147,10 @@ class TestMyNetBackend(unittest.TestCase):
             root = Path(tmp)
             store = SettingsStore(root)
             store.ensure_initialized()
-            # Fresh install starts with no pre-created placeholder tunnels
+            # Fresh install starts with no pre-created placeholder tunnels or domain groups
             raw_init = store.get_raw()
             self.assertEqual(raw_init["tunnels"], [])
+            self.assertEqual(raw_init["domain_groups"], [])
             raw_init["tunnels"].append(
                 {
                     "id": "eu",
