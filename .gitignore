@@ -20,6 +20,8 @@ data/metrics.db-shm
 data/metrics.db-wal
 data/runtime_plan.sh
 
+docs/.obsidian
+
 # Share / key files
 *.vpn
 *share*.txt
