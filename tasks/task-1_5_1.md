@@ -3,7 +3,7 @@
 - **Спринт**: `1` (Ядро конфигурации, парсер AWG и синхронизация с Amnezia)
 - **Ветка задачи**: `1_5`
 - **Подзадача**: `1`
-- **Статус**: `pending`
+- **Статус**: `done`
 - **Depends on**: `1_2_1, 1_3_2, 1_4_1`
 
 ## Контекст и цель
@@ -53,22 +53,30 @@
    - Зафиксировать обезличенный результат проверки в отчёте `tasks/task-1_5_1.md` (**без** реального внешнего IP сервера и **без** публичных ключей клиентов!).
 
 ## Критерии готовности и проверка (Verification)
-- [ ] `python -m unittest discover -s tests -v` проходит на 100% (`OK`).
-- [ ] В коммите отсутствуют `AGENTS.md`, реальный IP `Server1`, `configs/settings.json` и любые секреты.
-- [ ] Изменения отправлены в `origin/main`.
-- [ ] Код обновлён в `/opt/mynet` на `Server1`, а `read-only` проверка `AmneziaDockerClient().sync_with_amnezia()` на `Server1` успешно обнаружила контейнер Amnezia и 2 активных клиента без какого-либо вмешательства в работу VPN.
+- [x] `python -m unittest discover -s tests -v` проходит на 100% (`OK`).
+- [x] В коммите отсутствуют `AGENTS.md`, реальный IP `Server1`, `configs/settings.json` и любые секреты.
+- [x] Изменения отправлены в `origin/main`.
+- [x] Код обновлён в `/opt/mynet` на `Server1`, а `read-only` проверка `AmneziaDockerClient().sync_with_amnezia()` на `Server1` успешно обнаружила контейнер Amnezia и 2 активных клиента без какого-либо вмешательства в работу VPN.
 - Команда проверки: `python -m unittest discover -s tests -v`
 
 ---
 
 ## Отчёт о выполнении
 *(Заполняется субагентом-исполнителем по завершении)*
-- **Итоговый статус**: `pending`
+- **Итоговый статус**: `done`
 - **Изменённые файлы**:
-  - ...
+  - Закоммичены и отправлены в `origin/main` файлы Спринта 1 (`.gitignore`, `docs/specification.md`, `mynet/*`, `tests/*`, `tasks/*`, коммит `ffcdc1f`).
+  - `tasks/task-1_5_1.md` (обновлены статус и отчёт о выполнении).
+  - `/opt/mynet` на `Server1` (клонирован и синхронизирован с `origin/main`).
 - **Что сделано**:
-  - ...
+  - Выполнен полный прогон всех unit-тестов проекта (`test_awg_config`, `test_docker_amnezia`, `test_env`, `test_store`, `test_validation`).
+  - Проведён предкоммитный аудит безопасности индексируемых изменений (`git status`, `git check-ignore`, автоматическая проверка `git diff --cached`): подтверждено отсутствие `AGENTS.md`, `configs/settings.json`, `*.conf`, `.env`, `cascade.env`, `.ui_secret`, `.admin_initial_password`, `data/*`, `.obsidian/*`, реального внешнего IP-адреса `Server1` и реальных ключей живого сервера.
+  - Изменения Спринта 1 закоммичены (`feat(core): implement sprint 1 config store, awg parser, validation and amnezia sync`, `ffcdc1f`) и отправлены в `origin/main`.
+  - На `Server1` каталог `/opt/mynet` отсутствовал — выполнено клонирование публичного репозитория `origin` в `/opt/mynet` без запуска `setup-webui.sh` и без каких-либо модифицирующих сетевых команд.
+  - Выполнена строго `read-only` проверка `AmneziaDockerClient().sync_with_amnezia()` на живом контейнере Amnezia `Server1`.
 - **Результат проверки**:
-  - ...
+  - Локальный прогон тестов `python -m unittest discover -s tests -v`: `Ran 87 tests in 3.158s — OK` (`0` ошибок и падений).
+  - Обезличенный вывод `read-only` проверки автообнаружения на `Server1`:
+    `container= amnezia-awg2 iface= awg0 subnet= 10.8.1.0/24 config_dir= /opt/amnezia/awg clients_count= 2 all_present= True`
 - **Проблемы / блокеры** *(если есть)*:
-  - ...
+  - Нет.
