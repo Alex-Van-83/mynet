@@ -3,24 +3,25 @@ AGENTS.md
 cascade.env
 .env
 .ui_secret
+.ui_auth
 .admin_initial_password
+data/auth.json
 configs/settings.json
 configs/settings.json.bak*
+configs/.settings.*.tmp
 configs/*.conf
 configs/upstreams/
 
 # Runtime zone downloads & SQLite metrics database
-data/ru.zone
-data/ru.zone.tmp
-data/youtube.zone
-data/youtube.zone.tmp
-data/dg_*.zone
+data/ipsets/
+data/*.zone
+data/*.zone.tmp
 data/metrics.db
 data/metrics.db-shm
 data/metrics.db-wal
 data/runtime_plan.sh
 
-docs/.obsidian
+.obsidian
 
 # Share / key files
 *.vpn

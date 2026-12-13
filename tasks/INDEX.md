@@ -1,6 +1,21 @@
 # Реестр спринтов и задач
 
-Текущий спринт: `0`
+Текущий спринт: `1`
+
+## Спринт 1: Ядро конфигурации, парсер AWG и синхронизация с Amnezia
+Статус спринта: `in_progress`
+Краткая цель: Реализовать базовое протестированное ядро на Python 3.12 (stdlib): конфигурацию окружения, парсер/генератор AmneziaWG v1/v2 (`.conf` и `vpn://...`), валидацию доменных сущностей и ссылочной целостности, потокобезопасное хранилище `configs/settings.json` и модуль автообнаружения контейнера Amnezia и синхронизации клиентов.
+
+| ID      | Файл                    | Краткое описание                                                                                         | Изменяемые файлы (Scope)                                                                                   | Depends on               | Статус        |
+| :------ | :---------------------- | :------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- | :----------------------- | :------------ |
+| `1_1_1` | `tasks/task-1_1_1.md`   | Каркас пакета `mynet`, актуализация `.gitignore`, системные константы, классы ошибок и `env`-конфигурация | `.gitignore`, `mynet/__init__.py`, `mynet/constants.py`, `mynet/env.py`, `tests/__init__.py`, `tests/test_env.py` | нет                      | `done`        |
+| `1_2_1` | `tasks/task-1_2_1.md`   | Парсер `.conf` и `vpn://...` (AmneziaWG v1/v2), проверка совместимости и генератор `mynetN.conf`         | `mynet/awg_config.py`, `tests/test_awg_config.py`                                                          | `1_1_1`                  | `done`        |
+| `1_3_1` | `tasks/task-1_3_1.md`   | Валидация доменных сущностей (`interfaces`, `tables`, `ipsets`, `routes`) и ссылочной целостности (`409`) | `mynet/validation.py`, `tests/test_validation.py`                                                          | `1_1_1`                  | `done`        |
+| `1_3_2` | `tasks/task-1_3_2.md`   | Потокобезопасное хранилище `configs/settings.json` (`SettingsStore`: `RLock`, атомарный `os.replace`, CRUD) | `mynet/store.py`, `tests/test_store.py`                                                                    | `1_3_1` (авто)           | `done`        |
+| `1_4_1` | `tasks/task-1_4_1.md`   | Клиент Docker/Amnezia: автообнаружение параметров контейнера `amnezia-awg*` и синхронизация `clients`    | `mynet/docker_amnezia.py`, `tests/test_docker_amnezia.py`                                                  | `1_1_1`                  | `done`        |
+| `1_5_1` | `tasks/task-1_5_1.md`   | Финальная проверка unit-тестов, аудит секретов, `git commit`/`push` и read-only проверка на `Server1`    | Git / `Server1` (read-only проверка автообнаружения)                                                       | `1_2_1`, `1_3_2`, `1_4_1` | `in_progress` |
+
+---
 
 ## Спринт 0: Техническая спецификация MyNet
 Статус спринта: `done`
@@ -11,3 +26,4 @@
 | `0_1_1` | `tasks/task-0_1_1.md`   | Сформировать структурированную техническую спецификацию в `docs/specification.md`        | `docs/specification.md`  | нет               | `done` |
 | `0_1_2` | `tasks/task-0_1_2.md`   | Внести 7 сетевых и инфраструктурных уточнений по итогам ревью в `docs/specification.md`  | `docs/specification.md`  | `0_1_1` (авто)    | `done` |
 | `0_1_3` | `tasks/task-0_1_3.md`   | Исключить возврат ответных пакетов клиентам в upstream-туннель (`restore-mark` только с `awg0` + `ip rule to <subnet> lookup main`) | `docs/specification.md`  | `0_1_2` (авто)    | `done` |
+| `0_1_4` | `tasks/task-0_1_4.md`   | Внести 5 финальных сетевых и ядерных уточнений по итогам ревью в `docs/specification.md` | `docs/specification.md`  | `0_1_3` (авто)    | `done` |

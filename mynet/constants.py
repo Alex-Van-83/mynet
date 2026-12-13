@@ -1,0 +1,119 @@
+"""System constants, Linux network isolation limits, and domain error hierarchy."""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Schema version and Amnezia container defaults
+SCHEMA_VERSION: int = 1
+AMNEZIA_CONTAINER_CANDIDATES: tuple[str, ...] = ("amnezia-awg2", "amnezia-awg")
+AMNEZIA_CONTAINER_PREFIX: str = "amnezia-awg"
+DEFAULT_AMNEZIA_INTERFACE: str = "awg0"
+DEFAULT_AMNEZIA_GATEWAY_IP: str = "10.8.1.1"
+DEFAULT_AMNEZIA_SUBNET: str = "10.8.1.0/24"
+SUGGESTED_ALT_SUBNET: str = "10.8.2.0/24"
+DEFAULT_AMNEZIA_CONFIG_DIR: str = "/opt/amnezia/awg"
+
+# Linux network isolation prefixes and kernel limits
+INTERFACE_PREFIX: str = "mynet"
+MAX_INTERFACES: int = 99
+IPTABLES_CHAIN_PREFIX: str = "MYNET_"
+IPTABLES_STATS_CHAIN: str = "MYNET_STATS"
+IPTABLES_WAIT_SECONDS: int = 5
+IPSET_PREFIX: str = "mynet_"
+IPSET_TMP_PREFIX: str = "mynet_tmp_"
+IPSET_MAXNAMELEN: int = 31
+IPSET_ID_MAX_LEN: int = 20
+IPSET_ID_REGEX: str = r"^[a-z0-9_]{1,20}$"
+IPSET_MIN_MAXELEM: int = 262144
+IPSET_MAXELEM_FACTOR: float = 1.5
+ROUTE_TABLE_MIN: int = 100
+ROUTE_TABLE_MAX: int = 198
+BLACKHOLE_ROUTE_TABLE: int = 199
+IP_RULE_BASE_PRIORITY: int = 10000
+CONNMARK_LOW_MASK: int = 0x0000FFFF
+CONNMARK_HIGH_MASK: int = 0xFFFF0000
+
+# AmneziaWG and routing domain constants
+FORCED_PERSISTENT_KEEPALIVE: int = 25
+DEFAULT_AWG_MTU: int = 1280
+PROTOCOLS: tuple[str, ...] = ("awg1", "awg2")
+ROUTE_ACTIONS: tuple[str, ...] = ("table", "direct", "drop")
+AWG1_INT_PARAM_KEYS: tuple[str, ...] = ("jc", "jmin", "jmax", "s1", "s2")
+AWG2_INT_PARAM_KEYS: tuple[str, ...] = ("s3", "s4")
+AWG_HEADER_PARAM_KEYS: tuple[str, ...] = ("h1", "h2", "h3", "h4")
+AWG2_INIT_PARAM_KEYS: tuple[str, ...] = ("i1", "i2", "i3", "i4", "i5")
+ALL_AWG_PARAM_KEYS: tuple[str, ...] = (
+    AWG1_INT_PARAM_KEYS
+    + AWG2_INT_PARAM_KEYS
+    + AWG_HEADER_PARAM_KEYS
+    + AWG2_INIT_PARAM_KEYS
+)
+
+# Default local file paths
+DEFAULT_SETTINGS_PATH: str = "configs/settings.json"
+DEFAULT_DATA_DIR: str = "data"
+DEFAULT_IPSETS_DIR: str = "data/ipsets"
+DEFAULT_METRICS_DB_PATH: str = "data/metrics.db"
+DEFAULT_AUTH_PATH: str = "data/auth.json"
+DEFAULT_UI_SECRET_PATH: str = ".ui_secret"
+DEFAULT_INITIAL_PASSWORD_PATH: str = ".admin_initial_password"
+
+
+class MyNetError(Exception):
+    """Base domain and REST API exception following the unified error contract."""
+
+    code: str = "INTERNAL_ERROR"
+    http_status: int = 500
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        http_status: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message: str = message
+        self.code: str = code if code is not None else self.__class__.code
+        self.http_status: int = (
+            http_status if http_status is not None else self.__class__.http_status
+        )
+        self.details: dict[str, Any] = dict(details) if details is not None else {}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize error payload for JSON REST API responses."""
+        return {
+            "error": self.message,
+            "code": self.code,
+            "details": dict(self.details),
+        }
+
+
+class BadRequestError(MyNetError):
+    """HTTP 400 validation or protocol/subnet compatibility error."""
+
+    code: str = "VALIDATION_ERROR"
+    http_status: int = 400
+
+
+class UnauthorizedError(MyNetError):
+    """HTTP 401 missing/expired session or invalid credentials error."""
+
+    code: str = "UNAUTHORIZED"
+    http_status: int = 401
+
+
+class NotFoundError(MyNetError):
+    """HTTP 404 entity not found error."""
+
+    code: str = "NOT_FOUND"
+    http_status: int = 404
+
+
+class ConflictError(MyNetError):
+    """HTTP 409 referential integrity or uniqueness conflict error."""
+
+    code: str = "ENTITY_IN_USE"
+    http_status: int = 409

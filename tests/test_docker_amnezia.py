@@ -1,0 +1,744 @@
+"""Unit tests for Docker/Amnezia auto-discovery and client synchronization."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import json
+import re
+import sys
+import unittest
+
+from mynet.constants import MyNetError
+from mynet.docker_amnezia import (
+    AmneziaDockerClient,
+    CommandResult,
+    default_command_runner,
+    make_client_id,
+    merge_clients,
+    parse_awg_dump_peers,
+    parse_clients_table,
+    parse_server_conf_peers,
+)
+
+PUBKEY_PC = "PcClientPublicKey0123456789abcdefABCDEF0001="
+PUBKEY_PHONE = "PhoneClientPubKey0123456789abcdefABCDEF0002="
+PUBKEY_UNLISTED = "UnlistedPeerPubKey0123456789abcdefABCDE0003="
+PUBKEY_IPV6_ONLY = "IPv6OnlyPeerPubKey0123456789abcdefABCDE0004="
+SERVER_PRIVKEY = "ServerPrivateKey0123456789abcdefABCDEF00000="
+SERVER_PUBKEY = "ServerPublicKey0123456789abcdefABCDEF000000="
+
+
+class FakeRunner:
+    """Deterministic mock command runner keyed by command tuple or custom handler."""
+
+    def __init__(self, responses: dict[tuple[str, ...], list[CommandResult] | CommandResult]) -> None:
+        self._responses = {
+            tuple(cmd): (list(val) if isinstance(val, list) else [val])
+            for cmd, val in responses.items()
+        }
+        self.calls: list[tuple[tuple[str, ...], float]] = []
+
+    def __call__(self, cmd: Sequence[str], timeout: float = 15.0) -> CommandResult:
+        key = tuple(str(part) for part in cmd)
+        self.calls.append((key, timeout))
+        queue = self._responses.get(key)
+        if not queue:
+            return CommandResult(returncode=1, stdout="", stderr=f"unmocked command: {' '.join(key)}")
+        if len(queue) > 1:
+            return queue.pop(0)
+        return queue[0]
+
+
+class TestContainerDiscoveryAndNetwork(unittest.TestCase):
+    """Tests for container lookup, command execution, and shared Docker network setup."""
+
+    def test_default_command_runner_executes_stdlib_python(self) -> None:
+        res = default_command_runner([sys.executable, "-c", "print('mynet-ok')"], timeout=5.0)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "mynet-ok")
+        self.assertEqual(res.stderr, "")
+
+    def test_find_amnezia_container_prefers_awg2_over_awg(self) -> None:
+        runner = FakeRunner(
+            {
+                ("docker", "ps", "--format", "{{.Names}}"): CommandResult(
+                    returncode=0,
+                    stdout="amnezia-dns\namnezia-awg\namnezia-awg2\nmynet\n",
+                    stderr="",
+                )
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        self.assertEqual(client.find_amnezia_container(), "amnezia-awg2")
+
+    def test_find_amnezia_container_detects_awg_v1_and_prefix_fallback(self) -> None:
+        runner_v1 = FakeRunner(
+            {
+                ("docker", "ps", "--format", "{{.Names}}"): CommandResult(
+                    returncode=0,
+                    stdout="amnezia-dns\namnezia-awg\n",
+                    stderr="",
+                )
+            }
+        )
+        self.assertEqual(AmneziaDockerClient(runner=runner_v1).find_amnezia_container(), "amnezia-awg")
+
+        runner_prefix = FakeRunner(
+            {
+                ("docker", "ps", "--format", "{{.Names}}"): CommandResult(
+                    returncode=0,
+                    stdout="amnezia-dns\namnezia-xray\namnezia-awg-custom\n",
+                    stderr="",
+                )
+            }
+        )
+        self.assertEqual(
+            AmneziaDockerClient(runner=runner_prefix).find_amnezia_container(),
+            "amnezia-awg-custom",
+        )
+
+    def test_find_amnezia_container_raises_503_when_missing(self) -> None:
+        runner = FakeRunner(
+            {
+                ("docker", "ps", "--format", "{{.Names}}"): CommandResult(
+                    returncode=0,
+                    stdout="amnezia-dns\nmynet\n",
+                    stderr="",
+                )
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        with self.assertRaises(MyNetError) as ctx:
+            client.find_amnezia_container()
+        self.assertEqual(ctx.exception.code, "AMNEZIA_CONTAINER_NOT_FOUND")
+        self.assertEqual(ctx.exception.http_status, 503)
+
+    def test_exec_in_container_check_behavior(self) -> None:
+        runner = FakeRunner(
+            {
+                ("docker", "exec", "amnezia-awg2", "ipset", "--version"): CommandResult(
+                    returncode=127,
+                    stdout="",
+                    stderr="ipset: not found\n",
+                )
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+
+        res = client.exec_in_container("amnezia-awg2", ["ipset", "--version"], check=False)
+        self.assertEqual(res.returncode, 127)
+
+        with self.assertRaises(MyNetError) as ctx:
+            client.exec_in_container("amnezia-awg2", ["ipset", "--version"], check=True)
+        self.assertEqual(ctx.exception.code, "DOCKER_EXEC_FAILED")
+        self.assertEqual(ctx.exception.http_status, 500)
+        self.assertEqual(ctx.exception.details["container"], "amnezia-awg2")
+
+    def test_ensure_shared_network_connects_mynet_and_handles_host_mode(self) -> None:
+        amnezia_inspect = json.dumps(
+            [
+                {
+                    "State": {"Running": True, "Status": "running"},
+                    "NetworkSettings": {
+                        "Networks": {
+                            "bridge": {
+                                "IPAddress": "172.17.0.2",
+                                "Gateway": "172.17.0.1",
+                            },
+                            "amnezia-dns-net": {
+                                "IPAddress": "172.29.172.2",
+                                "Gateway": "172.29.172.1",
+                            },
+                        }
+                    },
+                }
+            ]
+        )
+        mynet_before = json.dumps(
+            [
+                {
+                    "State": {"Running": True, "Status": "running"},
+                    "NetworkSettings": {
+                        "Networks": {
+                            "bridge": {
+                                "IPAddress": "172.17.0.5",
+                                "Gateway": "172.17.0.1",
+                            }
+                        }
+                    },
+                }
+            ]
+        )
+        mynet_after = json.dumps(
+            [
+                {
+                    "State": {"Running": True, "Status": "running"},
+                    "NetworkSettings": {
+                        "Networks": {
+                            "bridge": {
+                                "IPAddress": "172.17.0.5",
+                                "Gateway": "172.17.0.1",
+                            },
+                            "amnezia-dns-net": {
+                                "IPAddress": "172.29.172.10",
+                                "Gateway": "172.29.172.1",
+                            },
+                        }
+                    },
+                }
+            ]
+        )
+
+        runner = FakeRunner(
+            {
+                ("docker", "inspect", "amnezia-awg2"): CommandResult(0, amnezia_inspect, ""),
+                ("docker", "inspect", "mynet"): [
+                    CommandResult(0, mynet_before, ""),
+                    CommandResult(0, mynet_after, ""),
+                ],
+                ("docker", "network", "connect", "amnezia-dns-net", "mynet"): CommandResult(0, "", ""),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        net_info = client.ensure_shared_network("amnezia-awg2", self_container="mynet")
+        self.assertEqual(
+            net_info,
+            {
+                "network_name": "amnezia-dns-net",
+                "amnezia_docker_ip": "172.29.172.2",
+                "docker_gateway": "172.29.172.1",
+                "mynet_docker_ip": "172.29.172.10",
+            },
+        )
+        self.assertIn(
+            (("docker", "network", "connect", "amnezia-dns-net", "mynet"), 15.0),
+            runner.calls,
+        )
+
+        # Second call when already attached should NOT invoke `docker network connect` again.
+        runner_already = FakeRunner(
+            {
+                ("docker", "inspect", "amnezia-awg2"): CommandResult(0, amnezia_inspect, ""),
+                ("docker", "inspect", "mynet"): CommandResult(0, mynet_after, ""),
+            }
+        )
+        net_already = AmneziaDockerClient(runner=runner_already).ensure_shared_network("amnezia-awg2")
+        self.assertEqual(net_already["mynet_docker_ip"], "172.29.172.10")
+        self.assertNotIn(
+            ("docker", "network", "connect", "amnezia-dns-net", "mynet"),
+            [c[0] for c in runner_already.calls],
+        )
+
+        # Host-mode execution where `mynet` container does not exist.
+        runner_host = FakeRunner(
+            {
+                ("docker", "inspect", "amnezia-awg2"): CommandResult(0, amnezia_inspect, ""),
+                ("docker", "inspect", "mynet"): CommandResult(1, "", "Error: No such object: mynet"),
+            }
+        )
+        net_host = AmneziaDockerClient(runner=runner_host).ensure_shared_network("amnezia-awg2")
+        self.assertEqual(
+            net_host,
+            {
+                "network_name": "amnezia-dns-net",
+                "amnezia_docker_ip": "172.29.172.2",
+                "docker_gateway": "172.29.172.1",
+                "mynet_docker_ip": None,
+            },
+        )
+
+
+class TestAmneziaParamsDiscovery(unittest.TestCase):
+    """Tests for interface filtering, IP/subnet parsing, and DNS auto-discovery."""
+
+    def test_discover_params_ignores_mynet_interfaces_and_detects_amnezia_dns(self) -> None:
+        dns_inspect = json.dumps(
+            [
+                {
+                    "State": {"Running": True, "Status": "running"},
+                    "NetworkSettings": {
+                        "Networks": {
+                            "amnezia-dns-net": {
+                                "IPAddress": "172.29.172.254",
+                                "Gateway": "172.29.172.1",
+                            }
+                        }
+                    },
+                }
+            ]
+        )
+        runner = FakeRunner(
+            {
+                ("docker", "ps", "--format", "{{.Names}}"): CommandResult(
+                    0, "amnezia-awg2\namnezia-dns\n", ""
+                ),
+                ("docker", "exec", "amnezia-awg2", "ls", "-1", "/opt/amnezia/awg2"): CommandResult(
+                    2, "", "No such file or directory"
+                ),
+                ("docker", "exec", "amnezia-awg2", "ls", "-1", "/opt/amnezia/awg"): CommandResult(
+                    0, "awg0.conf\nclientsTable\nwireguard_server_public_key.key\n", ""
+                ),
+                ("docker", "exec", "amnezia-awg2", "awg", "show", "interfaces"): CommandResult(
+                    0, "mynet0 mynet1 awg0 mynet2\n", ""
+                ),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): CommandResult(
+                    0,
+                    "4: awg0    inet 10.8.2.1/24 scope global awg0\\       valid_lft forever\n",
+                    "",
+                ),
+                ("docker", "inspect", "amnezia-dns"): CommandResult(0, dns_inspect, ""),
+            }
+        )
+
+        params = AmneziaDockerClient(runner=runner).discover_amnezia_params()
+        self.assertEqual(params["container_name"], "amnezia-awg2")
+        self.assertEqual(params["interface"], "awg0")
+        self.assertEqual(params["gateway_ip"], "10.8.2.1")
+        self.assertEqual(params["subnet"], "10.8.2.0/24")
+        self.assertEqual(params["dns_ip"], "172.29.172.254")
+        self.assertEqual(params["config_dir"], "/opt/amnezia/awg")
+        self.assertRegex(params["last_sync_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_discover_params_wg_fallback_conf_slash32_expansion_and_dnat_dns(self) -> None:
+        # `awg show interfaces` returns only `mynet0`; `wg show interfaces` returns `mynet0 wg0`.
+        # `ip addr` returns empty; `wg0.conf` has IPv6 + IPv4 /32 (must expand to /24).
+        # `amnezia-dns` container is absent, but iptables PREROUTING has port 53 DNAT.
+        wg0_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {SERVER_PRIVKEY}\n"
+            "Address = fd86:ea04:1115::1/64, 10.15.0.1/32\n"
+            "ListenPort = 51820\n"
+        )
+        nat_rules = (
+            "-P PREROUTING ACCEPT\n"
+            "-A PREROUTING -i wg0 -p udp -m udp --dport 53 -j DNAT --to-destination 172.29.172.254:53\n"
+        )
+        runner = FakeRunner(
+            {
+                ("docker", "exec", "amnezia-awg", "ls", "-1", "/opt/amnezia/awg2"): CommandResult(
+                    0, "wg0.conf\nclientsTable\n", ""
+                ),
+                ("docker", "exec", "amnezia-awg", "ls", "-1", "/opt/amnezia/awg"): CommandResult(
+                    0, "", ""
+                ),
+                ("docker", "exec", "amnezia-awg", "awg", "show", "interfaces"): CommandResult(
+                    0, "mynet0\n", ""
+                ),
+                ("docker", "exec", "amnezia-awg", "wg", "show", "interfaces"): CommandResult(
+                    0, "mynet0 wg0\n", ""
+                ),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "wg0",
+                ): CommandResult(0, "", ""),
+                ("docker", "exec", "amnezia-awg", "cat", "/opt/amnezia/awg2/wg0.conf"): CommandResult(
+                    0, wg0_conf, ""
+                ),
+                ("docker", "inspect", "amnezia-dns"): CommandResult(1, "", "No such object"),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg",
+                    "iptables",
+                    "-t",
+                    "nat",
+                    "-S",
+                    "PREROUTING",
+                ): CommandResult(0, nat_rules, ""),
+            }
+        )
+
+        params = AmneziaDockerClient(runner=runner).discover_amnezia_params("amnezia-awg")
+        self.assertEqual(params["config_dir"], "/opt/amnezia/awg2")
+        self.assertEqual(params["interface"], "wg0")
+        self.assertEqual(params["gateway_ip"], "10.15.0.1")
+        self.assertEqual(params["subnet"], "10.15.0.0/24")
+        self.assertEqual(params["dns_ip"], "172.29.172.254")
+
+    def test_discover_params_full_fallbacks_to_10_8_1_1_and_gateway_dns(self) -> None:
+        exited_dns = json.dumps(
+            [
+                {
+                    "State": {"Running": False, "Status": "exited"},
+                    "NetworkSettings": {"Networks": {"amnezia-dns-net": {"IPAddress": ""}}},
+                }
+            ]
+        )
+        runner = FakeRunner(
+            {
+                ("docker", "inspect", "amnezia-dns"): CommandResult(0, exited_dns, ""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "iptables",
+                    "-t",
+                    "nat",
+                    "-S",
+                    "PREROUTING",
+                ): CommandResult(0, "-P PREROUTING ACCEPT\n", ""),
+            }
+        )
+        params = AmneziaDockerClient(runner=runner).discover_amnezia_params("amnezia-awg2")
+        self.assertEqual(params["container_name"], "amnezia-awg2")
+        self.assertEqual(params["config_dir"], "/opt/amnezia/awg")
+        self.assertEqual(params["interface"], "awg0")
+        self.assertEqual(params["gateway_ip"], "10.8.1.1")
+        self.assertEqual(params["subnet"], "10.8.1.0/24")
+        self.assertEqual(params["dns_ip"], "10.8.1.1")
+
+
+class TestParsersAndClientSync(unittest.TestCase):
+    """Tests for `clientsTable`, `awg0.conf`, `awg show dump` parsers and `merge_clients`."""
+
+    def test_parse_clients_table_real_format_and_empty_inputs(self) -> None:
+        self.assertEqual(parse_clients_table(""), {})
+        self.assertEqual(parse_clients_table("   \n  "), {})
+        self.assertEqual(parse_clients_table("not-valid-json"), {})
+
+        raw_table = json.dumps(
+            [
+                {
+                    "clientId": PUBKEY_PC,
+                    "userData": {
+                        "clientName": "Домашний ПК",
+                        "creationDate": "Thu Jan 15 10:20:30 2026",
+                    },
+                },
+                {
+                    "clientId": PUBKEY_PHONE,
+                    "userData": {
+                        "allowedIps": "fd86:ea04:1115::3/128, 10.8.1.3/32",
+                        "clientName": "Смартфон",
+                    },
+                },
+            ],
+            ensure_ascii=False,
+        )
+        parsed = parse_clients_table(raw_table)
+        self.assertEqual(
+            parsed,
+            {
+                PUBKEY_PC: {"name": "Домашний ПК", "ip": None},
+                PUBKEY_PHONE: {"name": "Смартфон", "ip": "10.8.1.3"},
+            },
+        )
+
+    def test_parse_server_conf_peers_ignores_ipv6(self) -> None:
+        raw_conf = f"""
+[Interface]
+PrivateKey = {SERVER_PRIVKEY}
+Address = 10.8.1.1/24
+ListenPort = 51820
+Jc = 4
+Jmin = 40
+Jmax = 70
+
+[Peer]
+# Desktop client
+PublicKey = {PUBKEY_PC}
+PresharedKey = OptionalPsk0123456789abcdefABCDEF0000000000=
+AllowedIPs = 10.8.1.2/32, fd86:ea04:1115::2/128
+
+[Peer]
+PublicKey = {PUBKEY_PHONE}
+AllowedIPs = fd86:ea04:1115::3/128, 10.8.1.3/32
+
+[Peer]
+PublicKey = {PUBKEY_IPV6_ONLY}
+AllowedIPs = fd86:ea04:1115::99/128
+"""
+        peers = parse_server_conf_peers(raw_conf)
+        self.assertEqual(
+            peers,
+            {
+                PUBKEY_PC: "10.8.1.2",
+                PUBKEY_PHONE: "10.8.1.3",
+            },
+        )
+
+    def test_parse_awg_dump_peers_8_columns(self) -> None:
+        raw_dump = "\n".join(
+            [
+                f"{SERVER_PRIVKEY}\t{SERVER_PUBKEY}\t51820\toff",
+                (
+                    f"{PUBKEY_PC}\t(none)\t198.51.100.44:53210\t"
+                    "10.8.1.2/32,fd86:ea04:1115::2/128\t1768478400\t104857600\t52428800\t25"
+                ),
+                (
+                    f"{PUBKEY_PHONE}\tOptionalPsk=\t(none)\t"
+                    "10.8.1.3/32\t0\t0\t0\toff"
+                ),
+            ]
+        )
+        parsed = parse_awg_dump_peers(raw_dump)
+        self.assertEqual(set(parsed.keys()), {PUBKEY_PC, PUBKEY_PHONE})
+
+        pc = parsed[PUBKEY_PC]
+        self.assertEqual(pc["ip"], "10.8.1.2")
+        self.assertEqual(pc["endpoint"], "198.51.100.44:53210")
+        self.assertEqual(pc["latest_handshake"], 1768478400)
+        self.assertEqual(pc["rx_bytes"], 104857600)
+        self.assertEqual(pc["tx_bytes"], 52428800)
+        self.assertEqual(pc["persistent_keepalive"], 25)
+
+        phone = parsed[PUBKEY_PHONE]
+        self.assertEqual(phone["ip"], "10.8.1.3")
+        self.assertIsNone(phone["endpoint"])
+        self.assertEqual(phone["latest_handshake"], 0)
+        self.assertEqual(phone["rx_bytes"], 0)
+        self.assertEqual(phone["tx_bytes"], 0)
+        self.assertEqual(phone["persistent_keepalive"], 0)
+
+    def test_merge_clients_lifecycle_add_rename_delete_reappear(self) -> None:
+        # 1. Initial sync: add 2 clients (ПК and Смартфон).
+        step1 = merge_clients(
+            existing_clients=[],
+            active_peers=[
+                {"public_key": PUBKEY_PC, "name": "Домашний ПК", "ip": "10.8.1.2"},
+                {"public_key": PUBKEY_PHONE, "name": "Смартфон", "ip": "10.8.1.3"},
+            ],
+        )
+        self.assertEqual(len(step1), 2)
+        pc_id = make_client_id(PUBKEY_PC)
+        phone_id = make_client_id(PUBKEY_PHONE)
+        self.assertTrue(re.match(r"^cli_[0-9a-f]{12}$", pc_id))
+        self.assertEqual(
+            step1,
+            [
+                {
+                    "id": pc_id,
+                    "public_key": PUBKEY_PC,
+                    "name": "Домашний ПК",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": phone_id,
+                    "public_key": PUBKEY_PHONE,
+                    "name": "Смартфон",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,
+                },
+            ],
+        )
+
+        # 2. Rename Смартфон -> iPhone 15 in Amnezia: IDs remain identical.
+        step2 = merge_clients(
+            existing_clients=step1,
+            active_peers=[
+                {"public_key": PUBKEY_PC, "name": "Домашний ПК", "ip": "10.8.1.2"},
+                {"public_key": PUBKEY_PHONE, "name": "iPhone 15", "ip": "10.8.1.3"},
+            ],
+        )
+        self.assertEqual(step2[0]["id"], pc_id)
+        self.assertEqual(step2[1]["id"], phone_id)
+        self.assertEqual(step2[1]["name"], "iPhone 15")
+        self.assertTrue(step2[1]["present_in_amnezia"])
+
+        # 3. Delete Домашний ПК in Amnezia: record is kept with old id and present_in_amnezia=False.
+        step3 = merge_clients(
+            existing_clients=step2,
+            active_peers=[
+                {"public_key": PUBKEY_PHONE, "name": "iPhone 15", "ip": "10.8.1.3"},
+            ],
+        )
+        self.assertEqual(len(step3), 2)
+        self.assertEqual(
+            step3[0],
+            {
+                "id": pc_id,
+                "public_key": PUBKEY_PC,
+                "name": "Домашний ПК",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": False,
+            },
+        )
+        self.assertTrue(step3[1]["present_in_amnezia"])
+
+        # 4. Re-appearance of Домашний ПК in Amnezia: present_in_amnezia becomes True again with same id.
+        step4 = merge_clients(
+            existing_clients=step3,
+            active_peers=[
+                {"public_key": PUBKEY_PC, "name": "Рабочий ПК", "ip": "10.8.1.2"},
+                {"public_key": PUBKEY_PHONE, "name": "iPhone 15", "ip": "10.8.1.3"},
+            ],
+        )
+        self.assertEqual(step4[0]["id"], pc_id)
+        self.assertEqual(step4[0]["name"], "Рабочий ПК")
+        self.assertTrue(step4[0]["present_in_amnezia"])
+        self.assertEqual(step4[1]["id"], phone_id)
+        self.assertTrue(step4[1]["present_in_amnezia"])
+
+    def test_merge_clients_preserves_custom_id_and_resolves_id_collision(self) -> None:
+        # Suppose an existing entry artificially occupies `make_client_id(PUBKEY_PHONE)` for another key.
+        colliding_id = make_client_id(PUBKEY_PHONE)
+        existing = [
+            {
+                "id": colliding_id,
+                "public_key": PUBKEY_PC,
+                "name": "ПК",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+            }
+        ]
+        merged = merge_clients(
+            existing_clients=existing,
+            active_peers=[
+                {"public_key": PUBKEY_PHONE, "name": "Смартфон", "ip": "10.8.1.3"},
+            ],
+        )
+        self.assertEqual(merged[0]["id"], colliding_id)
+        self.assertFalse(merged[0]["present_in_amnezia"])
+        self.assertEqual(merged[1]["id"], f"{colliding_id}_2")
+        self.assertTrue(merged[1]["present_in_amnezia"])
+
+    def test_sync_with_amnezia_end_to_end(self) -> None:
+        clients_table_json = json.dumps(
+            [
+                {"clientId": PUBKEY_PC, "userData": {"clientName": "ПК"}},
+            ],
+            ensure_ascii=False,
+        )
+        awg0_conf = (
+            "[Interface]\n"
+            f"PrivateKey = {SERVER_PRIVKEY}\n"
+            "Address = 10.8.1.1/24\n\n"
+            "[Peer]\n"
+            f"PublicKey = {PUBKEY_PC}\n"
+            "AllowedIPs = 10.8.1.2/32\n"
+        )
+        awg_dump = "\n".join(
+            [
+                f"{SERVER_PRIVKEY}\t{SERVER_PUBKEY}\t51820\toff",
+                f"{PUBKEY_PC}\t(none)\t203.0.113.10:40123\t10.8.1.2/32\t1768478400\t1024\t2048\t25",
+                f"{PUBKEY_UNLISTED}\t(none)\t(none)\t10.8.1.4/32\t0\t0\t0\t25",
+            ]
+        )
+        runner = FakeRunner(
+            {
+                ("docker", "ps", "--format", "{{.Names}}"): CommandResult(0, "amnezia-awg2\n", ""),
+                ("docker", "exec", "amnezia-awg2", "ls", "-1", "/opt/amnezia/awg2"): CommandResult(
+                    2, "", ""
+                ),
+                ("docker", "exec", "amnezia-awg2", "ls", "-1", "/opt/amnezia/awg"): CommandResult(
+                    0, "awg0.conf\nclientsTable\n", ""
+                ),
+                ("docker", "exec", "amnezia-awg2", "awg", "show", "interfaces"): CommandResult(
+                    0, "awg0 mynet0\n", ""
+                ),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): CommandResult(0, "3: awg0    inet 10.8.1.1/24 scope global awg0\n", ""),
+                ("docker", "inspect", "amnezia-dns"): CommandResult(1, "", ""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "iptables",
+                    "-t",
+                    "nat",
+                    "-S",
+                    "PREROUTING",
+                ): CommandResult(0, "-P PREROUTING ACCEPT\n", ""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "cat",
+                    "/opt/amnezia/awg/clientsTable",
+                ): CommandResult(0, clients_table_json, ""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "cat",
+                    "/opt/amnezia/awg/awg0.conf",
+                ): CommandResult(0, awg0_conf, ""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "awg",
+                    "show",
+                    "awg0",
+                    "dump",
+                ): CommandResult(0, awg_dump, ""),
+            }
+        )
+
+        existing = [
+            {
+                "id": "client_legacy_phone",
+                "public_key": PUBKEY_PHONE,
+                "name": "Старый телефон",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": True,
+            }
+        ]
+        amnezia_dict, merged = AmneziaDockerClient(runner=runner).sync_with_amnezia(existing)
+        self.assertEqual(amnezia_dict["container_name"], "amnezia-awg2")
+        self.assertEqual(amnezia_dict["interface"], "awg0")
+        self.assertEqual(amnezia_dict["gateway_ip"], "10.8.1.1")
+        self.assertEqual(amnezia_dict["subnet"], "10.8.1.0/24")
+        self.assertEqual(amnezia_dict["dns_ip"], "10.8.1.1")
+        self.assertEqual(amnezia_dict["config_dir"], "/opt/amnezia/awg")
+
+        self.assertEqual(
+            merged,
+            [
+                {
+                    "id": "client_legacy_phone",
+                    "public_key": PUBKEY_PHONE,
+                    "name": "Старый телефон",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": False,
+                },
+                {
+                    "id": make_client_id(PUBKEY_PC),
+                    "public_key": PUBKEY_PC,
+                    "name": "ПК",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": make_client_id(PUBKEY_UNLISTED),
+                    "public_key": PUBKEY_UNLISTED,
+                    "name": "Клиент 10.8.1.4",
+                    "ip": "10.8.1.4",
+                    "present_in_amnezia": True,
+                },
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
