@@ -8,7 +8,36 @@ import re
 import sys
 import unittest
 
-from mynet.constants import MyNetError
+from mynet.constants import (
+    CONNMARK_HIGH_MASK,
+    CONNMARK_LOW_MASK,
+    DEFAULT_DATA_DIR,
+    DEFAULT_IPSETS_STATUS_PATH,
+    DEFAULT_RUNTIME_STATE_PATH,
+    DIR_DIRECT_MARK,
+    DIR_LOCAL_MARK,
+    DIR_ROUTE_MAX_INDEX,
+    DIR_ROUTE_MIN_INDEX,
+    DROP_MARK,
+    IP_RULE_BASE_PRIORITY,
+    IP_RULE_BLOCK_SIZE,
+    IP_RULE_FWMARK_OFFSET,
+    IP_RULE_MAX_PRIORITY,
+    IP_RULE_OIF_OFFSET,
+    IPTABLES_CHAIN_PREFIX,
+    IPTABLES_CLASSIFY_CHAIN,
+    IPTABLES_FILTER_FORWARD_CHAIN,
+    IPTABLES_MANGLE_FORWARD_CHAIN,
+    IPTABLES_MANGLE_INPUT_CHAIN,
+    IPTABLES_MANGLE_OUTPUT_CHAIN,
+    IPTABLES_MANGLE_PREROUTING_CHAIN,
+    IPTABLES_NAT_POSTROUTING_CHAIN,
+    IPTABLES_NAT_PREROUTING_CHAIN,
+    IPTABLES_STATS_CHAIN,
+    MAX_INTERFACES,
+    TUNNEL_MARK_BASE,
+    MyNetError,
+)
 from mynet.docker_amnezia import (
     AmneziaDockerClient,
     CommandResult,
@@ -17,6 +46,7 @@ from mynet.docker_amnezia import (
     merge_clients,
     parse_awg_dump_peers,
     parse_clients_table,
+    parse_default_route,
     parse_server_conf_peers,
 )
 
@@ -47,6 +77,28 @@ class FakeRunner:
         if len(queue) > 1:
             return queue.pop(0)
         return queue[0]
+
+
+class StdinFakeRunner:
+    """Mock command runner that records `input_text` alongside command and timeout."""
+
+    def __init__(self, responses: dict[tuple[str, ...], CommandResult]) -> None:
+        self._responses = {tuple(cmd): val for cmd, val in responses.items()}
+        self.calls: list[tuple[tuple[str, ...], float, str | None]] = []
+
+    def __call__(
+        self,
+        cmd: Sequence[str],
+        timeout: float = 15.0,
+        *,
+        input_text: str | None = None,
+    ) -> CommandResult:
+        key = tuple(str(part) for part in cmd)
+        self.calls.append((key, timeout, input_text))
+        return self._responses.get(
+            key,
+            CommandResult(returncode=1, stdout="", stderr=f"unmocked command: {' '.join(key)}"),
+        )
 
 
 class TestContainerDiscoveryAndNetwork(unittest.TestCase):
@@ -738,6 +790,242 @@ AllowedIPs = fd86:ea04:1115::99/128
                 },
             ],
         )
+
+
+class TestStdinIpsetGatewayAndConstants(unittest.TestCase):
+    """Tests for stdin piping, ipset auto-install, default route parsing, and Sprint 2 constants."""
+
+    def test_default_command_runner_passes_input_text(self) -> None:
+        res = default_command_runner(
+            [sys.executable, "-c", "import sys; print(sys.stdin.read().upper())"],
+            timeout=5.0,
+            input_text="mynet-secret-payload",
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "MYNET-SECRET-PAYLOAD")
+        self.assertEqual(res.stderr, "")
+
+    def test_exec_in_container_with_stdin_adds_i_flag_and_never_leaks_stdin_on_error(self) -> None:
+        secret_payload = "PrivateKey = SuperSecretTunnelKey1234567890=\n"
+        runner = StdinFakeRunner(
+            {
+                ("docker", "exec", "-i", "amnezia-awg2", "ipset", "restore", "-exist"): CommandResult(
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                ),
+                ("docker", "exec", "-i", "amnezia-awg2", "sh", "-c", "cat > /tmp/mynet0.conf"): CommandResult(
+                    returncode=1,
+                    stdout="",
+                    stderr="permission denied\n",
+                ),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+
+        ok_res = client.exec_in_container(
+            "amnezia-awg2",
+            ["ipset", "restore", "-exist"],
+            timeout=20.0,
+            stdin="create mynet_tmp_test hash:net\n",
+        )
+        self.assertEqual(ok_res.returncode, 0)
+        self.assertEqual(
+            runner.calls[0],
+            (
+                ("docker", "exec", "-i", "amnezia-awg2", "ipset", "restore", "-exist"),
+                20.0,
+                "create mynet_tmp_test hash:net\n",
+            ),
+        )
+
+        with self.assertRaises(MyNetError) as ctx:
+            client.exec_in_container(
+                "amnezia-awg2",
+                ["sh", "-c", "cat > /tmp/mynet0.conf"],
+                check=True,
+                stdin=secret_payload,
+            )
+
+        err = ctx.exception
+        self.assertEqual(err.code, "DOCKER_EXEC_FAILED")
+        self.assertEqual(err.http_status, 500)
+        self.assertNotIn(secret_payload.strip(), err.message)
+        self.assertNotIn("SuperSecretTunnelKey", err.message)
+        self.assertNotIn("SuperSecretTunnelKey", json.dumps(err.details))
+        self.assertNotIn("stdin", err.details)
+
+    def test_exec_in_container_without_stdin_preserves_two_arg_runner_compat(self) -> None:
+        runner = FakeRunner(
+            {
+                ("docker", "exec", "amnezia-awg2", "echo", "ok"): CommandResult(
+                    returncode=0,
+                    stdout="ok\n",
+                    stderr="",
+                )
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        res = client.exec_in_container("amnezia-awg2", ["echo", "ok"], stdin=None)
+        self.assertEqual(res.stdout.strip(), "ok")
+        self.assertEqual(
+            runner.calls,
+            [(("docker", "exec", "amnezia-awg2", "echo", "ok"), 15.0)],
+        )
+
+    def test_ensure_ipset_installed_when_already_present(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v ipset >/dev/null 2>&1",
+                ): CommandResult(returncode=0, stdout="", stderr="")
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_ipset_installed("amnezia-awg2")
+        self.assertFalse(installed_now)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertNotIn("apk", [part for call in runner.calls for part in call[0]])
+
+    def test_ensure_ipset_installed_installs_via_apk_when_missing(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v ipset >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "ipset",
+                ): CommandResult(returncode=0, stdout="OK: 15 MiB in 20 packages\n", stderr=""),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_ipset_installed("amnezia-awg2")
+        self.assertTrue(installed_now)
+        self.assertEqual(
+            runner.calls[1],
+            (("docker", "exec", "amnezia-awg2", "apk", "add", "--no-cache", "ipset"), 60.0),
+        )
+
+    def test_parse_default_route_variants_and_filtering(self) -> None:
+        self.assertEqual(
+            parse_default_route("default via 172.29.172.1 dev eth0\n"),
+            ("172.29.172.1", "eth0"),
+        )
+        self.assertEqual(
+            parse_default_route("default via 172.29.172.1 dev eth0 proto dhcp metric 100\n"),
+            ("172.29.172.1", "eth0"),
+        )
+        self.assertEqual(
+            parse_default_route(
+                "default via 10.9.0.1 dev mynet0 metric 50\n"
+                "default via 0.0.0.0 dev eth1\n"
+                "default via not-an-ip dev eth2\n"
+                "default via 172.17.0.1 dev eth0 metric 100\n"
+            ),
+            ("172.17.0.1", "eth0"),
+        )
+        self.assertIsNone(parse_default_route(""))
+        self.assertIsNone(parse_default_route("   \n"))
+        self.assertIsNone(parse_default_route("default dev mynet0 scope link\n"))
+        self.assertIsNone(parse_default_route("default via 10.9.0.1 dev mynet12\n"))
+        self.assertIsNone(parse_default_route("10.8.1.0/24 dev awg0 proto kernel scope link\n"))
+
+    def test_get_default_gateway_success_and_error(self) -> None:
+        runner_ok = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "route",
+                    "show",
+                    "default",
+                ): CommandResult(
+                    returncode=0,
+                    stdout="default via 172.29.172.1 dev eth0 proto dhcp metric 100\n",
+                    stderr="",
+                )
+            }
+        )
+        self.assertEqual(
+            AmneziaDockerClient(runner=runner_ok).get_default_gateway("amnezia-awg2"),
+            ("172.29.172.1", "eth0"),
+        )
+
+        runner_err = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "route",
+                    "show",
+                    "default",
+                ): CommandResult(returncode=2, stdout="", stderr="ip: error")
+            }
+        )
+        self.assertIsNone(
+            AmneziaDockerClient(runner=runner_err).get_default_gateway("amnezia-awg2")
+        )
+
+    def test_network_schema_constants_invariants(self) -> None:
+        self.assertLessEqual(IP_RULE_FWMARK_OFFSET + MAX_INTERFACES, IP_RULE_OIF_OFFSET)
+        self.assertLessEqual(IP_RULE_OIF_OFFSET + MAX_INTERFACES, IP_RULE_BLOCK_SIZE)
+        self.assertLessEqual(IP_RULE_BASE_PRIORITY + IP_RULE_BLOCK_SIZE, IP_RULE_MAX_PRIORITY)
+        self.assertLess(IP_RULE_MAX_PRIORITY, 32766)
+
+        self.assertLess(TUNNEL_MARK_BASE + MAX_INTERFACES, DROP_MARK)
+        self.assertEqual(TUNNEL_MARK_BASE & CONNMARK_LOW_MASK, TUNNEL_MARK_BASE)
+        self.assertEqual(TUNNEL_MARK_BASE & CONNMARK_HIGH_MASK, 0)
+        self.assertEqual(DROP_MARK & CONNMARK_LOW_MASK, DROP_MARK)
+        self.assertEqual(DROP_MARK & CONNMARK_HIGH_MASK, 0)
+        self.assertEqual(DIR_LOCAL_MARK & CONNMARK_HIGH_MASK, DIR_LOCAL_MARK)
+        self.assertEqual(DIR_LOCAL_MARK & CONNMARK_LOW_MASK, 0)
+        self.assertEqual(DIR_DIRECT_MARK & CONNMARK_HIGH_MASK, DIR_DIRECT_MARK)
+        self.assertEqual(DIR_DIRECT_MARK & CONNMARK_LOW_MASK, 0)
+        self.assertEqual(DIR_LOCAL_MARK, 0x00010000)
+        self.assertEqual(DIR_DIRECT_MARK, 0x00020000)
+        self.assertGreater(DIR_ROUTE_MIN_INDEX << 16, DIR_DIRECT_MARK)
+        self.assertEqual(DIR_ROUTE_MAX_INDEX << 16, CONNMARK_HIGH_MASK)
+
+        chain_names = (
+            IPTABLES_STATS_CHAIN,
+            IPTABLES_MANGLE_PREROUTING_CHAIN,
+            IPTABLES_CLASSIFY_CHAIN,
+            IPTABLES_MANGLE_FORWARD_CHAIN,
+            IPTABLES_MANGLE_INPUT_CHAIN,
+            IPTABLES_MANGLE_OUTPUT_CHAIN,
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            IPTABLES_NAT_PREROUTING_CHAIN,
+            IPTABLES_NAT_POSTROUTING_CHAIN,
+        )
+        for chain in chain_names:
+            with self.subTest(chain=chain):
+                self.assertTrue(chain.startswith(IPTABLES_CHAIN_PREFIX))
+        self.assertEqual(len(set(chain_names)), len(chain_names))
+
+        self.assertTrue(DEFAULT_IPSETS_STATUS_PATH.startswith(f"{DEFAULT_DATA_DIR}/"))
+        self.assertTrue(DEFAULT_RUNTIME_STATE_PATH.startswith(f"{DEFAULT_DATA_DIR}/"))
 
 
 if __name__ == "__main__":

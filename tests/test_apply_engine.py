@@ -1,0 +1,1108 @@
+"""End-to-end unit and integration tests for `mynet.apply_engine`."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Sequence
+import io
+import json
+from pathlib import Path
+import re
+import shlex
+import tempfile
+from typing import Any
+import unittest
+from unittest import mock
+
+from mynet.apply_engine import ApplyEngine, ApplyResult, UninstallResult, main
+from mynet.constants import (
+    BLACKHOLE_ROUTE_TABLE,
+    DIR_DIRECT_MARK,
+    DIR_LOCAL_MARK,
+    IPTABLES_STATS_CHAIN,
+    MyNetError,
+)
+from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
+from mynet.env import EnvConfig
+from mynet.ipset_manager import IPSetManager
+from mynet.net_rules import TrafficCounter
+from mynet.store import SettingsStore
+from mynet.tunnels import TunnelManager
+
+
+def _valid_awg_key(seed_char: str) -> str:
+    return base64.b64encode(bytes([ord(seed_char)]) * 32).decode("ascii")
+
+
+def _sample_interface_config(
+    address: str,
+    endpoint_host: str,
+    *,
+    key_seed: str = "A",
+) -> dict[str, Any]:
+    return {
+        "address": address,
+        "private_key": _valid_awg_key(key_seed),
+        "public_key": _valid_awg_key("P"),
+        "preshared_key": "",
+        "endpoint_host": endpoint_host,
+        "endpoint_port": 51820,
+        "persistent_keepalive": 25,
+        "mtu": 1280,
+        "awg_params": {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        },
+    }
+
+
+class FakeAmneziaEnvironment:
+    """Stateful fake Docker/Amnezia container runner for full-stack ApplyEngine tests."""
+
+    def __init__(
+        self,
+        *,
+        amnezia_container: str = "amnezia-awg2",
+        mynet_docker_ip: str | None = "172.29.172.10",
+        ipset_installed: bool = False,
+        fail_network_connect: bool = False,
+    ) -> None:
+        self.amnezia_container = amnezia_container
+        self.mynet_docker_ip = mynet_docker_ip
+        self.ipset_installed = ipset_installed
+        self.fail_network_connect = fail_network_connect
+        self.mynet_attached = mynet_docker_ip is not None
+
+        self.commands: list[tuple[list[str], str | None]] = []
+
+        # Kernel-like state inside the Amnezia container
+        self.links: dict[str, dict[str, Any]] = {
+            "lo": {"addrs": ["127.0.0.1/8"], "up": True},
+            "eth0": {"addrs": ["172.29.172.2/24"], "up": True},
+            "awg0": {"addrs": ["10.8.1.1/24"], "up": True},
+        }
+        self.sockets: set[str] = set()
+        self.ipsets: dict[str, set[str]] = {
+            "foreign_set": {"203.0.113.1/32"},
+            "mynet_stale_old": {"198.51.100.99/32"},
+        }
+        self.main_routes: list[str] = [
+            "default via 172.29.172.1 dev eth0",
+            "10.8.1.0/24 dev awg0 proto kernel scope link src 10.8.1.1",
+            "172.29.172.0/24 dev eth0 proto kernel scope link src 172.29.172.2",
+        ]
+        self.route_tables: dict[int, list[str]] = {}
+        self.ip_rules: list[tuple[int, str]] = [
+            (0, "from all lookup local"),
+            (32766, "from all lookup main"),
+            (32767, "from all lookup default"),
+        ]
+        # iptables: table -> list of lines from `iptables -t <table> -S`
+        self.iptables: dict[str, list[str]] = {
+            "mangle": [
+                "-P PREROUTING ACCEPT",
+                "-P INPUT ACCEPT",
+                "-P FORWARD ACCEPT",
+                "-P OUTPUT ACCEPT",
+                "-P POSTROUTING ACCEPT",
+            ],
+            "filter": [
+                "-P INPUT ACCEPT",
+                "-P FORWARD ACCEPT",
+                "-P OUTPUT ACCEPT",
+                "-A FORWARD -i awg0 -j ACCEPT",
+            ],
+            "nat": [
+                "-P PREROUTING ACCEPT",
+                "-P INPUT ACCEPT",
+                "-P OUTPUT ACCEPT",
+                "-P POSTROUTING ACCEPT",
+                "-A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE",
+            ],
+        }
+        # Counters keyed by connmark hex (e.g., "0x00010000") -> (packets, bytes)
+        self.stats_counters: dict[str, tuple[int, int]] = {}
+        self.tmp_files: dict[str, str] = {}
+        self.awg_confs: dict[str, str] = {}
+        self.sysctls: dict[str, str] = {}
+
+    def clear_command_log(self) -> None:
+        self.commands.clear()
+
+    def set_stats_counter(self, mark_int: int, packets: int, byte_count: int) -> None:
+        self.stats_counters[f"0x{mark_int:08x}"] = (packets, byte_count)
+
+    def __call__(
+        self,
+        cmd: Sequence[str],
+        timeout: float = 15.0,
+        *,
+        input_text: str | None = None,
+    ) -> CommandResult:
+        cmd_list = [str(part) for part in cmd]
+        self.commands.append((cmd_list, input_text))
+
+        if cmd_list[:2] == ["docker", "ps"]:
+            return CommandResult(0, f"{self.amnezia_container}\nmynet\n", "")
+
+        if cmd_list[:2] == ["docker", "inspect"]:
+            target = cmd_list[2]
+            if target == self.amnezia_container:
+                payload = [
+                    {
+                        "State": {"Running": True},
+                        "NetworkSettings": {
+                            "Networks": {
+                                "amnezia-dns-net": {
+                                    "IPAddress": "172.29.172.2",
+                                    "Gateway": "172.29.172.1",
+                                }
+                            }
+                        },
+                    }
+                ]
+                return CommandResult(0, json.dumps(payload), "")
+            if target == "mynet":
+                if self.mynet_docker_ip is None and not self.fail_network_connect:
+                    return CommandResult(1, "", "Error: No such object: mynet")
+                networks: dict[str, Any] = {}
+                if self.mynet_attached and self.mynet_docker_ip:
+                    networks["amnezia-dns-net"] = {
+                        "IPAddress": self.mynet_docker_ip,
+                        "Gateway": "172.29.172.1",
+                    }
+                payload = [
+                    {
+                        "State": {"Running": True},
+                        "NetworkSettings": {"Networks": networks},
+                    }
+                ]
+                return CommandResult(0, json.dumps(payload), "")
+            return CommandResult(1, "", f"Error: No such object: {target}")
+
+        if cmd_list[:3] == ["docker", "network", "connect"]:
+            if self.fail_network_connect:
+                return CommandResult(1, "", "network connect denied")
+            self.mynet_attached = True
+            return CommandResult(0, "", "")
+
+        if cmd_list[:2] == ["docker", "exec"]:
+            idx = 2
+            if idx < len(cmd_list) and cmd_list[idx] == "-i":
+                idx += 1
+            # container = cmd_list[idx]
+            inner = cmd_list[idx + 1 :]
+            return self._exec_inner(inner, input_text)
+
+        return CommandResult(1, "", f"Unsupported command: {cmd_list}")
+
+    def _exec_inner(self, args: list[str], stdin: str | None) -> CommandResult:
+        if not args:
+            return CommandResult(1, "", "empty command")
+
+        prog = args[0]
+
+        # Shell helpers
+        if prog == "sh" and len(args) >= 3 and args[1] == "-c":
+            script = args[2]
+            if "command -v ipset" in script:
+                return CommandResult(0 if self.ipset_installed else 1, "", "")
+            if "umask 077" in script and len(args) >= 5:
+                path = args[4]
+                self.tmp_files[path] = stdin or ""
+                return CommandResult(0, "", "")
+            if "/var/run/amneziawg/mynet*.sock" in script:
+                return CommandResult(0, "\n".join(sorted(self.sockets)) + ("\n" if self.sockets else ""), "")
+            if "amneziawg-go" in script:
+                return CommandResult(0, "", "")
+            return CommandResult(0, "", "")
+
+        if prog == "apk":
+            if "ipset" in args:
+                self.ipset_installed = True
+                return CommandResult(0, "OK: ipset installed\n", "")
+            return CommandResult(0, "", "")
+
+        if prog == "ipset":
+            if not self.ipset_installed:
+                return CommandResult(127, "", "sh: ipset: not found")
+            return self._handle_ipset(args[1:], stdin)
+
+        if prog == "ip":
+            return self._handle_ip(args[1:])
+
+        if prog == "iptables":
+            return self._handle_iptables(args[1:])
+
+        if prog == "awg":
+            if args[1:2] == ["setconf"] and len(args) >= 4:
+                iface = args[2]
+                conf_path = args[3]
+                self.awg_confs[iface] = self.tmp_files.get(conf_path, "")
+                return CommandResult(0, "", "")
+            if args[1:2] == ["show"]:
+                out_lines = [f"interface: {name}" for name in sorted(self.links) if name.startswith(("awg", "mynet"))]
+                return CommandResult(0, "\n".join(out_lines) + "\n", "")
+            return CommandResult(0, "", "")
+
+        if prog == "amneziawg-go":
+            iface = args[1]
+            self.links[iface] = {"addrs": [], "up": False}
+            self.sockets.add(f"/var/run/amneziawg/{iface}.sock")
+            return CommandResult(0, "", "")
+
+        if prog == "rm":
+            for token in args[1:]:
+                if token.startswith("-"):
+                    continue
+                self.tmp_files.pop(token, None)
+                self.sockets.discard(token)
+            return CommandResult(0, "", "")
+
+        if prog == "sysctl":
+            if len(args) >= 3 and args[1] == "-w" and "=" in args[2]:
+                key, val = args[2].split("=", 1)
+                self.sysctls[key] = val
+            return CommandResult(0, "", "")
+
+        return CommandResult(0, "", "")
+
+    def _handle_ipset(self, args: list[str], stdin: str | None) -> CommandResult:
+        if not args:
+            return CommandResult(1, "", "ipset: missing subcommand")
+        sub = args[0]
+        if sub == "list":
+            if "-n" in args:
+                return CommandResult(0, "\n".join(sorted(self.ipsets)) + ("\n" if self.ipsets else ""), "")
+            if "-t" in args:
+                blocks = [
+                    f"Name: {name}\nType: hash:net\nNumber of entries: {len(entries)}\n"
+                    for name, entries in sorted(self.ipsets.items())
+                ]
+                return CommandResult(0, "\n".join(blocks), "")
+            return CommandResult(0, "", "")
+        if sub == "destroy" and len(args) >= 2:
+            name = args[1]
+            if name in self.ipsets:
+                # Simulate Linux kernel refusal if set is still referenced by iptables mangle
+                mangle_blob = "\n".join(self.iptables["mangle"])
+                if f"--match-set {name} " in mangle_blob:
+                    return CommandResult(1, "", f"ipset v7.19: Set cannot be destroyed: it is in use by a kernel component")
+                del self.ipsets[name]
+                return CommandResult(0, "", "")
+            return CommandResult(1, "", f"ipset v7.19: The set with the given name does not exist")
+        if sub == "restore":
+            for raw_line in (stdin or "").splitlines():
+                tokens = raw_line.strip().split()
+                if not tokens:
+                    continue
+                op = tokens[0]
+                if op == "create":
+                    set_name = tokens[1]
+                    if set_name not in self.ipsets:
+                        self.ipsets[set_name] = set()
+                elif op == "add":
+                    set_name = tokens[1]
+                    entry = tokens[2]
+                    self.ipsets.setdefault(set_name, set()).add(entry)
+                elif op == "swap":
+                    src, dst = tokens[1], tokens[2]
+                    self.ipsets[src], self.ipsets[dst] = self.ipsets.get(dst, set()), self.ipsets.get(src, set())
+                elif op == "destroy":
+                    self.ipsets.pop(tokens[1], None)
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    def _handle_ip(self, args: list[str]) -> CommandResult:
+        # Strip optional -4 / -o flags
+        filtered = [a for a in args if a not in ("-4", "-o")]
+        if not filtered:
+            return CommandResult(1, "", "ip: empty")
+        obj = filtered[0]
+        rest = filtered[1:]
+
+        if obj == "link":
+            if rest[:1] == ["show"]:
+                if "dev" in rest:
+                    dev = rest[rest.index("dev") + 1]
+                    if dev in self.links:
+                        return CommandResult(0, f"10: {dev}: <POINTOPOINT,NOARP,UP> mtu 1280\n", "")
+                    return CommandResult(1, "", f'Device "{dev}" does not exist.')
+                lines = [
+                    f"{i}: {name}: <POINTOPOINT,NOARP,UP> mtu 1280"
+                    for i, name in enumerate(sorted(self.links), start=1)
+                ]
+                return CommandResult(0, "\n".join(lines) + "\n", "")
+            if rest[:1] == ["add"] and "dev" in rest:
+                dev = rest[rest.index("dev") + 1]
+                self.links[dev] = {"addrs": [], "up": False}
+                return CommandResult(0, "", "")
+            if rest[:1] == ["set"] and "dev" in rest:
+                dev = rest[rest.index("dev") + 1]
+                if dev not in self.links:
+                    return CommandResult(1, "", f'Cannot find device "{dev}"')
+                if "up" in rest:
+                    self.links[dev]["up"] = True
+                if "down" in rest:
+                    self.links[dev]["up"] = False
+                return CommandResult(0, "", "")
+            if rest[:1] == ["delete"] and "dev" in rest:
+                dev = rest[rest.index("dev") + 1]
+                self.links.pop(dev, None)
+                return CommandResult(0, "", "")
+            return CommandResult(0, "", "")
+
+        if obj == "addr":
+            if rest[:1] == ["flush"] and "dev" in rest:
+                dev = rest[rest.index("dev") + 1]
+                if dev in self.links:
+                    self.links[dev]["addrs"] = []
+                return CommandResult(0, "", "")
+            if rest[:1] == ["add"] and len(rest) >= 4 and rest[2] == "dev":
+                dev = rest[3]
+                if dev not in self.links:
+                    return CommandResult(1, "", f'Cannot find device "{dev}"')
+                self.links[dev]["addrs"].append(rest[1])
+                return CommandResult(0, "", "")
+            return CommandResult(0, "", "")
+
+        if obj == "route":
+            if rest[:2] == ["show", "default"]:
+                defaults = [r for r in self.main_routes if r.startswith("default ")]
+                return CommandResult(0, "\n".join(defaults) + ("\n" if defaults else ""), "")
+            if rest[:3] == ["show", "table", "all"]:
+                lines = list(self.main_routes)
+                for tid, routes in sorted(self.route_tables.items()):
+                    for r in routes:
+                        lines.append(f"{r} table {tid}")
+                lines.append("local 127.0.0.1 dev lo table local proto kernel scope host")
+                return CommandResult(0, "\n".join(lines) + "\n", "")
+            if rest[:1] == ["show"]:
+                return CommandResult(0, "\n".join(self.main_routes) + "\n", "")
+            if rest[:1] == ["replace"]:
+                if "table" in rest:
+                    t_idx = rest.index("table")
+                    table_id = int(rest[t_idx + 1])
+                    route_spec = " ".join(rest[1:t_idx])
+                    self.route_tables[table_id] = [route_spec]
+                else:
+                    dest = rest[1]
+                    route_spec = " ".join(rest[1:])
+                    self.main_routes = [r for r in self.main_routes if not r.startswith(f"{dest} ")]
+                    self.main_routes.append(route_spec)
+                return CommandResult(0, "", "")
+            if rest[:1] == ["del"]:
+                dest = rest[1]
+                self.main_routes = [r for r in self.main_routes if not r.startswith(f"{dest} ")]
+                return CommandResult(0, "", "")
+            if rest[:2] == ["flush", "table"] and len(rest) >= 3:
+                table_id = int(rest[2])
+                self.route_tables.pop(table_id, None)
+                return CommandResult(0, "", "")
+            return CommandResult(0, "", "")
+
+        if obj == "rule":
+            if rest[:1] == ["show"]:
+                ordered = sorted(self.ip_rules, key=lambda pair: pair[0])
+                text = "\n".join(f"{prio}:\t{desc}" for prio, desc in ordered) + "\n"
+                return CommandResult(0, text, "")
+            if rest[:1] == ["add"]:
+                # e.g., add pref 10010 fwmark 0x0100/0xffff lookup 100
+                p_idx = rest.index("pref")
+                prio = int(rest[p_idx + 1])
+                body = "from all " + " ".join(rest[p_idx + 2 :])
+                self.ip_rules.append((prio, body))
+                return CommandResult(0, "", "")
+            if rest[:1] == ["del"] and "pref" in rest:
+                prio = int(rest[rest.index("pref") + 1])
+                self.ip_rules = [pair for pair in self.ip_rules if pair[0] != prio]
+                return CommandResult(0, "", "")
+            return CommandResult(0, "", "")
+
+        return CommandResult(0, "", "")
+
+    def _handle_iptables(self, args: list[str]) -> CommandResult:
+        # Parse `-w <sec> -t <table> <op...>`
+        idx = 0
+        table = "filter"
+        while idx < len(args):
+            if args[idx] == "-w":
+                idx += 2
+            elif args[idx] == "-t":
+                table = args[idx + 1]
+                idx += 2
+            else:
+                break
+        op_args = args[idx:]
+        if not op_args:
+            return CommandResult(1, "", "iptables: missing operation")
+
+        lines = self.iptables.setdefault(table, [])
+        op = op_args[0]
+
+        if op == "-S":
+            return CommandResult(0, "\n".join(lines) + "\n", "")
+
+        if op == "-L" and len(op_args) >= 2:
+            chain = op_args[1]
+            if f"-N {chain}" not in lines:
+                return CommandResult(1, "", f"iptables: No chain/target/match by that name.")
+            out_lines = [
+                f"Chain {chain} (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+            ]
+            for line in lines:
+                if not line.startswith(f"-A {chain} "):
+                    continue
+                m = re.search(r"--mark\s+0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+)", line)
+                if not m:
+                    continue
+                mark_hex = f"0x{int(m.group(1), 16):08x}"
+                mask_hex = f"0x{int(m.group(2), 16):08x}"
+                pkts, nbytes = self.stats_counters.get(mark_hex, (0, 0))
+                out_lines.append(
+                    f"    {pkts:4d}     {nbytes:6d}            0    --  *      *       "
+                    f"0.0.0.0/0            0.0.0.0/0            connmark match  {mark_hex}/{mask_hex}"
+                )
+            return CommandResult(0, "\n".join(out_lines) + "\n", "")
+
+        if op == "-N" and len(op_args) >= 2:
+            chain = op_args[1]
+            decl = f"-N {chain}"
+            if decl in lines:
+                return CommandResult(1, "", "iptables: Chain already exists.")
+            lines.append(decl)
+            return CommandResult(0, "", "")
+
+        if op == "-A":
+            lines.append(" ".join(op_args))
+            return CommandResult(0, "", "")
+
+        if op == "-I" and len(op_args) >= 3:
+            # Convert `-I CHAIN 1 ...` into `-A CHAIN ...` at the front of that chain's rules
+            chain = op_args[1]
+            rest_rule = op_args[3:] if op_args[2].isdigit() else op_args[2:]
+            lines.append(f"-A {chain} " + " ".join(rest_rule))
+            return CommandResult(0, "", "")
+
+        if op == "-D":
+            target_tokens = op_args[1:]
+            new_lines: list[str] = []
+            removed = False
+            for line in lines:
+                if not removed and line.startswith("-A "):
+                    if shlex.split(line)[1:] == target_tokens:
+                        removed = True
+                        continue
+                new_lines.append(line)
+            self.iptables[table] = new_lines
+            return CommandResult(0 if removed else 1, "", "")
+
+        if op == "-F" and len(op_args) >= 2:
+            chain = op_args[1]
+            self.iptables[table] = [l for l in lines if not l.startswith(f"-A {chain} ")]
+            return CommandResult(0, "", "")
+
+        if op == "-X" and len(op_args) >= 2:
+            chain = op_args[1]
+            decl = f"-N {chain}"
+            self.iptables[table] = [l for l in lines if l != decl]
+            return CommandResult(0, "", "")
+
+        return CommandResult(0, "", "")
+
+
+class TestApplyEngineIntegration(unittest.TestCase):
+    """Full-stack integration tests for ApplyEngine, runtime_state, uninstall, diagnostics, and CLI."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.settings_path = self.tmp_dir / "configs" / "settings.json"
+        self.ipsets_dir = self.tmp_dir / "data" / "ipsets"
+        self.runtime_state_path = self.tmp_dir / "data" / "runtime_state.json"
+
+        self.store = SettingsStore(self.settings_path)
+        self.store.update_amnezia_and_clients(
+            {
+                "container_name": "amnezia-awg2",
+                "interface": "awg0",
+                "gateway_ip": "10.8.1.1",
+                "subnet": "10.8.1.0/24",
+                "dns_ip": "10.8.1.1",
+                "config_dir": "/opt/amnezia/awg2",
+                "last_sync_at": "2026-01-01T00:00:00Z",
+            },
+            [
+                {
+                    "id": "cli_live",
+                    "public_key": _valid_awg_key("L"),
+                    "name": "Laptop",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "cli_removed",
+                    "public_key": _valid_awg_key("R"),
+                    "name": "OldPhone",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": False,
+                },
+            ],
+        )
+
+        self.iface0, _ = self.store.create_interface(
+            name="NL-1",
+            protocol="awg1",
+            config=_sample_interface_config("10.99.0.2/32", "198.51.100.10", key_seed="A"),
+        )
+        self.iface1, _ = self.store.create_interface(
+            name="DE-1",
+            protocol="awg1",
+            config=_sample_interface_config("10.99.1.2/32", "198.51.100.20", key_seed="B"),
+        )
+        self.table = self.store.create_table(
+            name="EU-Pool",
+            interface_ids=[self.iface0["id"], self.iface1["id"]],
+        )
+        self.ipset = self.store.create_ipset(
+            name="Services",
+            urls=["https://example.test/services.zone"],
+            manual_entries=["1.1.1.1/32"],
+            ipset_id="services",
+        )
+        self.route_table, _ = self.store.create_route(
+            name="Route-EU",
+            priority=10,
+            action="table",
+            table_id=self.table["id"],
+            client_ids=["cli_live", "cli_removed"],
+            ipset_ids=["services"],
+            enabled=True,
+        )
+        self.route_drop, _ = self.store.create_route(
+            name="Block-Ads",
+            priority=20,
+            action="drop",
+            client_ids=["cli_live"],
+            ipset_ids=["services"],
+            enabled=True,
+        )
+
+        self.fake_env = FakeAmneziaEnvironment(
+            amnezia_container="amnezia-awg2",
+            mynet_docker_ip="172.29.172.10",
+            ipset_installed=False,
+        )
+        self.docker = AmneziaDockerClient(runner=self.fake_env)
+        self.env_cfg = EnvConfig(webui_port=8080)
+
+        self.fetched_urls: list[str] = []
+
+        def fake_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            self.fetched_urls.append(url)
+            return "8.8.8.0/24\n9.9.9.9\n"
+
+        self.ipset_manager = IPSetManager(
+            self.docker,
+            ipsets_dir=self.ipsets_dir,
+            env=self.env_cfg,
+            fetcher=fake_fetcher,
+            lock=self.store.lock,
+        )
+        self.tunnel_manager = TunnelManager(
+            self.docker,
+            sleep_fn=lambda _: None,
+        )
+        self.engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_shared_rlock_with_store(self) -> None:
+        self.assertIs(self.engine.lock, self.store.lock)
+
+    def test_full_apply_order_state_and_rules(self) -> None:
+        result = self.engine.apply()
+
+        self.assertIsInstance(result, ApplyResult)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.container_name, "amnezia-awg2")
+        self.assertEqual(result.mynet_docker_ip, "172.29.172.10")
+        self.assertEqual(result.active_interfaces, ("mynet0", "mynet1"))
+        self.assertEqual(result.skipped_interfaces, {})
+        self.assertEqual(result.ip_rule_base_priority, 10000)
+        self.assertEqual(result.errors, ())
+        self.assertIn("services", result.ipset_statuses)
+        self.assertEqual(result.ipset_statuses["services"]["entry_count"], 3)
+        self.assertEqual(len(self.fetched_urls), 1)
+
+        # Verify strict execution order across subsystems
+        cmds = [c for c, _ in self.fake_env.commands]
+
+        def find_cmd_idx(predicate: Any) -> int:
+            for idx, cmd in enumerate(cmds):
+                if predicate(cmd):
+                    return idx
+            self.fail(f"Expected command not found in command log")
+
+        idx_ipset_install = find_cmd_idx(lambda c: "apk" in c and "ipset" in c)
+        idx_ipset_restore = find_cmd_idx(lambda c: "ipset" in c and "restore" in c)
+        idx_tunnel_up = find_cmd_idx(lambda c: "awg" in c and "setconf" in c)
+        idx_stats_snapshot = find_cmd_idx(
+            lambda c: "iptables" in c and IPTABLES_STATS_CHAIN in c and "-L" in c
+        )
+        idx_iptables_cleanup = find_cmd_idx(
+            lambda c: "iptables" in c and "-t" in c and "mangle" in c and "-S" in c
+        )
+        idx_ip_route_add = find_cmd_idx(
+            lambda c: "ip" in c and "route" in c and "replace" in c and "table" in c
+        )
+        idx_ip_rule_add = find_cmd_idx(
+            lambda c: "ip" in c and "rule" in c and "add" in c
+        )
+        idx_iptables_create = find_cmd_idx(
+            lambda c: "iptables" in c and "-N" in c and "MYNET_STATS" in c
+        )
+        idx_cleanup_unused_ipsets = find_cmd_idx(
+            lambda c: "ipset" in c and "destroy" in c and "mynet_stale_old" in c
+        )
+
+        self.assertLess(idx_ipset_install, idx_ipset_restore)
+        self.assertLess(idx_ipset_restore, idx_tunnel_up)
+        self.assertLess(idx_tunnel_up, idx_stats_snapshot)
+        self.assertLess(idx_stats_snapshot, idx_iptables_cleanup)
+        self.assertLess(idx_iptables_cleanup, idx_ip_route_add)
+        self.assertLess(idx_ip_route_add, idx_ip_rule_add)
+        self.assertLess(idx_ip_rule_add, idx_iptables_create)
+        self.assertLess(idx_iptables_create, idx_cleanup_unused_ipsets)
+
+        # Orphan mynet_stale_old destroyed AFTER iptables update; foreign_set preserved
+        self.assertIn("mynet_services", self.fake_env.ipsets)
+        self.assertIn("foreign_set", self.fake_env.ipsets)
+        self.assertNotIn("mynet_stale_old", self.fake_env.ipsets)
+
+        # Live client 10.8.1.2 is present in MYNET_CLASSIFY; deleted client 10.8.1.3 is excluded
+        mangle_text = "\n".join(self.fake_env.iptables["mangle"])
+        self.assertIn("-s 10.8.1.2/32", mangle_text)
+        self.assertNotIn("10.8.1.3", mangle_text)
+        # Round-Robin table chain for 2 active ONLINE tunnels
+        self.assertIn("-N MYNET_TBL_0", mangle_text)
+        self.assertIn("--every 2 --packet 0", mangle_text)
+
+        # Web-UI DNAT, return MASQUERADE, and filter FORWARD rules
+        nat_text = "\n".join(self.fake_env.iptables["nat"])
+        filter_text = "\n".join(self.fake_env.iptables["filter"])
+        self.assertIn("--to-destination 172.29.172.10:8080", nat_text)
+        self.assertIn("-d 172.29.172.10/32 -p tcp --dport 8080 -j MASQUERADE", nat_text)
+        self.assertIn("-i awg0 -d 172.29.172.10/32 -p tcp --dport 8080 -j ACCEPT", filter_text)
+
+        # Anti-loop /32 endpoint routes installed
+        self.assertIn("198.51.100.10/32 via 172.29.172.1 dev eth0", self.fake_env.main_routes)
+        self.assertIn("198.51.100.20/32 via 172.29.172.1 dev eth0", self.fake_env.main_routes)
+
+        # Verify persisted runtime_state.json and get_last_apply_result()
+        self.assertTrue(self.runtime_state_path.exists())
+        saved_state = json.loads(self.runtime_state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_state["ip_rule_base_priority"], 10000)
+        self.assertEqual(saved_state["amnezia_subnet"], "10.8.1.0/24")
+        self.assertEqual(saved_state["endpoint_ips"], ["198.51.100.10", "198.51.100.20"])
+        self.assertEqual(saved_state["active_linux_ifaces"], ["mynet0", "mynet1"])
+        self.assertEqual(saved_state["direction_marks"]["local"], DIR_LOCAL_MARK)
+        self.assertEqual(saved_state["direction_marks"]["direct"], DIR_DIRECT_MARK)
+        self.assertIn(self.route_table["id"], saved_state["direction_marks"])
+        self.assertEqual(saved_state["last_apply_result"], result.to_dict())
+        self.assertEqual(self.engine.get_last_apply_result(), result.to_dict())
+
+    def test_idempotent_reapply_preserves_stats_marks_tunnels_and_cache(self) -> None:
+        first = self.engine.apply()
+        route_mark = first.direction_marks[self.route_table["id"]]
+
+        # Simulate traffic accumulated in MYNET_STATS before second apply
+        self.fake_env.set_stats_counter(DIR_LOCAL_MARK, 12, 1200)
+        self.fake_env.set_stats_counter(DIR_DIRECT_MARK, 34, 34000)
+        self.fake_env.set_stats_counter(route_mark, 56, 560000)
+
+        # Recreate ApplyEngine to verify runtime_state.json reloads direction_marks across restarts
+        restarted_engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+        self.assertEqual(restarted_engine.get_last_apply_result(), first.to_dict())
+
+        self.fake_env.clear_command_log()
+        callback_events: list[tuple[dict[str, TrafficCounter], bool]] = []
+
+        def on_before_flush(counters: dict[str, TrafficCounter]) -> None:
+            # At callback time, MYNET_STATS must NOT have been flushed/deleted yet
+            still_present = "-N MYNET_STATS" in self.fake_env.iptables["mangle"]
+            callback_events.append((dict(counters), still_present))
+
+        second = restarted_engine.apply(on_before_iptables_flush=on_before_flush)
+
+        self.assertTrue(second.ok)
+        self.assertEqual(second.direction_marks, first.direction_marks)
+        self.assertEqual(len(callback_events), 1)
+        captured_counters, was_present = callback_events[0]
+        self.assertTrue(was_present)
+        self.assertEqual(captured_counters["local"], TrafficCounter(12, 1200))
+        self.assertEqual(captured_counters["direct"], TrafficCounter(34, 34000))
+        self.assertEqual(captured_counters[self.route_table["id"]], TrafficCounter(56, 560000))
+        self.assertEqual(
+            second.pre_flush_stats[self.route_table["id"]],
+            {"packets": 56, "bytes": 560000},
+        )
+
+        # Verify tunnels were NOT recreated (`ip link add` / `amneziawg-go` NOT invoked)
+        cmds = [c for c, _ in self.fake_env.commands]
+        self.assertFalse(any("link" in c and "add" in c for c in cmds))
+        self.assertFalse(any("amneziawg-go" in c for c in cmds))
+        # Verify cached .zone/.urls.cache reused (no second HTTP fetch)
+        self.assertEqual(len(self.fetched_urls), 1)
+
+    def test_apply_routing_only_offline_and_back_online(self) -> None:
+        self.engine.apply()
+        self.fake_env.clear_command_log()
+
+        # Transition mynet0 -> OFFLINE, mynet1 -> ONLINE
+        res_offline = self.engine.apply_routing_only(
+            tunnel_online_map={self.iface0["id"]: False, self.iface1["id"]: True},
+            mynet_docker_ip="172.29.172.10",
+        )
+        self.assertTrue(res_offline.ok)
+        self.assertEqual(res_offline.active_interfaces, ("mynet0", "mynet1"))
+
+        # No URL downloads, no ipset restore, no tunnel reconfiguration
+        self.assertEqual(len(self.fetched_urls), 1)
+        cmds = [c for c, _ in self.fake_env.commands]
+        self.assertFalse(any("ipset" in c for c in cmds))
+        self.assertFalse(any("awg" in c for c in cmds))
+        self.assertFalse(any("amneziawg-go" in c for c in cmds))
+        self.assertFalse(any("link" in c and "add" in c for c in cmds))
+
+        # Table 100 still has `default dev mynet0` for healthcheck pings
+        self.assertEqual(self.fake_env.route_tables.get(100), ["default dev mynet0"])
+        self.assertEqual(self.fake_env.route_tables.get(101), ["default dev mynet1"])
+        self.assertEqual(self.fake_env.route_tables.get(BLACKHOLE_ROUTE_TABLE), ["blackhole default"])
+
+        # ip rule: fwmark 0x0100 -> lookup 199 (Kill-Switch), oif mynet0 -> lookup 100 (healthcheck)
+        rules_by_prio = dict(self.fake_env.ip_rules)
+        self.assertIn("fwmark 0x0100/0xffff lookup 199", rules_by_prio[10010])
+        self.assertIn("fwmark 0x0101/0xffff lookup 101", rules_by_prio[10011])
+        self.assertIn("oif mynet0 lookup 100", rules_by_prio[10200])
+        self.assertIn("oif mynet1 lookup 101", rules_by_prio[10201])
+
+        # filter FORWARD drops established connections pinned to OFFLINE mynet0 (0x0100)
+        filter_text = "\n".join(self.fake_env.iptables["filter"])
+        self.assertIn("-m connmark --mark 0x0100/0x0000ffff -j DROP", filter_text)
+        self.assertNotIn("-m connmark --mark 0x0101/0x0000ffff -j DROP", filter_text)
+
+        # Single ONLINE tunnel -> no Round-Robin MYNET_TBL_0
+        mangle_text = "\n".join(self.fake_env.iptables["mangle"])
+        self.assertNotIn("-N MYNET_TBL_0", mangle_text)
+        self.assertIn("--set-xmark 0x0101/0x0000ffff", mangle_text)
+
+        # Transition mynet0 back -> ONLINE
+        self.fake_env.clear_command_log()
+        res_online = self.engine.apply_routing_only(
+            tunnel_online_map={self.iface0["id"]: True, self.iface1["id"]: True},
+            mynet_docker_ip="172.29.172.10",
+        )
+        self.assertTrue(res_online.ok)
+
+        rules_by_prio_after = dict(self.fake_env.ip_rules)
+        self.assertIn("fwmark 0x0100/0xffff lookup 100", rules_by_prio_after[10010])
+        self.assertIn("fwmark 0x0101/0xffff lookup 101", rules_by_prio_after[10011])
+
+        filter_text_after = "\n".join(self.fake_env.iptables["filter"])
+        self.assertNotIn("-m connmark --mark 0x0100/0x0000ffff -j DROP", filter_text_after)
+
+        mangle_text_after = "\n".join(self.fake_env.iptables["mangle"])
+        self.assertIn("-N MYNET_TBL_0", mangle_text_after)
+        self.assertIn("--every 2 --packet 0", mangle_text_after)
+
+    def test_disabled_interface_stopped_and_kill_switched(self) -> None:
+        self.engine.apply()
+        self.store.toggle_interface(self.iface0["id"], False)
+
+        res = self.engine.apply()
+        self.assertTrue(res.ok)
+        self.assertEqual(res.active_interfaces, ("mynet1",))
+        self.assertNotIn("mynet0", self.fake_env.links)
+        self.assertIn("mynet1", self.fake_env.links)
+        # Stale endpoint route for disabled mynet0 is removed; mynet1 remains
+        self.assertNotIn("198.51.100.10/32 via 172.29.172.1 dev eth0", self.fake_env.main_routes)
+        self.assertIn("198.51.100.20/32 via 172.29.172.1 dev eth0", self.fake_env.main_routes)
+        # Kill-Switch for disabled mynet0
+        rules_by_prio = dict(self.fake_env.ip_rules)
+        self.assertIn("fwmark 0x0100/0xffff lookup 199", rules_by_prio[10010])
+        self.assertNotIn(10200, rules_by_prio)
+        filter_text = "\n".join(self.fake_env.iptables["filter"])
+        self.assertIn("-m connmark --mark 0x0100/0x0000ffff -j DROP", filter_text)
+
+    def test_full_uninstall_preserves_amnezia_and_captures_final_stats(self) -> None:
+        applied = self.engine.apply()
+        route_mark = applied.direction_marks[self.route_table["id"]]
+        self.fake_env.set_stats_counter(route_mark, 77, 77000)
+        self.fake_env.set_stats_counter(DIR_DIRECT_MARK, 11, 11000)
+        # Simulate leftover socket for amneziawg-go
+        self.fake_env.sockets.add("/var/run/amneziawg/mynet0.sock")
+
+        callback_stats: list[dict[str, TrafficCounter]] = []
+        uninstall_res = self.engine.uninstall(
+            on_before_iptables_flush=lambda stats: callback_stats.append(dict(stats))
+        )
+
+        self.assertIsInstance(uninstall_res, UninstallResult)
+        self.assertTrue(uninstall_res.ok)
+        self.assertEqual(uninstall_res.container_name, "amnezia-awg2")
+        self.assertEqual(uninstall_res.removed_interfaces, ("mynet0", "mynet1"))
+        self.assertEqual(uninstall_res.removed_ipsets, ("mynet_services",))
+        self.assertEqual(
+            uninstall_res.removed_endpoint_routes,
+            ("198.51.100.10", "198.51.100.20"),
+        )
+        self.assertEqual(uninstall_res.errors, ())
+        self.assertEqual(len(callback_stats), 1)
+        self.assertEqual(callback_stats[0][self.route_table["id"]], TrafficCounter(77, 77000))
+        self.assertEqual(
+            uninstall_res.pre_flush_stats[self.route_table["id"]],
+            {"packets": 77, "bytes": 77000},
+        )
+
+        # Verify zero MYNET_* artifacts remain while Amnezia native objects stay intact
+        for table_name, table_lines in self.fake_env.iptables.items():
+            blob = "\n".join(table_lines)
+            self.assertNotIn("MYNET_", blob, f"Leftover MYNET_ in {table_name}: {blob}")
+        self.assertIn(
+            "-A POSTROUTING -s 10.8.1.0/24 -o eth0 -j MASQUERADE",
+            self.fake_env.iptables["nat"],
+        )
+        self.assertIn("-A FORWARD -i awg0 -j ACCEPT", self.fake_env.iptables["filter"])
+
+        # Only system ip rules remain
+        self.assertEqual([prio for prio, _ in self.fake_env.ip_rules], [0, 32766, 32767])
+        # MyNet routing tables flushed
+        self.assertEqual(self.fake_env.route_tables, {})
+        # mynet* interfaces and sockets removed, awg0 intact
+        self.assertIn("awg0", self.fake_env.links)
+        self.assertNotIn("mynet0", self.fake_env.links)
+        self.assertNotIn("mynet1", self.fake_env.links)
+        self.assertEqual(self.fake_env.sockets, set())
+        # Anti-loop /32 routes removed, default route intact
+        self.assertIn("default via 172.29.172.1 dev eth0", self.fake_env.main_routes)
+        self.assertFalse(any("198.51.100." in r for r in self.fake_env.main_routes))
+        # mynet_* ipsets removed, foreign_set intact
+        self.assertEqual(list(self.fake_env.ipsets.keys()), ["foreign_set"])
+
+        # runtime_state.json cleaned
+        saved_state = json.loads(self.runtime_state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_state["endpoint_ips"], [])
+        self.assertEqual(saved_state["active_linux_ifaces"], [])
+        self.assertIsNone(saved_state["ip_rule_base_priority"])
+
+    def test_uninstall_best_effort_continues_on_subsystem_error(self) -> None:
+        self.engine.apply()
+        # Simulate failure on iptables cleanup only; other steps must still execute
+        with mock.patch.object(
+            self.engine._rules_executor,
+            "cleanup_iptables",
+            side_effect=MyNetError("iptables busy", code="DOCKER_EXEC_FAILED"),
+        ):
+            res = self.engine.uninstall()
+
+        self.assertFalse(res.ok)
+        self.assertEqual(len(res.errors), 1)
+        self.assertIn("iptables busy", res.errors[0])
+        # Tunnels and ipsets were still cleaned up
+        self.assertEqual(res.removed_interfaces, ("mynet0", "mynet1"))
+        self.assertNotIn("mynet0", self.fake_env.links)
+        self.assertEqual([prio for prio, _ in self.fake_env.ip_rules], [0, 32766, 32767])
+
+    def test_collect_diagnostics_read_only_and_handles_missing_stats_or_ipset(self) -> None:
+        # Before apply: ipset is NOT installed and MYNET_STATS does NOT exist
+        self.fake_env.clear_command_log()
+        diag = self.engine.collect_diagnostics()
+
+        self.assertEqual(diag["container_name"], "amnezia-awg2")
+        self.assertIn("collected_at", diag)
+        sections = diag["sections"]
+        expected_sections = {
+            "awg_show",
+            "ipset_summary",
+            "iptables_mangle",
+            "iptables_mangle_stats",
+            "iptables_filter",
+            "iptables_nat",
+            "ip_rule",
+            "ip_route_main",
+            "ip_route_mynet_tables",
+        }
+        self.assertEqual(set(sections.keys()), expected_sections)
+        self.assertFalse(sections["ipset_summary"]["ok"])
+        self.assertFalse(sections["iptables_mangle_stats"]["ok"])
+        self.assertTrue(sections["awg_show"]["ok"])
+        self.assertTrue(sections["ip_rule"]["ok"])
+        self.assertEqual(sections["ip_route_mynet_tables"]["stdout"], "")
+
+        # Verify JSON serializable and strictly read-only commands
+        json.dumps(diag, ensure_ascii=False)
+        for cmd, stdin in self.fake_env.commands:
+            self.assertIsNone(stdin)
+            for forbidden in ("add", "del", "replace", "flush", "destroy", "restore", "-A", "-I", "-D", "-F", "-X", "-N"):
+                self.assertNotIn(forbidden, cmd, f"Non read-only command executed: {cmd}")
+
+        # After apply: ipset summary, MYNET_STATS, and filtered tables 100..199 appear
+        self.engine.apply()
+        diag_after = self.engine.collect_diagnostics()
+        self.assertTrue(diag_after["sections"]["ipset_summary"]["ok"])
+        self.assertIn("mynet_services", diag_after["sections"]["ipset_summary"]["stdout"])
+        self.assertTrue(diag_after["sections"]["iptables_mangle_stats"]["ok"])
+        mynet_routes_out = diag_after["sections"]["ip_route_mynet_tables"]["stdout"]
+        self.assertIn("table 100", mynet_routes_out)
+        self.assertIn("table 101", mynet_routes_out)
+        self.assertIn("table 199", mynet_routes_out)
+        self.assertNotIn("table local", mynet_routes_out)
+        self.assertNotIn("172.29.172.0/24", mynet_routes_out)
+
+    def test_network_connect_warning_vs_critical_error(self) -> None:
+        self.fake_env.mynet_attached = False
+        self.fake_env.fail_network_connect = True
+
+        res = self.engine.apply()
+        self.assertTrue(res.ok)
+        self.assertIsNone(res.mynet_docker_ip)
+        self.assertTrue(any("подключить контейнер" in w for w in res.warnings))
+
+        # Critical Docker error must propagate
+        with mock.patch.object(
+            self.docker,
+            "ensure_shared_network",
+            side_effect=MyNetError("docker daemon down", code="DOCKER_INSPECT_FAILED"),
+        ):
+            with self.assertRaises(MyNetError) as ctx:
+                self.engine.apply()
+            self.assertEqual(ctx.exception.code, "DOCKER_INSPECT_FAILED")
+
+    def test_corrupted_runtime_state_file_recovers_gracefully(self) -> None:
+        self.runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.runtime_state_path.write_text("{not valid json", encoding="utf-8")
+
+        engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+        self.assertIsNone(engine.get_last_apply_result())
+        res = engine.apply()
+        self.assertTrue(res.ok)
+
+    def test_cli_diagnostics_apply_uninstall_and_error(self) -> None:
+        common_args = [
+            "--settings",
+            str(self.settings_path),
+            "--ipsets-dir",
+            str(self.ipsets_dir),
+            "--runtime-state",
+            str(self.runtime_state_path),
+        ]
+
+        def make_fake_docker() -> AmneziaDockerClient:
+            return AmneziaDockerClient(runner=self.fake_env)
+
+        # 1. --diagnostics
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch("mynet.apply_engine.AmneziaDockerClient", side_effect=make_fake_docker),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = main(["--diagnostics", *common_args])
+        self.assertEqual(rc, 0)
+        diag_payload = json.loads(stdout_buf.getvalue())
+        self.assertEqual(diag_payload["container_name"], "amnezia-awg2")
+        self.assertIn("sections", diag_payload)
+
+        # 2. --apply
+        stdout_buf = io.StringIO()
+        real_ipset_mgr_cls = IPSetManager
+
+        def make_fake_ipset_manager(*args: Any, **kwargs: Any) -> IPSetManager:
+            kwargs["fetcher"] = lambda url, timeout, max_bytes: "8.8.8.0/24\n"
+            return real_ipset_mgr_cls(*args, **kwargs)
+
+        with (
+            mock.patch("mynet.apply_engine.AmneziaDockerClient", side_effect=make_fake_docker),
+            mock.patch("mynet.apply_engine.IPSetManager", side_effect=make_fake_ipset_manager),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = main(["--apply", "--mynet-ip", "172.29.172.10", *common_args])
+        self.assertEqual(rc, 0)
+        apply_payload = json.loads(stdout_buf.getvalue())
+        self.assertTrue(apply_payload["ok"])
+        self.assertEqual(apply_payload["active_interfaces"], ["mynet0", "mynet1"])
+        self.assertEqual(apply_payload["ipset_statuses"]["services"]["entry_count"], 2)
+        self.assertEqual(apply_payload["warnings"], [])
+
+        # 3. --uninstall
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch("mynet.apply_engine.AmneziaDockerClient", side_effect=make_fake_docker),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = main(["--uninstall", *common_args])
+        self.assertEqual(rc, 0)
+        uninstall_payload = json.loads(stdout_buf.getvalue())
+        self.assertTrue(uninstall_payload["ok"])
+        self.assertEqual(uninstall_payload["removed_interfaces"], ["mynet0", "mynet1"])
+
+        # 4. Error handling returns exit code 1 with structured JSON
+        stdout_buf = io.StringIO()
+        broken_docker = mock.MagicMock(spec=AmneziaDockerClient)
+        broken_docker.find_amnezia_container.side_effect = MyNetError(
+            "Контейнер не найден",
+            code="AMNEZIA_CONTAINER_NOT_FOUND",
+            http_status=503,
+        )
+        # Clear configured container_name so find_amnezia_container is called
+        self.store.update_amnezia_and_clients({"container_name": ""}, self.store.list_clients())
+        with (
+            mock.patch("mynet.apply_engine.AmneziaDockerClient", return_value=broken_docker),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = main(["--diagnostics", *common_args])
+        self.assertEqual(rc, 1)
+        err_payload = json.loads(stdout_buf.getvalue())
+        self.assertFalse(err_payload["ok"])
+        self.assertEqual(err_payload["code"], "AMNEZIA_CONTAINER_NOT_FOUND")
+
+
+if __name__ == "__main__":
+    unittest.main()

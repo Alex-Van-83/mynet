@@ -32,6 +32,7 @@ __all__ = [
     "merge_clients",
     "parse_awg_dump_peers",
     "parse_clients_table",
+    "parse_default_route",
     "parse_server_conf_peers",
 ]
 
@@ -57,15 +58,21 @@ class CommandResult:
     stderr: str
 
 
-CommandRunner = Callable[[Sequence[str], float], CommandResult]
+CommandRunner = Callable[..., CommandResult]
 
 
-def default_command_runner(cmd: Sequence[str], timeout: float = 15.0) -> CommandResult:
+def default_command_runner(
+    cmd: Sequence[str],
+    timeout: float = 15.0,
+    *,
+    input_text: str | None = None,
+) -> CommandResult:
     """Execute a CLI command using subprocess.run without shell expansion."""
     cmd_list = [str(part) for part in cmd]
     try:
         completed = subprocess.run(
             cmd_list,
+            input=input_text,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -398,6 +405,48 @@ def parse_awg_dump_peers(raw_dump: str) -> dict[str, dict[str, Any]]:
     return peers
 
 
+def parse_default_route(raw_output: str) -> tuple[str, str] | None:
+    """Parse `ip -4 route show default` output into `(gateway_ip, dev)`."""
+    if not raw_output or not raw_output.strip():
+        return None
+
+    zero_addr = ipaddress.IPv4Address("0.0.0.0")
+    for raw_line in raw_output.splitlines():
+        tokens = raw_line.strip().split()
+        if len(tokens) < 5 or tokens[0] not in ("default", "0.0.0.0/0"):
+            continue
+
+        via_token: str | None = None
+        dev_token: str | None = None
+        idx = 1
+        while idx < len(tokens) - 1:
+            key = tokens[idx]
+            if key == "via" and via_token is None:
+                via_token = tokens[idx + 1]
+                idx += 2
+            elif key == "dev" and dev_token is None:
+                dev_token = tokens[idx + 1]
+                idx += 2
+            else:
+                idx += 1
+
+        if not via_token or not dev_token:
+            continue
+        if dev_token.startswith(INTERFACE_PREFIX):
+            continue
+
+        try:
+            gateway_addr = ipaddress.IPv4Address(via_token)
+        except ValueError:
+            continue
+        if gateway_addr == zero_addr:
+            continue
+
+        return str(gateway_addr), dev_token
+
+    return None
+
+
 def make_client_id(public_key: str) -> str:
     """Build deterministic MyNet client ID from AmneziaWG public key."""
     digest = hashlib.sha256(public_key.encode("utf-8")).hexdigest()[:12]
@@ -521,10 +570,15 @@ class AmneziaDockerClient:
         *,
         timeout: float = 15.0,
         check: bool = True,
+        stdin: str | None = None,
     ) -> CommandResult:
         """Execute a command inside a running Docker container via `docker exec`."""
-        cmd = ["docker", "exec", container, *(str(arg) for arg in args)]
-        result = self._runner(cmd, timeout)
+        if stdin is None:
+            cmd = ["docker", "exec", container, *(str(arg) for arg in args)]
+            result = self._runner(cmd, timeout)
+        else:
+            cmd = ["docker", "exec", "-i", container, *(str(arg) for arg in args)]
+            result = self._runner(cmd, timeout, input_text=stdin)
         if check and result.returncode != 0:
             stderr_msg = result.stderr.strip() or result.stdout.strip()
             detail_suffix = f": {stderr_msg}" if stderr_msg else f" (код {result.returncode})"
@@ -540,6 +594,35 @@ class AmneziaDockerClient:
                 },
             )
         return result
+
+    def ensure_ipset_installed(self, container: str) -> bool:
+        """Ensure `ipset` is installed inside `container`, installing via `apk` if missing."""
+        probe = self.exec_in_container(
+            container,
+            ["sh", "-c", "command -v ipset >/dev/null 2>&1"],
+            check=False,
+        )
+        if probe.returncode == 0:
+            return False
+
+        self.exec_in_container(
+            container,
+            ["apk", "add", "--no-cache", "ipset"],
+            timeout=60.0,
+            check=True,
+        )
+        return True
+
+    def get_default_gateway(self, container: str) -> tuple[str, str] | None:
+        """Return `(gateway_ip, dev)` for the container's default IPv4 route, if available."""
+        res = self.exec_in_container(
+            container,
+            ["ip", "-4", "route", "show", "default"],
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return parse_default_route(res.stdout)
 
     def find_amnezia_container(self) -> str:
         """Find the active AmneziaWG container (`amnezia-awg2`, `amnezia-awg`, or `amnezia-awg*`)."""
