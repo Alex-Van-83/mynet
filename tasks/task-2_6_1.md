@@ -3,7 +3,7 @@
 - **Спринт**: `2` (Менеджер IP-списков, upstream-туннели и идемпотентный сетевой движок)
 - **Ветка задачи**: `2_6`
 - **Подзадача**: `1`
-- **Статус**: `pending`
+- **Статус**: `done`
 - **Depends on**: `2_5_1`
 
 ## Контекст и цель
@@ -52,22 +52,43 @@
    - Зафиксировать обезличенный результат проверки в отчёте `tasks/task-2_6_1.md` (проверив отсутствие реального IP `Server1` и любых ключей!).
 
 ## Критерии готовности и проверка (Verification)
-- [ ] `python -m unittest discover -s tests -v` проходит на 100% (`OK`).
-- [ ] В коммите отсутствуют `AGENTS.md`, реальный IP `Server1`, `configs/settings.json`, `data/*` и любые секреты.
-- [ ] Изменения отправлены в `origin/main`.
-- [ ] Код обновлён в `/opt/mynet` на `Server1`, а строго `read-only` проверка окружения и `collect_diagnostics()` на `Server1` успешно подтвердила совместимость с живым контейнером Amnezia без какого-либо вмешательства в сеть.
+- [x] `python -m unittest discover -s tests -v` проходит на 100% (`OK`).
+- [x] В коммите отсутствуют `AGENTS.md`, реальный IP `Server1`, `configs/settings.json`, `data/*` и любые секреты.
+- [x] Изменения отправлены в `origin/main`.
+- [x] Код обновлён в `/opt/mynet` на `Server1`, а строго `read-only` проверка окружения и `collect_diagnostics()` на `Server1` успешно подтвердила совместимость с живым контейнером Amnezia без какого-либо вмешательства в сеть.
 - Команда проверки: `python -m unittest discover -s tests -v`
 
 ---
 
 ## Отчёт о выполнении
 *(Заполняется субагентом-исполнителем по завершении)*
-- **Итоговый статус**: `pending`
+- **Итоговый статус**: `done`
 - **Изменённые файлы**:
-  - ...
+  - Закоммичены и отправлены в `origin/main` файлы Спринта 2 (`mynet/*`, `tests/*`, `tasks/*`, коммит `51a9b71`).
+  - `tasks/task-2_6_1.md` (обновлены статус, чек-лист и отчёт о выполнении).
+  - `/opt/mynet` на `Server1` (синхронизирован с `origin/main` через `git pull`).
 - **Что сделано**:
-  - ...
+  - Выполнен полный прогон всех unit-тестов проекта (`test_apply_engine`, `test_awg_config`, `test_docker_amnezia`, `test_env`, `test_ipset_manager`, `test_net_rules`, `test_store`, `test_tunnels`, `test_validation`).
+  - Проведён предкоммитный аудит безопасности (`git status --short --ignored`, `git diff --cached --name-only`, автоматический поиск по всем новым/изменённым файлам и `git diff --cached`): подтверждено отсутствие `AGENTS.md`, `configs/settings.json`, `*.conf`, `.env`, `cascade.env`, `.ui_secret`, `.admin_initial_password`, `data/*`, `.obsidian/*`, реального IP-адреса `Server1` и любых секретов/ключей.
+  - Изменения Спринта 2 закоммичены (`feat(network): implement sprint 2 ipset manager, tunnel lifecycle, net rules and apply engine`, `51a9b71`) и отправлены в `origin/main`.
+  - На `Server1` выполнено обновление `/opt/mynet` через `git pull` (без запуска `setup-webui.sh` и без каких-либо модифицирующих сетевых команд).
+  - Выполнена строго `read-only` проверка окружения живого контейнера Amnezia и `ApplyEngine.collect_diagnostics()` (с использованием изолированной временной директории, без записи файлов в `/opt/mynet` и без изменения сетевого состояния контейнера).
 - **Результат проверки**:
-  - ...
+  - Локальный прогон unit-тестов `python -m unittest discover -s tests -v`: `Ran 171 tests in 4.023s — OK` (`0` ошибок и падений, все 9 тестовых модулей прошли).
+  - Обезличенный результат строго `read-only` проверки на `Server1`:
+    - Контейнер: `amnezia-awg2`.
+    - Доступность утилит внутри `amnezia-awg2`: `ipset` (`/usr/sbin/ipset`), `amneziawg-go` (`/usr/bin/amneziawg-go`), `awg` (`/usr/bin/awg`), `iptables` (`/sbin/iptables`), `ip` (`/sbin/ip`), `sysctl` (`/sbin/sysctl`) — все 6 присутствуют (`present=True`).
+    - `AmneziaDockerClient().get_default_gateway('amnezia-awg2')`: `found=True`, `is_private=True`, `dev=eth1`.
+    - `NetRulesExecutor(docker).list_ip_rules('amnezia-awg2')` и `select_ip_rule_base_priority(...)`: `total=3`, `mynet_count=0`, выбран `base_priority=10000`.
+    - `ApplyEngine.collect_diagnostics(container_name='amnezia-awg2')`:
+      - `awg_show`: `ok=True`, `rc=0`, `29` строк;
+      - `ipset_summary`: `ok=True`, `rc=0`, `21` строка;
+      - `iptables_mangle`: `ok=True`, `rc=0`, `13` строк;
+      - `iptables_mangle_stats`: `ok=False`, `rc=1`, `0` строк (`has_stderr=True` — ожидаемо, т.к. `apply` ещё не запускался и цепочка `MYNET_STATS` не существует);
+      - `iptables_filter`: `ok=True`, `rc=0`, `20` строк;
+      - `iptables_nat`: `ok=True`, `rc=0`, `24` строки;
+      - `ip_rule`: `ok=True`, `rc=0`, `3` строки;
+      - `ip_route_main`: `ok=True`, `rc=0`, `4` строки;
+      - `ip_route_mynet_tables`: `ok=True`, `rc=0`, `0` строк (ожидаемо, таблицы `100..199` пусты).
 - **Проблемы / блокеры** *(если есть)*:
-  - ...
+  - Нет.
