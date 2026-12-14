@@ -1,0 +1,927 @@
+"""Unit tests for mynet.healthcheck."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+from typing import Any
+import unittest
+
+from mynet.constants import MyNetError
+from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
+from mynet.env import EnvConfig
+from mynet.healthcheck import (
+    CLIENT_ONLINE_THRESHOLD_SECONDS,
+    GRACE_PERIOD_SECONDS,
+    HANDSHAKE_TIMEOUT_SECONDS,
+    OFFLINE_CONSECUTIVE_PING_FAILURES,
+    PING_LOSS_WINDOW_SIZE,
+    PRUNE_INTERVAL_SECONDS,
+    HealthMonitor,
+    PingResult,
+    parse_awg_all_dump,
+    parse_ping_output,
+    parse_proc_loadavg,
+    parse_proc_meminfo,
+)
+from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps
+from mynet.net_rules import NetRulesExecutor, TrafficCounter, allocate_direction_marks
+from mynet.store import SettingsStore
+
+
+BUSYBOX_PING_0_LOSS = """\
+PING 1.1.1.1 (1.1.1.1): 56 data bytes
+64 bytes from 1.1.1.1: seq=0 ttl=57 time=12.100 ms
+64 bytes from 1.1.1.1: seq=1 ttl=57 time=15.400 ms
+64 bytes from 1.1.1.1: seq=2 ttl=57 time=18.200 ms
+
+--- 1.1.1.1 ping statistics ---
+3 packets transmitted, 3 packets received, 0% packet loss
+round-trip min/avg/max = 12.100/15.400/18.200 ms
+"""
+
+BUSYBOX_PING_33_LOSS = """\
+PING 1.1.1.1 (1.1.1.1): 56 data bytes
+64 bytes from 1.1.1.1: seq=0 ttl=57 time=12.100 ms
+64 bytes from 1.1.1.1: seq=2 ttl=57 time=15.900 ms
+
+--- 1.1.1.1 ping statistics ---
+3 packets transmitted, 2 packets received, 33% packet loss
+round-trip min/avg/max = 12.100/14.000/15.900 ms
+"""
+
+BUSYBOX_PING_100_LOSS = """\
+PING 1.1.1.1 (1.1.1.1): 56 data bytes
+
+--- 1.1.1.1 ping statistics ---
+3 packets transmitted, 0 packets received, 100% packet loss
+"""
+
+IPUTILS_PING_0_LOSS = """\
+PING 1.1.1.1 (1.1.1.1) from 10.9.0.2 mynet0: 56(84) bytes of data.
+64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.1 ms
+64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=15.4 ms
+64 bytes from 1.1.1.1: icmp_seq=3 ttl=57 time=18.2 ms
+
+--- 1.1.1.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2003ms
+rtt min/avg/max/mdev = 12.100/15.400/18.200/2.100 ms
+"""
+
+IPUTILS_PING_100_LOSS = """\
+PING 1.1.1.1 (1.1.1.1) from 10.9.0.2 mynet0: 56(84) bytes of data.
+
+--- 1.1.1.1 ping statistics ---
+3 packets transmitted, 0 received, +3 errors, 100% packet loss, time 2045ms
+"""
+
+
+class FakeClock:
+    """Deterministic controllable clock for HealthMonitor tests."""
+
+    def __init__(self, initial: float) -> None:
+        self.now = float(initial)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class FakeApplyEngine:
+    """Minimal ApplyEngine double recording apply_routing_only calls."""
+
+    def __init__(
+        self,
+        *,
+        direction_marks: dict[str, int] | None = None,
+        fail_apply: bool = False,
+        pre_flush_counters_fn: Any = None,
+    ) -> None:
+        self.lock = threading.RLock()
+        self.direction_marks = dict(direction_marks) if direction_marks else {}
+        self.fail_apply = fail_apply
+        self.pre_flush_counters_fn = pre_flush_counters_fn
+        self.calls: list[dict[str, Any]] = []
+
+    def get_last_apply_result(self) -> dict[str, Any] | None:
+        if not self.direction_marks:
+            return None
+        return {"direction_marks": dict(self.direction_marks)}
+
+    def apply_routing_only(
+        self,
+        *,
+        tunnel_online_map: dict[str, bool] | None = None,
+        mynet_docker_ip: str | None = None,
+        on_before_iptables_flush: Any = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            self.calls.append(
+                {
+                    "tunnel_online_map": dict(tunnel_online_map or {}),
+                    "mynet_docker_ip": mynet_docker_ip,
+                    "has_callback": on_before_iptables_flush is not None,
+                }
+            )
+            if on_before_iptables_flush is not None and self.pre_flush_counters_fn is not None:
+                on_before_iptables_flush(self.pre_flush_counters_fn())
+            if self.fail_apply:
+                raise RuntimeError("simulated apply failure")
+            return {"ok": True}
+
+
+def _make_mynet_stats_output(
+    direction_marks: dict[str, int],
+    counters: dict[str, tuple[int, int]],
+) -> str:
+    lines = [
+        "Chain MYNET_STATS (3 references)",
+        "    pkts      bytes target     prot opt in     out     source               destination",
+    ]
+    for direction_id, (pkts, byte_count) in counters.items():
+        mark = direction_marks[direction_id]
+        lines.append(
+            f"{pkts:>8d} {byte_count:>10d}            all  --  *      *       0.0.0.0/0            "
+            f"0.0.0.0/0            connmark match  0x{mark:08x}/0xffff0000"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _make_store_with_config(tmpdir: str, *, include_disabled: bool = False) -> SettingsStore:
+    settings_path = Path(tmpdir) / "settings.json"
+    interfaces: list[dict[str, Any]] = [
+        {
+            "id": "if_eu_1",
+            "name": "Сервер EU-1",
+            "linux_iface": "mynet0",
+            "enabled": True,
+            "protocol": "awg2",
+            "ping_target": "8.8.8.8",
+            "config": {
+                "address": "10.9.0.2/32",
+                "private_key": "A" * 43 + "=",
+                "public_key": "PEER_EU_1_PUBKEY",
+                "preshared_key": "",
+                "endpoint_host": "203.0.113.10",
+                "endpoint_port": 51820,
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": {},
+            },
+        }
+    ]
+    if include_disabled:
+        interfaces.append(
+            {
+                "id": "if_us_2",
+                "name": "Сервер US-2",
+                "linux_iface": "mynet1",
+                "enabled": False,
+                "protocol": "awg1",
+                "ping_target": None,
+                "config": {
+                    "address": "10.9.1.2/32",
+                    "private_key": "B" * 43 + "=",
+                    "public_key": "PEER_US_2_PUBKEY",
+                    "preshared_key": "",
+                    "endpoint_host": "203.0.113.20",
+                    "endpoint_port": 51820,
+                    "persistent_keepalive": 25,
+                    "mtu": 1280,
+                    "awg_params": {},
+                },
+            }
+        )
+
+    payload = {
+        "schema_version": 1,
+        "amnezia": {
+            "container_name": "amnezia-awg2",
+            "interface": "awg0",
+            "gateway_ip": "10.8.1.1",
+            "subnet": "10.8.1.0/24",
+            "dns_ip": "10.8.1.1",
+            "config_dir": "/opt/amnezia/awg",
+            "last_sync_at": "2026-06-15T12:00:00Z",
+        },
+        "clients": [
+            {
+                "id": "cli_phone",
+                "public_key": "CLIENT_PHONE_PUBKEY",
+                "name": "Смартфон",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+            },
+            {
+                "id": "cli_laptop",
+                "public_key": "CLIENT_LAPTOP_PUBKEY",
+                "name": "Ноутбук",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": True,
+            },
+        ],
+        "interfaces": interfaces,
+        "tables": [
+            {
+                "id": "tbl_main",
+                "name": "Основной пул",
+                "interface_ids": ["if_eu_1"],
+            }
+        ],
+        "ipsets": [],
+        "routes": [
+            {
+                "id": "route_main",
+                "name": "Весь трафик",
+                "priority": 10.0,
+                "enabled": True,
+                "client_ids": [],
+                "ipset_ids": [],
+                "action": "table",
+                "table_id": "tbl_main",
+            }
+        ],
+    }
+    settings_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return SettingsStore(settings_path)
+
+
+def _create_fake_proc(tmpdir: str, *, loadavg: str, meminfo: str) -> Path:
+    proc_dir = Path(tmpdir) / "proc"
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    (proc_dir / "loadavg").write_text(loadavg, encoding="utf-8")
+    (proc_dir / "meminfo").write_text(meminfo, encoding="utf-8")
+    return proc_dir
+
+
+class PureParsersTests(unittest.TestCase):
+    def test_parse_awg_all_dump_multiple_interfaces_and_edge_cases(self) -> None:
+        raw = "\n".join(
+            [
+                "awg0\tPRIV_AWG0\tPUB_AWG0\t51820\toff",
+                "awg0\tCLI_PUB_1\t(none)\t198.51.100.5:41234\t10.8.1.2/32\t1700000100\t12000\t34000\toff",
+                "awg0\tCLI_PUB_2\tPSK_VAL\t(none)\t10.8.1.3/32\t0\t0\t0\t(none)",
+                "mynet0\tPRIV_M0\tPUB_M0\t0\toff",
+                "mynet0\tUPSTREAM_PUB_0\t(none)\t203.0.113.10:51820\t0.0.0.0/0\t1700000150\t500000\t250000\t25",
+                "mynet1\tPRIV_M1\tPUB_M1\t0\toff",
+                "malformed\tline\tonly\t4cols",
+            ]
+        )
+        parsed = parse_awg_all_dump(raw)
+        self.assertEqual(set(parsed.keys()), {"awg0", "mynet0", "mynet1"})
+        self.assertEqual(len(parsed["awg0"]), 2)
+        self.assertEqual(len(parsed["mynet0"]), 1)
+        self.assertEqual(parsed["mynet1"], [])
+
+        cli1 = parsed["awg0"][0]
+        self.assertEqual(cli1["iface"], "awg0")
+        self.assertEqual(cli1["public_key"], "CLI_PUB_1")
+        self.assertIsNone(cli1["preshared_key"])
+        self.assertEqual(cli1["endpoint"], "198.51.100.5:41234")
+        self.assertEqual(cli1["allowed_ips"], "10.8.1.2/32")
+        self.assertEqual(cli1["latest_handshake"], 1700000100)
+        self.assertEqual(cli1["rx_bytes"], 12000)
+        self.assertEqual(cli1["tx_bytes"], 34000)
+        self.assertEqual(cli1["persistent_keepalive"], 0)
+
+        cli2 = parsed["awg0"][1]
+        self.assertEqual(cli2["preshared_key"], "PSK_VAL")
+        self.assertIsNone(cli2["endpoint"])
+        self.assertEqual(cli2["latest_handshake"], 0)
+        self.assertEqual(cli2["persistent_keepalive"], 0)
+
+        up0 = parsed["mynet0"][0]
+        self.assertEqual(up0["public_key"], "UPSTREAM_PUB_0")
+        self.assertEqual(up0["rx_bytes"], 500000)
+        self.assertEqual(up0["tx_bytes"], 250000)
+        self.assertEqual(up0["persistent_keepalive"], 25)
+
+        self.assertEqual(parse_awg_all_dump(""), {})
+
+    def test_parse_ping_output_busybox_and_iputils(self) -> None:
+        res_bb_ok = parse_ping_output(BUSYBOX_PING_0_LOSS, returncode=0)
+        self.assertEqual(
+            res_bb_ok,
+            PingResult(
+                transmitted=3,
+                received=3,
+                packet_loss_pct=0.0,
+                avg_rtt_ms=15.4,
+                ok=True,
+            ),
+        )
+
+        res_bb_partial = parse_ping_output(BUSYBOX_PING_33_LOSS, returncode=0)
+        self.assertEqual(res_bb_partial.transmitted, 3)
+        self.assertEqual(res_bb_partial.received, 2)
+        self.assertEqual(res_bb_partial.packet_loss_pct, 33.0)
+        self.assertEqual(res_bb_partial.avg_rtt_ms, 14.0)
+        self.assertTrue(res_bb_partial.ok)
+
+        res_bb_loss = parse_ping_output(BUSYBOX_PING_100_LOSS, returncode=1)
+        self.assertEqual(
+            res_bb_loss,
+            PingResult(
+                transmitted=3,
+                received=0,
+                packet_loss_pct=100.0,
+                avg_rtt_ms=None,
+                ok=False,
+            ),
+        )
+
+        res_ip_ok = parse_ping_output(IPUTILS_PING_0_LOSS, returncode=0)
+        self.assertEqual(
+            res_ip_ok,
+            PingResult(
+                transmitted=3,
+                received=3,
+                packet_loss_pct=0.0,
+                avg_rtt_ms=15.4,
+                ok=True,
+            ),
+        )
+
+        res_ip_loss = parse_ping_output(IPUTILS_PING_100_LOSS, returncode=1)
+        self.assertEqual(
+            res_ip_loss,
+            PingResult(
+                transmitted=3,
+                received=0,
+                packet_loss_pct=100.0,
+                avg_rtt_ms=None,
+                ok=False,
+            ),
+        )
+
+        res_err = parse_ping_output("", stderr="ping: bad address 'invalid'", returncode=1)
+        self.assertEqual(
+            res_err,
+            PingResult(
+                transmitted=0,
+                received=0,
+                packet_loss_pct=100.0,
+                avg_rtt_ms=None,
+                ok=False,
+            ),
+        )
+
+    def test_parse_proc_loadavg_and_meminfo(self) -> None:
+        self.assertEqual(
+            parse_proc_loadavg("0.15 0.42 1.08 2/194 9876\n"),
+            (0.15, 0.42, 1.08),
+        )
+        with self.assertRaises(ValueError):
+            parse_proc_loadavg("")
+        with self.assertRaises(ValueError):
+            parse_proc_loadavg("0.15 only_two")
+
+        mem_with_avail = parse_proc_meminfo(
+            "MemTotal:        2048000 kB\n"
+            "MemFree:          300000 kB\n"
+            "MemAvailable:    1248000 kB\n"
+            "Buffers:          100000 kB\n"
+            "Cached:           500000 kB\n"
+        )
+        self.assertEqual(
+            mem_with_avail,
+            {
+                "mem_total_kb": 2048000,
+                "mem_used_kb": 800000,
+                "mem_available_kb": 1248000,
+            },
+        )
+
+        mem_fallback = parse_proc_meminfo(
+            "MemTotal:        1000000 kB\n"
+            "MemFree:          200000 kB\n"
+            "Buffers:          100000 kB\n"
+            "Cached:           250000 kB\n"
+        )
+        self.assertEqual(
+            mem_fallback,
+            {
+                "mem_total_kb": 1000000,
+                "mem_used_kb": 450000,
+                "mem_available_kb": 550000,
+            },
+        )
+
+        with self.assertRaises(ValueError):
+            parse_proc_meminfo("MemFree: 1000 kB\n")
+
+
+class HealthMonitorStateMachineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base_ts = float(
+            int(datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+        )
+        self.clock = FakeClock(self.base_ts)
+        self.store = _make_store_with_config(self.tmpdir.name, include_disabled=True)
+        self.db = MetricsDB(":memory:")
+        self.proc_dir = _create_fake_proc(
+            self.tmpdir.name,
+            loadavg="0.25 0.50 0.75 1/120 1234\n",
+            meminfo=(
+                "MemTotal:        4096000 kB\n"
+                "MemAvailable:    2048000 kB\n"
+            ),
+        )
+        self.direction_marks = allocate_direction_marks(
+            self.store.get_snapshot()["routes"]
+        )
+        self.apply_engine = FakeApplyEngine(direction_marks=self.direction_marks)
+
+        # Mutable mock state inspected by command runner
+        self.mock_awg_handshake = int(self.base_ts)
+        self.mock_awg_rx = 100_000
+        self.mock_awg_tx = 50_000
+        self.mock_client_phone_rx = 200_000
+        self.mock_client_phone_tx = 100_000
+        self.mock_ping_stdout = BUSYBOX_PING_0_LOSS
+        self.mock_ping_rc = 0
+        self.mock_stats: dict[str, tuple[int, int]] = {
+            "route_main": (10, 10_000),
+            "direct": (5, 5_000),
+            "local": (2, 2_000),
+        }
+        self.mock_conntrack_stdout = "412\n65536\n"
+        self.executed_cmds: list[list[str]] = []
+
+        def runner(cmd: list[str], timeout: float = 15.0, **kwargs: Any) -> CommandResult:
+            self.executed_cmds.append(list(cmd))
+            # docker exec <container> <args...>
+            if len(cmd) >= 4 and cmd[0] == "docker" and cmd[1] == "exec":
+                args = cmd[3:]
+                if args[:4] == ["awg", "show", "all", "dump"]:
+                    stdout = "\n".join(
+                        [
+                            "awg0\tPRIV_A\tPUB_A\t51820\toff",
+                            f"awg0\tCLIENT_PHONE_PUBKEY\t(none)\t198.51.100.1:1234\t10.8.1.2/32\t{int(self.clock.now) - 10}\t{self.mock_client_phone_rx}\t{self.mock_client_phone_tx}\toff",
+                            f"awg0\tCLIENT_LAPTOP_PUBKEY\t(none)\t198.51.100.2:1234\t10.8.1.3/32\t{int(self.clock.now) - 300}\t50000\t25000\toff",
+                            "mynet0\tPRIV_0\tPUB_0\t0\toff",
+                            f"mynet0\tPEER_EU_1_PUBKEY\t(none)\t203.0.113.10:51820\t0.0.0.0/0\t{self.mock_awg_handshake}\t{self.mock_awg_rx}\t{self.mock_awg_tx}\t25",
+                        ]
+                    )
+                    return CommandResult(0, stdout + "\n", "")
+                if args[0] == "ping":
+                    return CommandResult(self.mock_ping_rc, self.mock_ping_stdout, "")
+                if args[0] == "iptables" and "MYNET_STATS" in args:
+                    return CommandResult(
+                        0,
+                        _make_mynet_stats_output(self.direction_marks, self.mock_stats),
+                        "",
+                    )
+                if args[0] == "sh" and "nf_conntrack_count" in args[-1]:
+                    return CommandResult(0, self.mock_conntrack_stdout, "")
+            return CommandResult(0, "", "")
+
+        self.docker = AmneziaDockerClient(runner=runner)
+        self.monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,  # type: ignore[arg-type]
+            self.db,
+            env=EnvConfig(healthcheck_interval=15, healthcheck_ping_target="1.1.1.1"),
+            rules_executor=NetRulesExecutor(self.docker),
+            proc_root=self.proc_dir,
+            time_fn=self.clock,
+        )
+
+    def tearDown(self) -> None:
+        self.monitor.stop()
+        self.db.close()
+        self.tmpdir.cleanup()
+
+    def test_grace_period_prevents_offline_during_first_30s(self) -> None:
+        self.mock_awg_handshake = 0  # no handshake yet
+        self.mock_ping_stdout = BUSYBOX_PING_100_LOSS
+        self.mock_ping_rc = 1
+
+        # t = 0: started_at initialized, grace period active
+        res1 = self.monitor.run_once()
+        self.assertFalse(res1["status_changed"])
+        self.assertEqual(self.monitor.get_tunnel_online_map()["if_eu_1"], True)
+        self.assertEqual(self.monitor.get_tunnel_online_map()["if_us_2"], False)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+        self.assertEqual(self.db.get_incidents(), [])
+
+        # t = 15s (still < 30s grace): remains ONLINE despite 0 handshake and 100% loss
+        self.clock.advance(15)
+        res2 = self.monitor.run_once()
+        self.assertFalse(res2["status_changed"])
+        self.assertEqual(self.monitor.get_tunnel_online_map()["if_eu_1"], True)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # t = 29s (still < 30s grace): remains ONLINE
+        self.clock.advance(14)
+        res3 = self.monitor.run_once()
+        self.assertFalse(res3["status_changed"])
+        self.assertEqual(self.monitor.get_tunnel_online_map()["if_eu_1"], True)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # Verify ping target override ("8.8.8.8" from interface config, not global "1.1.1.1")
+        ping_cmds = [c for c in self.executed_cmds if len(c) >= 4 and c[3] == "ping"]
+        self.assertTrue(ping_cmds)
+        self.assertEqual(ping_cmds[0][3:], ["ping", "-I", "mynet0", "-c", "3", "-W", "2", "8.8.8.8"])
+
+    def test_offline_by_handshake_timeout_and_recovery(self) -> None:
+        # Start healthy
+        self.mock_awg_handshake = int(self.clock.now)
+        self.mock_ping_stdout = BUSYBOX_PING_0_LOSS
+        self.mock_ping_rc = 0
+        self.monitor.run_once()
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+
+        # Advance past grace period and make handshake stale (> 180s) while ping still succeeds
+        self.clock.advance(GRACE_PERIOD_SECONDS + 10)
+        self.mock_awg_handshake = int(self.clock.now) - (HANDSHAKE_TIMEOUT_SECONDS + 1)
+        res = self.monitor.run_once()
+        self.assertTrue(res["status_changed"])
+        self.assertFalse(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 1)
+        self.assertFalse(self.apply_engine.calls[0]["tunnel_online_map"]["if_eu_1"])
+        self.assertTrue(self.apply_engine.calls[0]["has_callback"])
+
+        incidents = self.db.get_incidents(interface_id="if_eu_1")
+        self.assertEqual(len(incidents), 1)
+        self.assertEqual(incidents[0]["reason"], "handshake_timeout")
+        self.assertIsNone(incidents[0]["recovered_at"])
+
+        # Recovery attempt 1: handshake still stale, ping OK -> must stay OFFLINE
+        self.clock.advance(15)
+        res_still_down = self.monitor.run_once()
+        self.assertFalse(res_still_down["status_changed"])
+        self.assertFalse(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 1)
+
+        # Recovery attempt 2: handshake fresh (<= 180s), but ping FAILS -> must stay OFFLINE
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        self.mock_ping_stdout = BUSYBOX_PING_100_LOSS
+        self.mock_ping_rc = 1
+        res_ping_bad = self.monitor.run_once()
+        self.assertFalse(res_ping_bad["status_changed"])
+        self.assertFalse(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 1)
+
+        # Recovery attempt 3: BOTH handshake <= 180s AND ping OK -> ONLINE!
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 10
+        self.mock_ping_stdout = BUSYBOX_PING_0_LOSS
+        self.mock_ping_rc = 0
+        res_recovered = self.monitor.run_once()
+        self.assertTrue(res_recovered["status_changed"])
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 2)
+        self.assertTrue(self.apply_engine.calls[1]["tunnel_online_map"]["if_eu_1"])
+
+        incidents = self.db.get_incidents(interface_id="if_eu_1")
+        self.assertEqual(len(incidents), 1)
+        self.assertEqual(incidents[0]["recovered_at"], int(self.clock.now))
+
+        # Snapshot includes outages_24h == 1
+        tunnels_snap = {t["id"]: t for t in self.monitor.get_tunnels_snapshot()}
+        self.assertEqual(tunnels_snap["if_eu_1"]["outages_24h"], 1)
+        self.assertEqual(tunnels_snap["if_eu_1"]["status"], "ONLINE")
+        self.assertEqual(tunnels_snap["if_us_2"]["status"], "DISABLED")
+
+    def test_offline_by_three_consecutive_ping_failures(self) -> None:
+        # Initial tick + pass grace period
+        self.mock_awg_handshake = int(self.clock.now)
+        self.monitor.run_once()
+        self.clock.advance(GRACE_PERIOD_SECONDS + 5)
+
+        # Keep handshake fresh, fail ping 3 times in a row
+        self.mock_ping_stdout = IPUTILS_PING_100_LOSS
+        self.mock_ping_rc = 1
+
+        # Failure #1: still ONLINE
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        res1 = self.monitor.run_once()
+        self.assertFalse(res1["status_changed"])
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # Failure #2: still ONLINE
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        res2 = self.monitor.run_once()
+        self.assertFalse(res2["status_changed"])
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # Failure #3: transitions to OFFLINE with reason "ping_loss"
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        res3 = self.monitor.run_once()
+        self.assertTrue(res3["status_changed"])
+        self.assertFalse(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 1)
+
+        incidents = self.db.get_incidents(interface_id="if_eu_1")
+        self.assertEqual(len(incidents), 1)
+        self.assertEqual(incidents[0]["reason"], "ping_loss")
+
+        # Partial loss (33%, received > 0) counts as successful ping and recovers tunnel
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        self.mock_ping_stdout = BUSYBOX_PING_33_LOSS
+        self.mock_ping_rc = 0
+        res4 = self.monitor.run_once()
+        self.assertTrue(res4["status_changed"])
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+        self.assertEqual(len(self.apply_engine.calls), 2)
+
+    def test_notify_tunnels_started_resets_grace_period_and_failures(self) -> None:
+        # Drive tunnel OFFLINE
+        self.mock_awg_handshake = int(self.clock.now)
+        self.monitor.run_once()
+        self.clock.advance(GRACE_PERIOD_SECONDS + 10)
+        self.mock_awg_handshake = 0
+        self.mock_ping_stdout = BUSYBOX_PING_100_LOSS
+        self.mock_ping_rc = 1
+        self.monitor.run_once()
+        self.assertFalse(self.monitor.get_tunnel_online_map()["if_eu_1"])
+
+        # Notify tunnel restarted -> immediately ONLINE + fresh 30s grace period
+        self.monitor.notify_tunnels_started(["if_eu_1"])
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+
+        # 10 seconds later, still in grace period despite bad ping/handshake
+        self.clock.advance(10)
+        res = self.monitor.run_once()
+        self.assertFalse(res["status_changed"])
+        self.assertTrue(self.monitor.get_tunnel_online_map()["if_eu_1"])
+
+    def test_pre_flush_stats_preserves_daily_traffic_without_loss_or_doubling(self) -> None:
+        # Tick 1: establishes baseline MYNET_STATS (route_main=10000, direct=5000, local=2000)
+        self.monitor.run_once()
+        totals_after_t1 = self.db.get_totals_by_entity("route", now_ts=int(self.clock.now))
+        self.assertEqual(totals_after_t1, {})
+
+        # Traffic arrives before iptables flush
+        self.clock.advance(5)
+        pre_flush_counters = {
+            "route_main": TrafficCounter(packets=25, bytes=25_000),  # +15 pkts, +15_000 bytes
+            "direct": TrafficCounter(packets=15, bytes=15_000),      # +10 pkts, +10_000 bytes
+            "local": TrafficCounter(packets=2, bytes=2_000),         # +0
+        }
+        self.monitor.handle_pre_flush_stats(pre_flush_counters)
+
+        # Daily traffic must immediately contain pre-flush delta, without extra route_points yet
+        totals_mid = self.db.get_totals_by_entity("route", now_ts=int(self.clock.now))
+        self.assertEqual(totals_mid["route_main"]["total_bytes"], 15_000)
+        self.assertEqual(totals_mid["route_main"]["packets"], 15)
+        self.assertEqual(totals_mid["direct"]["total_bytes"], 10_000)
+        self.assertEqual(totals_mid["direct"]["packets"], 10)
+        # Only 1 route_point per direction from Tick 1 so far (write_point=False on pre-flush)
+        pts_mid = self.db.get_route_history(direction_id="route_main", now_ts=int(self.clock.now))
+        self.assertEqual(len(pts_mid), 1)
+
+        # iptables flushed -> kernel counters reset to 0 and accumulate new traffic before Tick 2
+        self.clock.advance(10)  # total elapsed since Tick 1 = 15s
+        self.mock_stats = {
+            "route_main": (8, 8_000),  # +8 pkts, +8_000 bytes since flush
+            "direct": (0, 0),          # +0 since flush
+            "local": (3, 3_000),       # +3 pkts, +3_000 bytes since flush
+        }
+        res = self.monitor.run_once()
+
+        # Verify exact totals in daily_traffic: no loss and no doubling!
+        totals_final = self.db.get_totals_by_entity("route", now_ts=int(self.clock.now))
+        self.assertEqual(totals_final["route_main"]["total_bytes"], 23_000)
+        self.assertEqual(totals_final["route_main"]["packets"], 23)
+        self.assertEqual(totals_final["direct"]["total_bytes"], 10_000)
+        self.assertEqual(totals_final["direct"]["packets"], 10)
+        self.assertEqual(totals_final["local"]["total_bytes"], 3_000)
+        self.assertEqual(totals_final["local"]["packets"], 3)
+
+        # Verify speed calculation includes BOTH pre-flush + post-flush bytes over the 15s interval
+        routes_snap = {r["id"]: r for r in res["routes"]}
+        self.assertEqual(
+            routes_snap["route_main"]["mbps"],
+            bytes_delta_to_mbps(23_000, 15.0),
+        )
+        self.assertEqual(
+            routes_snap["direct"]["mbps"],
+            bytes_delta_to_mbps(10_000, 15.0),
+        )
+        self.assertEqual(
+            routes_snap["local"]["mbps"],
+            bytes_delta_to_mbps(3_000, 15.0),
+        )
+        self.assertEqual(routes_snap["route_main"]["total_bytes"], 23_000)
+
+        # Verify Tick 3 with steady post-flush traffic adds only new delta
+        self.clock.advance(15)
+        self.mock_stats = {
+            "route_main": (12, 12_000),  # +4 pkts, +4_000 bytes
+            "direct": (2, 2_000),        # +2 pkts, +2_000 bytes
+            "local": (3, 3_000),         # +0
+        }
+        self.monitor.run_once()
+        totals_t3 = self.db.get_totals_by_entity("route", now_ts=int(self.clock.now))
+        self.assertEqual(totals_t3["route_main"]["total_bytes"], 27_000)
+        self.assertEqual(totals_t3["direct"]["total_bytes"], 12_000)
+        self.assertEqual(totals_t3["local"]["total_bytes"], 3_000)
+
+    def test_client_and_system_metrics_collection(self) -> None:
+        # Tick 1: baseline
+        res1 = self.monitor.run_once()
+        clients1 = {c["id"]: c for c in res1["clients"]}
+        self.assertTrue(clients1["cli_phone"]["online"])
+        self.assertEqual(clients1["cli_phone"]["handshake_age_sec"], 10)
+        # Laptop handshake is 300s old > 180s -> offline
+        self.assertFalse(clients1["cli_laptop"]["online"])
+        self.assertEqual(clients1["cli_laptop"]["handshake_age_sec"], 300)
+
+        # System snapshot from fake proc_root + mocked Amnezia conntrack
+        sys_snap = self.monitor.get_system_snapshot()
+        self.assertEqual(sys_snap["load1"], 0.25)
+        self.assertEqual(sys_snap["load5"], 0.50)
+        self.assertEqual(sys_snap["load15"], 0.75)
+        self.assertEqual(sys_snap["mem_total_kb"], 4096000)
+        self.assertEqual(sys_snap["mem_used_kb"], 2048000)
+        self.assertEqual(sys_snap["mem_available_kb"], 2048000)
+        self.assertEqual(sys_snap["conntrack_count"], 412)
+        self.assertEqual(sys_snap["conntrack_max"], 65536)
+
+        sys_hist = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
+        self.assertEqual(len(sys_hist), 1)
+        self.assertEqual(sys_hist[0]["conntrack_count"], 412)
+
+        # Tick 2: tunnel and client rx/tx delta & mbps calculation
+        self.clock.advance(15)
+        self.mock_awg_rx += 1_500_000  # 1.5 MB over 15s = 0.8 Mbps
+        self.mock_awg_tx += 750_000    # 0.75 MB over 15s = 0.4 Mbps
+        self.mock_client_phone_rx += 900_000  # 0.9 MB over 15s = 0.48 Mbps
+        self.mock_client_phone_tx += 300_000  # 0.3 MB over 15s = 0.16 Mbps
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        res2 = self.monitor.run_once()
+        tunnels2 = {t["id"]: t for t in res2["tunnels"]}
+        self.assertEqual(tunnels2["if_eu_1"]["rx_mbps"], bytes_delta_to_mbps(1_500_000, 15.0))
+        self.assertEqual(tunnels2["if_eu_1"]["tx_mbps"], bytes_delta_to_mbps(750_000, 15.0))
+        self.assertEqual(tunnels2["if_eu_1"]["total_rx_bytes"], 1_500_000)
+        self.assertEqual(tunnels2["if_eu_1"]["total_tx_bytes"], 750_000)
+
+        clients2 = {c["id"]: c for c in res2["clients"]}
+        self.assertEqual(clients2["cli_phone"]["rx_mbps"], bytes_delta_to_mbps(900_000, 15.0))
+        self.assertEqual(clients2["cli_phone"]["tx_mbps"], bytes_delta_to_mbps(300_000, 15.0))
+        self.assertEqual(clients2["cli_phone"]["total_rx_bytes"], 900_000)
+        self.assertEqual(clients2["cli_phone"]["total_tx_bytes"], 300_000)
+        client_hist = self.db.get_client_history(client_id="cli_phone", now_ts=int(self.clock.now))
+        self.assertEqual(len(client_hist), 2)
+        self.assertEqual(client_hist[-1]["rx_bytes_delta"], 900_000)
+        self.assertEqual(client_hist[-1]["tx_bytes_delta"], 300_000)
+
+    def test_status_change_triggers_pre_flush_and_preserves_stats_in_same_tick(self) -> None:
+        # Tick 1: healthy baseline
+        self.mock_awg_handshake = int(self.clock.now)
+        self.monitor.run_once()
+
+        # Simulate apply_routing_only invoking on_before_iptables_flush and resetting kernel stats
+        def pre_flush_provider() -> dict[str, TrafficCounter]:
+            snapshot = {
+                "route_main": TrafficCounter(packets=30, bytes=30_000),  # +20 pkts, +20_000 bytes
+                "direct": TrafficCounter(packets=5, bytes=5_000),
+                "local": TrafficCounter(packets=2, bytes=2_000),
+            }
+            # After flush, kernel counters restart from 0 and receive small new traffic
+            self.mock_stats = {
+                "route_main": (4, 4_000),
+                "direct": (1, 1_000),
+                "local": (0, 0),
+            }
+            return snapshot
+
+        self.apply_engine.pre_flush_counters_fn = pre_flush_provider
+
+        # Advance past grace period and fail handshake to trigger Step C apply_routing_only
+        self.clock.advance(GRACE_PERIOD_SECONDS + 10)  # elapsed = 40s
+        self.mock_awg_handshake = 0
+        res = self.monitor.run_once()
+
+        self.assertTrue(res["status_changed"])
+        self.assertEqual(len(self.apply_engine.calls), 1)
+
+        totals = self.db.get_totals_by_entity("route", now_ts=int(self.clock.now))
+        self.assertEqual(totals["route_main"]["total_bytes"], 24_000)
+        self.assertEqual(totals["route_main"]["packets"], 24)
+        self.assertEqual(totals["direct"]["total_bytes"], 1_000)
+        routes_snap = {r["id"]: r for r in res["routes"]}
+        self.assertEqual(
+            routes_snap["route_main"]["mbps"],
+            bytes_delta_to_mbps(24_000, 40.0),
+        )
+
+    def test_rolling_packet_loss_window_and_pruning_interval(self) -> None:
+        # Insert an expired system point (> 240h old) before first tick
+        expired_ts = int(self.clock.now) - (250 * 3600)
+        self.db.record_system_sample(
+            expired_ts,
+            load1=1.0,
+            load5=1.0,
+            load15=1.0,
+            mem_total_kb=1000,
+            mem_used_kb=500,
+            mem_available_kb=500,
+            conntrack_count=10,
+            conntrack_max=100,
+        )
+
+        # First tick triggers initial pruning
+        res1 = self.monitor.run_once()
+        self.assertIsNotNone(res1["pruned"])
+        self.assertEqual(res1["pruned"]["system_points"], 1)
+
+        # Next tick within PRUNE_INTERVAL_SECONDS does NOT prune
+        self.clock.advance(15)
+        res2 = self.monitor.run_once()
+        self.assertIsNone(res2["pruned"])
+
+        # Advance >= PRUNE_INTERVAL_SECONDS -> prunes again
+        self.clock.advance(PRUNE_INTERVAL_SECONDS)
+        self.mock_awg_handshake = int(self.clock.now)
+        res3 = self.monitor.run_once()
+        self.assertIsNotNone(res3["pruned"])
+
+        # Verify rolling window caps at PING_LOSS_WINDOW_SIZE (20)
+        self.mock_ping_stdout = BUSYBOX_PING_33_LOSS
+        self.mock_ping_rc = 0
+        for _ in range(PING_LOSS_WINDOW_SIZE):
+            self.clock.advance(15)
+            self.mock_awg_handshake = int(self.clock.now)
+            self.monitor.run_once()
+        tunnels_snap = {t["id"]: t for t in self.monitor.get_tunnels_snapshot()}
+        self.assertEqual(tunnels_snap["if_eu_1"]["packet_loss_pct"], 33.0)
+
+    def test_container_unavailable_collects_local_proc_without_crashing(self) -> None:
+        # Clear configured container name and make docker ps fail
+        snap = self.store.get_snapshot()
+        snap["amnezia"]["container_name"] = ""
+        self.store.update_amnezia_and_clients(snap["amnezia"], snap["clients"])
+
+        def failing_runner(cmd: list[str], timeout: float = 15.0, **kwargs: Any) -> CommandResult:
+            return CommandResult(1, "", "Cannot connect to the Docker daemon")
+
+        docker = AmneziaDockerClient(runner=failing_runner)
+        monitor = HealthMonitor(
+            self.store,
+            docker,
+            self.apply_engine,  # type: ignore[arg-type]
+            self.db,
+            env=EnvConfig(),
+            proc_root=self.proc_dir,
+            time_fn=self.clock,
+        )
+        res = monitor.run_once()
+        self.assertFalse(res["container_available"])
+        self.assertIsNone(res["container_name"])
+        self.assertEqual(res["system"]["load1"], 0.25)
+        self.assertEqual(res["system"]["mem_total_kb"], 4096000)
+        self.assertIsNone(res["system"]["conntrack_count"])
+        self.assertIsNone(res["system"]["conntrack_max"])
+
+    def test_apply_routing_only_exception_is_caught_and_logged(self) -> None:
+        self.apply_engine.fail_apply = True
+        self.mock_awg_handshake = int(self.clock.now)
+        self.monitor.run_once()
+        self.clock.advance(GRACE_PERIOD_SECONDS + 10)
+        self.mock_awg_handshake = 0
+        res = self.monitor.run_once()
+        self.assertTrue(res["status_changed"])
+        self.assertIn("simulated apply failure", res["reapply_error"])
+        # System metrics still collected despite apply failure
+        self.assertEqual(res["system"]["load1"], 0.25)
+
+    def test_background_thread_start_and_stop(self) -> None:
+        tick_event = threading.Event()
+        original_run_once = self.monitor.run_once
+
+        def wrapped_run_once(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_run_once(*args, **kwargs)
+            tick_event.set()
+            return result
+
+        self.monitor.run_once = wrapped_run_once  # type: ignore[method-assign]
+        self.assertFalse(self.monitor.is_running)
+        self.monitor.start()
+        self.assertTrue(self.monitor.is_running)
+        # Idempotent second start
+        self.monitor.start()
+        self.assertTrue(tick_event.wait(timeout=3.0))
+        self.monitor.stop(timeout=3.0)
+        self.assertFalse(self.monitor.is_running)
+
+
+if __name__ == "__main__":
+    unittest.main()

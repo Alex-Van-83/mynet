@@ -1,0 +1,1841 @@
+"""Integration HTTP tests for MyNet REST API (auth, monitoring, CRUD, ipsets, diagnostics, static)."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Sequence
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import struct
+import tempfile
+import threading
+import time
+from typing import Any
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+import zlib
+
+from mynet.api import (
+    MAX_JSON_BODY_BYTES,
+    MyNetAPIService,
+    MyNetHTTPServer,
+    create_http_server,
+    sanitize_interface_for_api,
+)
+from mynet.apply_engine import ApplyEngine
+from mynet.auth import AuthManager
+from mynet.constants import DIR_DIRECT_MARK, DIR_LOCAL_MARK
+from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
+from mynet.env import EnvConfig
+from mynet.healthcheck import HealthMonitor
+from mynet.ipset_manager import IPSetManager
+from mynet.metrics_db import MetricsDB
+from mynet.store import SettingsStore
+
+
+def _valid_awg_key(seed_char: str) -> str:
+    return base64.b64encode(bytes([ord(seed_char)]) * 32).decode("ascii")
+
+
+def _sample_interface_config(
+    address: str = "10.9.0.2/32",
+    endpoint_host: str = "198.51.100.10",
+    *,
+    key_seed: str = "A",
+) -> dict[str, Any]:
+    return {
+        "address": address,
+        "private_key": _valid_awg_key(key_seed),
+        "public_key": _valid_awg_key("P"),
+        "preshared_key": "",
+        "endpoint_host": endpoint_host,
+        "endpoint_port": 51820,
+        "persistent_keepalive": 25,
+        "mtu": 1280,
+        "awg_params": {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        },
+    }
+
+
+class _MockDockerRunner:
+    """Lightweight fake Docker/Amnezia command runner for API integration tests."""
+
+    def __init__(self, *, now_ts: int) -> None:
+        self.now_ts = now_ts
+        self.container_name = "amnezia-awg2"
+        self.reachable = True
+        self.tunnel_pubkey = _valid_awg_key("P")
+        self.client1_pubkey = _valid_awg_key("1")
+        self.client2_pubkey = _valid_awg_key("2")
+        self.client3_pubkey = _valid_awg_key("3")
+        self.clients_table_json = json.dumps(
+            [
+                {
+                    "clientId": self.client1_pubkey,
+                    "userData": {"clientName": "Phone Alice"},
+                },
+                {
+                    "clientId": self.client3_pubkey,
+                    "userData": {"clientName": "Laptop Bob"},
+                },
+            ]
+        )
+        self.server_conf = (
+            "[Interface]\n"
+            "Address = 10.8.1.1/24\n"
+            "[Peer]\n"
+            f"PublicKey = {self.client1_pubkey}\n"
+            "AllowedIPs = 10.8.1.2/32\n"
+            "[Peer]\n"
+            f"PublicKey = {self.client3_pubkey}\n"
+            "AllowedIPs = 10.8.1.4/32\n"
+        )
+        self.commands: list[list[str]] = []
+
+    def __call__(
+        self,
+        cmd: Sequence[str],
+        timeout: float = 15.0,
+        *,
+        input_text: str | None = None,
+    ) -> CommandResult:
+        cmd_list = [str(part) for part in cmd]
+        self.commands.append(cmd_list)
+
+        if not self.reachable:
+            return CommandResult(1, "", "Cannot connect to the Docker daemon")
+
+        if cmd_list[:2] == ["docker", "ps"]:
+            return CommandResult(0, f"{self.container_name}\nmynet\n", "")
+
+        if cmd_list[:2] == ["docker", "inspect"]:
+            target = cmd_list[2]
+            if target == self.container_name:
+                payload = [
+                    {
+                        "State": {"Running": True, "Status": "running"},
+                        "NetworkSettings": {
+                            "Networks": {
+                                "amnezia-dns-net": {
+                                    "IPAddress": "172.29.172.2",
+                                    "Gateway": "172.29.172.1",
+                                }
+                            }
+                        },
+                    }
+                ]
+                return CommandResult(0, json.dumps(payload), "")
+            if target == "mynet":
+                payload = [
+                    {
+                        "State": {"Running": True, "Status": "running"},
+                        "NetworkSettings": {
+                            "Networks": {
+                                "amnezia-dns-net": {
+                                    "IPAddress": "172.29.172.10",
+                                    "Gateway": "172.29.172.1",
+                                }
+                            }
+                        },
+                    }
+                ]
+                return CommandResult(0, json.dumps(payload), "")
+            return CommandResult(1, "", "No such object")
+
+        if cmd_list[:2] == ["docker", "exec"]:
+            inner = cmd_list[4:] if len(cmd_list) > 2 and cmd_list[2] == "-i" else cmd_list[3:]
+            return self._handle_exec(inner, input_text=input_text)
+
+        return CommandResult(0, "", "")
+
+    def _handle_exec(self, inner: list[str], *, input_text: str | None = None) -> CommandResult:
+        if not inner:
+            return CommandResult(0, "", "")
+
+        if inner == ["true"]:
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["ls", "-1"]:
+            if inner[2] == "/opt/amnezia/awg2":
+                return CommandResult(0, "awg0.conf\nclientsTable\n", "")
+            return CommandResult(1, "", "No such file or directory")
+
+        if inner == ["awg", "show", "interfaces"]:
+            return CommandResult(0, "awg0 mynet0\n", "")
+
+        if inner[:4] == ["ip", "-4", "-o", "addr"]:
+            return CommandResult(0, "3: awg0    inet 10.8.1.1/24 scope global awg0\n", "")
+
+        if inner[:2] == ["cat", "/opt/amnezia/awg2/clientsTable"]:
+            return CommandResult(0, self.clients_table_json, "")
+
+        if inner[:2] == ["cat", "/opt/amnezia/awg2/awg0.conf"]:
+            return CommandResult(0, self.server_conf, "")
+
+        if inner == ["awg", "show", "awg0", "dump"]:
+            hs = self.now_ts - 15
+            return CommandResult(
+                0,
+                "priv\tpub\t51820\toff\n"
+                f"{self.client1_pubkey}\t(none)\t198.51.100.55:41234\t10.8.1.2/32\t{hs}\t50000\t120000\t25\n"
+                f"{self.client3_pubkey}\t(none)\t(none)\t10.8.1.4/32\t0\t0\t0\t25\n",
+                "",
+            )
+
+        if inner == ["awg", "show", "all", "dump"]:
+            hs = self.now_ts - 10
+            return CommandResult(
+                0,
+                "awg0\tpriv\tpub\t51820\toff\n"
+                f"awg0\t{self.client1_pubkey}\t(none)\t198.51.100.55:41234\t10.8.1.2/32\t{hs}\t50000\t120000\t25\n"
+                "mynet0\tpriv\tpub\t51821\toff\n"
+                f"mynet0\t{self.tunnel_pubkey}\t(none)\t198.51.100.10:51820\t0.0.0.0/0\t{hs}\t250000\t90000\t25\n",
+                "",
+            )
+
+        if inner == ["awg", "show"]:
+            return CommandResult(0, "interface: awg0\ninterface: mynet0\n", "")
+
+        if inner[0] == "ping":
+            return CommandResult(
+                0,
+                "3 packets transmitted, 3 packets received, 0% packet loss\n"
+                "round-trip min/avg/max = 18.1/21.4/24.0 ms\n",
+                "",
+            )
+
+        if inner[:2] == ["sh", "-c"] and "nf_conntrack_count" in inner[2]:
+            return CommandResult(0, "142\n65536\n", "")
+
+        if inner[:2] == ["sh", "-c"] and "command -v ipset" in inner[2]:
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["ipset", "list"]:
+            if "-n" in inner:
+                return CommandResult(0, "mynet_set_main\n", "")
+            return CommandResult(0, "Name: mynet_set_main\nType: hash:net\n", "")
+
+        if inner[:2] == ["ipset", "restore"]:
+            return CommandResult(0, "", "")
+
+        if inner[:3] == ["ip", "-4", "route"] and "default" in inner:
+            return CommandResult(0, "default via 172.29.172.1 dev eth0\n", "")
+
+        if inner == ["ip", "-4", "route", "show"]:
+            return CommandResult(0, "default via 172.29.172.1 dev eth0\n", "")
+
+        if inner == ["ip", "-4", "route", "show", "table", "all"]:
+            return CommandResult(
+                0,
+                "default dev mynet0 table 100\n"
+                "blackhole default table 199\n"
+                "default via 172.29.172.1 dev eth0\n",
+                "",
+            )
+
+        if inner[:3] == ["ip", "-4", "rule"]:
+            if "show" in inner:
+                return CommandResult(
+                    0,
+                    "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n32767:\tfrom all lookup default\n",
+                    "",
+                )
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["ip", "-o"] and "link" in inner:
+            return CommandResult(0, "1: lo: <LOOPBACK,UP>\n2: eth0: <UP>\n3: awg0: <UP>\n", "")
+
+        if inner[0] == "iptables":
+            if "-L" in inner and "MYNET_STATS" in inner:
+                return CommandResult(
+                    0,
+                    "Chain MYNET_STATS (1 references)\n"
+                    "    pkts      bytes target     prot opt in     out     source               destination\n"
+                    f"      12     24000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x{DIR_DIRECT_MARK:x}/0xffff0000\n"
+                    f"       4      8000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x{DIR_LOCAL_MARK:x}/0xffff0000\n",
+                    "",
+                )
+            if "-S" in inner:
+                return CommandResult(0, "-P PREROUTING ACCEPT\n-P FORWARD ACCEPT\n", "")
+            return CommandResult(0, "", "")
+
+        return CommandResult(0, "", "")
+
+
+class _HTTPTestResponse:
+    """Normalized HTTP response wrapper for test assertions."""
+
+    def __init__(self, status: int, headers: dict[str, str], raw_headers: list[tuple[str, str]], body: bytes) -> None:
+        self.status = status
+        self.headers = headers
+        self.raw_headers = raw_headers
+        self.body = body
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8"))
+
+    def set_cookies(self) -> list[str]:
+        return [val for key, val in self.raw_headers if key.lower() == "set-cookie"]
+
+    def cookie_pair(self) -> str:
+        cookies = self.set_cookies()
+        if not cookies:
+            return ""
+        return cookies[0].split(";", 1)[0].strip()
+
+
+class TestMyNetAPI(unittest.TestCase):
+    """Integration tests running real MyNetHTTPServer on 127.0.0.1:0."""
+
+    def setUp(self) -> None:
+        self.tmp_ctx = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp_ctx.name)
+        self.now_ts = int(time.time())
+
+        self.env = EnvConfig(
+            healthcheck_interval=15,
+            healthcheck_ping_target="1.1.1.1",
+            webui_port=8080,
+            session_ttl=3600,
+        )
+
+        # Fake /proc directory for HealthMonitor system metrics
+        self.proc_dir = self.tmp_dir / "proc"
+        self.proc_dir.mkdir()
+        (self.proc_dir / "loadavg").write_text("0.42 0.35 0.28 1/120 1234\n", encoding="utf-8")
+        (self.proc_dir / "meminfo").write_text(
+            "MemTotal:        2048000 kB\n"
+            "MemFree:          512000 kB\n"
+            "MemAvailable:    1024000 kB\n",
+            encoding="utf-8",
+        )
+
+        # Static Web-UI directory + outside secret file for traversal tests
+        self.static_dir = self.tmp_dir / "webui"
+        self.static_dir.mkdir()
+        (self.static_dir / "index.html").write_text(
+            "<!doctype html><html><body>MyNet UI</body></html>",
+            encoding="utf-8",
+        )
+        (self.static_dir / "app.js").write_text("console.log('mynet');\n", encoding="utf-8")
+        (self.tmp_dir / "outside_secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+        self.runner = _MockDockerRunner(now_ts=self.now_ts)
+        self.docker = AmneziaDockerClient(runner=self.runner)
+        self.store = SettingsStore(self.tmp_dir / "configs" / "settings.json")
+        self.store.update_amnezia_and_clients(
+            {
+                "container_name": "amnezia-awg2",
+                "interface": "awg0",
+                "gateway_ip": "10.8.1.1",
+                "subnet": "10.8.1.0/24",
+                "dns_ip": "10.8.1.1",
+                "config_dir": "/opt/amnezia/awg2",
+                "last_sync_at": "2026-01-01T00:00:00Z",
+            },
+            [
+                {
+                    "id": "cli_alice",
+                    "public_key": self.runner.client1_pubkey,
+                    "name": "Phone Alice",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "cli_removed",
+                    "public_key": self.runner.client2_pubkey,
+                    "name": "Old Tablet",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": False,
+                },
+            ],
+        )
+
+        self.iface_online, _ = self.store.create_interface(
+            name="EU Tunnel",
+            protocol="awg1",
+            config=_sample_interface_config(address="10.9.0.2/32", endpoint_host="198.51.100.10"),
+            enabled=True,
+        )
+        self.iface_disabled, _ = self.store.create_interface(
+            name="Backup Tunnel",
+            protocol="awg1",
+            config=_sample_interface_config(
+                address="10.9.1.2/32",
+                endpoint_host="198.51.100.20",
+                key_seed="B",
+            ),
+            enabled=False,
+        )
+
+        self.ipset_manager = IPSetManager(
+            self.docker,
+            ipsets_dir=self.tmp_dir / "data" / "ipsets",
+            env=self.env,
+        )
+        self.apply_engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env,
+            runtime_state_path=self.tmp_dir / "data" / "runtime_state.json",
+        )
+        self.metrics_db = MetricsDB(self.tmp_dir / "data" / "metrics.db")
+        self.auth_manager = AuthManager(
+            auth_path=self.tmp_dir / "data" / "auth.json",
+            secret_path=self.tmp_dir / ".ui_secret",
+            initial_password_path=self.tmp_dir / ".admin_initial_password",
+            session_ttl=3600,
+            pbkdf2_iterations=1_000,
+        )
+        self.auth_manager.ensure_initialized()
+        self.auth_manager.set_password("admin1234")
+
+        self.health_monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,
+            self.metrics_db,
+            env=self.env,
+            proc_root=self.proc_dir,
+            time_fn=lambda: float(self.now_ts),
+        )
+
+        self.api_service = MyNetAPIService(
+            store=self.store,
+            docker=self.docker,
+            ipset_manager=self.ipset_manager,
+            apply_engine=self.apply_engine,
+            metrics_db=self.metrics_db,
+            auth_manager=self.auth_manager,
+            health_monitor=self.health_monitor,
+            env=self.env,
+            static_dir=self.static_dir,
+        )
+
+        self.server: MyNetHTTPServer = create_http_server(
+            self.api_service,
+            host="127.0.0.1",
+            port=0,
+        )
+        self.port: int = int(self.server.server_address[1])
+        self.base_url: str = f"http://127.0.0.1:{self.port}"
+        self.server_thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self.server_thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join(timeout=3.0)
+        self.metrics_db.close()
+        self.tmp_ctx.cleanup()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any | None = None,
+        raw_body: bytes | None = None,
+        cookie: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> _HTTPTestResponse:
+        headers: dict[str, str] = {}
+        data: bytes | None = None
+        if json_body is not None:
+            data = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif raw_body is not None:
+            data = raw_body
+            headers["Content-Type"] = "application/json"
+        if cookie:
+            headers["Cookie"] = cookie
+        if extra_headers:
+            headers.update(extra_headers)
+
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                raw_hdrs = list(resp.headers.items())
+                hdr_map = {k.lower(): v for k, v in raw_hdrs}
+                return _HTTPTestResponse(resp.status, hdr_map, raw_hdrs, resp.read())
+        except urllib.error.HTTPError as err:
+            raw_hdrs = list(err.headers.items())
+            hdr_map = {k.lower(): v for k, v in raw_hdrs}
+            body = err.read()
+            err.close()
+            return _HTTPTestResponse(err.code, hdr_map, raw_hdrs, body)
+
+    def _raw_http_request(
+        self,
+        method: str,
+        raw_path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> _HTTPTestResponse:
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5.0)
+        try:
+            conn.request(method, raw_path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw_hdrs = list(resp.getheaders())
+            hdr_map = {k.lower(): v for k, v in raw_hdrs}
+            data = resp.read()
+            return _HTTPTestResponse(resp.status, hdr_map, raw_hdrs, data)
+        finally:
+            conn.close()
+
+    def _login(self, password: str = "admin1234") -> tuple[_HTTPTestResponse, str]:
+        resp = self._request("POST", "/api/auth/login", json_body={"password": password})
+        return resp, resp.cookie_pair()
+
+    # ------------------------------------------------------------------
+    # Health & Auth tests
+    # ------------------------------------------------------------------
+
+    def test_health_is_public_and_has_security_headers(self) -> None:
+        resp = self._request("GET", "/api/health")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(
+            resp.json(),
+            {"status": "ok", "service": "mynet", "password_configured": True},
+        )
+        self.assertEqual(resp.headers.get("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+        self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
+
+    def test_protected_endpoints_require_cookie(self) -> None:
+        protected = [
+            ("GET", "/api/auth/me"),
+            ("POST", "/api/auth/logout"),
+            ("POST", "/api/auth/password"),
+            ("GET", "/api/dashboard"),
+            ("GET", "/api/metrics/tunnels"),
+            ("GET", "/api/metrics/clients"),
+            ("GET", "/api/metrics/routes"),
+            ("GET", "/api/metrics/system"),
+            ("GET", "/api/metrics/history"),
+            ("GET", "/api/clients"),
+            ("POST", "/api/clients/sync"),
+            ("GET", "/api/interfaces"),
+            ("POST", "/api/interfaces"),
+            ("PUT", "/api/interfaces/if_1"),
+            ("PATCH", "/api/interfaces/if_1/toggle"),
+            ("DELETE", "/api/interfaces/if_1"),
+            ("GET", "/api/tables"),
+            ("POST", "/api/tables"),
+            ("PUT", "/api/tables/tbl_1"),
+            ("DELETE", "/api/tables/tbl_1"),
+            ("GET", "/api/ipsets"),
+            ("POST", "/api/ipsets"),
+            ("PUT", "/api/ipsets/set_1"),
+            ("POST", "/api/ipsets/set_1/refresh"),
+            ("DELETE", "/api/ipsets/set_1"),
+            ("GET", "/api/routes"),
+            ("POST", "/api/routes"),
+            ("PUT", "/api/routes/route_1"),
+            ("PATCH", "/api/routes/route_1/toggle"),
+            ("DELETE", "/api/routes/route_1"),
+            ("GET", "/api/status"),
+            ("POST", "/api/apply"),
+            ("GET", "/api/diagnostics"),
+        ]
+        for method, path in protected:
+            with self.subTest(method=method, path=path):
+                resp = self._request(method, path)
+                self.assertEqual(resp.status, 401)
+                payload = resp.json()
+                self.assertEqual(payload["code"], "UNAUTHORIZED")
+                self.assertIn("error", payload)
+                self.assertIsInstance(payload["details"], dict)
+
+    def test_login_me_and_logout_lifecycle(self) -> None:
+        # Missing password field -> 400 VALIDATION_ERROR
+        missing_pw = self._request("POST", "/api/auth/login", json_body={})
+        self.assertEqual(missing_pw.status, 400)
+        self.assertEqual(missing_pw.json()["code"], "VALIDATION_ERROR")
+
+        bad_resp = self._request("POST", "/api/auth/login", json_body={"password": "wrong"})
+        self.assertEqual(bad_resp.status, 401)
+        self.assertEqual(bad_resp.json()["code"], "INVALID_CREDENTIALS")
+
+        login_resp, cookie = self._login()
+        self.assertEqual(login_resp.status, 200)
+        login_data = login_resp.json()
+        self.assertTrue(login_data["ok"])
+        self.assertEqual(login_data["session"]["sub"], "admin")
+
+        set_cookie_headers = login_resp.set_cookies()
+        self.assertEqual(len(set_cookie_headers), 1)
+        self.assertIn("mynet_session=", set_cookie_headers[0])
+        self.assertIn("HttpOnly", set_cookie_headers[0])
+        self.assertIn("SameSite=Strict", set_cookie_headers[0])
+
+        me_resp = self._request("GET", "/api/auth/me", cookie=cookie)
+        self.assertEqual(me_resp.status, 200)
+        self.assertTrue(me_resp.json()["authenticated"])
+        self.assertEqual(me_resp.json()["session"]["sub"], "admin")
+
+        tampered = self._request("GET", "/api/auth/me", cookie="mynet_session=invalid.token")
+        self.assertEqual(tampered.status, 401)
+        self.assertEqual(tampered.json()["code"], "UNAUTHORIZED")
+
+        logout_resp = self._request("POST", "/api/auth/logout", cookie=cookie)
+        self.assertEqual(logout_resp.status, 200)
+        self.assertTrue(logout_resp.json()["ok"])
+        logout_cookies = logout_resp.set_cookies()
+        self.assertEqual(len(logout_cookies), 1)
+        self.assertIn("Max-Age=0", logout_cookies[0])
+
+    def test_password_change_invalidates_other_sessions_and_reissues_cookie(self) -> None:
+        _, cookie_tab1 = self._login()
+        _, cookie_tab2 = self._login()
+
+        # Wrong current password -> 401
+        wrong_resp = self._request(
+            "POST",
+            "/api/auth/password",
+            json_body={"current_password": "wrong", "new_password": "newpass5678"},
+            cookie=cookie_tab1,
+        )
+        self.assertEqual(wrong_resp.status, 401)
+        self.assertEqual(wrong_resp.json()["code"], "INVALID_PASSWORD")
+
+        # Too short new password -> 400 VALIDATION_ERROR
+        short_resp = self._request(
+            "POST",
+            "/api/auth/password",
+            json_body={"current_password": "admin1234", "new_password": "12"},
+            cookie=cookie_tab1,
+        )
+        self.assertEqual(short_resp.status, 400)
+        self.assertEqual(short_resp.json()["code"], "VALIDATION_ERROR")
+
+        # Valid change -> 200 + new Set-Cookie
+        change_resp = self._request(
+            "POST",
+            "/api/auth/password",
+            json_body={"current_password": "admin1234", "new_password": "newpass5678"},
+            cookie=cookie_tab1,
+        )
+        self.assertEqual(change_resp.status, 200)
+        self.assertTrue(change_resp.json()["ok"])
+        new_cookie = change_resp.cookie_pair()
+        self.assertTrue(new_cookie.startswith("mynet_session="))
+        self.assertNotEqual(new_cookie, cookie_tab1)
+
+        # Old cookies from both tabs must now return 401
+        self.assertEqual(self._request("GET", "/api/auth/me", cookie=cookie_tab1).status, 401)
+        self.assertEqual(self._request("GET", "/api/auth/me", cookie=cookie_tab2).status, 401)
+
+        # New cookie works immediately
+        me_new = self._request("GET", "/api/auth/me", cookie=new_cookie)
+        self.assertEqual(me_new.status, 200)
+        self.assertTrue(me_new.json()["authenticated"])
+        self.assertEqual(me_new.json()["session"]["ver"], 2)
+
+    # ------------------------------------------------------------------
+    # Dashboard & metrics tests
+    # ------------------------------------------------------------------
+
+    def test_dashboard_and_live_metrics_endpoints(self) -> None:
+        _, cookie = self._login()
+
+        # Populate live snapshots via HealthMonitor.run_once() and record an incident
+        self.health_monitor.run_once()
+        self.metrics_db.open_tunnel_incident(
+            self.iface_online["id"],
+            started_at=self.now_ts - 600,
+            reason="ping_loss",
+        )
+        self.metrics_db.close_tunnel_incident(
+            self.iface_online["id"],
+            recovered_at=self.now_ts - 540,
+        )
+
+        dash_resp = self._request("GET", "/api/dashboard", cookie=cookie)
+        self.assertEqual(dash_resp.status, 200)
+        dash = dash_resp.json()
+
+        self.assertEqual(len(dash["tunnels"]), 2)
+        self.assertEqual(
+            dash["tunnels_summary"],
+            {"total": 2, "online": 1, "offline": 0, "disabled": 1},
+        )
+        self.assertEqual(
+            dash["clients"],
+            {
+                "total": 2,
+                "online": 1,
+                "present_in_amnezia": 1,
+                "removed_in_amnezia": 1,
+            },
+        )
+        self.assertGreaterEqual(len(dash["routes"]), 2)  # direct + local
+        self.assertEqual(dash["system"]["conntrack_count"], 142)
+        self.assertEqual(dash["system"]["conntrack_max"], 65536)
+        self.assertEqual(dash["outages_24h"].get(self.iface_online["id"]), 1)
+        self.assertEqual(dash["total_outages_24h"], 1)
+        self.assertEqual(len(dash["recent_incidents"]), 1)
+
+        tunnels_resp = self._request("GET", "/api/metrics/tunnels", cookie=cookie)
+        self.assertEqual(tunnels_resp.status, 200)
+        self.assertEqual(len(tunnels_resp.json()["tunnels"]), 2)
+
+        clients_resp = self._request("GET", "/api/metrics/clients", cookie=cookie)
+        self.assertEqual(clients_resp.status, 200)
+        self.assertEqual(len(clients_resp.json()["clients"]), 2)
+
+        routes_resp = self._request("GET", "/api/metrics/routes", cookie=cookie)
+        self.assertEqual(routes_resp.status, 200)
+        route_ids = {r["id"] for r in routes_resp.json()["routes"]}
+        self.assertIn("direct", route_ids)
+        self.assertIn("local", route_ids)
+
+        system_resp = self._request("GET", "/api/metrics/system", cookie=cookie)
+        self.assertEqual(system_resp.status, 200)
+        self.assertAlmostEqual(system_resp.json()["system"]["load1"], 0.42)
+
+    def test_metrics_history_all_types_clamping_and_validation(self) -> None:
+        _, cookie = self._login()
+        ts = self.now_ts - 60
+
+        self.metrics_db.record_tunnel_sample(
+            ts,
+            self.iface_online["id"],
+            status="ONLINE",
+            handshake_age_sec=10,
+            rtt_ms=21.4,
+            packet_loss_pct=0.0,
+            rx_bytes_delta=1000,
+            tx_bytes_delta=500,
+            rx_mbps=0.5,
+            tx_mbps=0.25,
+        )
+        self.metrics_db.record_client_sample(
+            ts,
+            "cli_alice",
+            online=True,
+            handshake_age_sec=12,
+            rx_bytes_delta=2048,
+            tx_bytes_delta=1024,
+            rx_mbps=1.0,
+            tx_mbps=0.5,
+        )
+        self.metrics_db.record_route_sample(
+            ts,
+            "direct",
+            packets_delta=10,
+            bytes_delta=4096,
+            mbps=0.2,
+        )
+        self.metrics_db.record_system_sample(
+            ts,
+            load1=0.5,
+            load5=0.4,
+            load15=0.3,
+            mem_total_kb=2048000,
+            mem_used_kb=1024000,
+            mem_available_kb=1024000,
+            conntrack_count=100,
+            conntrack_max=65536,
+        )
+        self.metrics_db.open_tunnel_incident(
+            self.iface_online["id"],
+            started_at=ts,
+            reason="handshake_timeout",
+        )
+
+        # type=tunnels + clamping hours=999 -> 240
+        r_tunnels = self._request(
+            "GET",
+            f"/api/metrics/history?type=tunnels&hours=999&entity_id={self.iface_online['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_tunnels.status, 200)
+        self.assertEqual(r_tunnels.json()["type"], "tunnels")
+        self.assertEqual(r_tunnels.json()["hours"], 240)
+        self.assertEqual(len(r_tunnels.json()["items"]), 1)
+
+        # type=clients
+        r_clients = self._request(
+            "GET",
+            "/api/metrics/history?type=clients&hours=0&entity_id=cli_alice",
+            cookie=cookie,
+        )
+        self.assertEqual(r_clients.status, 200)
+        self.assertEqual(r_clients.json()["hours"], 1)
+        self.assertEqual(len(r_clients.json()["items"]), 1)
+
+        # type=routes
+        r_routes = self._request(
+            "GET",
+            "/api/metrics/history?type=routes&entity_id=direct",
+            cookie=cookie,
+        )
+        self.assertEqual(r_routes.status, 200)
+        self.assertEqual(len(r_routes.json()["items"]), 1)
+
+        # type=system
+        r_sys = self._request("GET", "/api/metrics/history?type=system&hours=12", cookie=cookie)
+        self.assertEqual(r_sys.status, 200)
+        self.assertEqual(len(r_sys.json()["items"]), 1)
+
+        # type=daily + clamping days=999 -> 90
+        r_daily = self._request(
+            "GET",
+            "/api/metrics/history?type=daily&days=999&entity_type=client&entity_id=cli_alice",
+            cookie=cookie,
+        )
+        self.assertEqual(r_daily.status, 200)
+        self.assertEqual(r_daily.json()["days"], 90)
+        self.assertEqual(len(r_daily.json()["items"]), 1)
+
+        # type=incidents + clamping limit=5000 -> 1000
+        r_inc = self._request(
+            "GET",
+            f"/api/metrics/history?type=incidents&limit=5000&entity_id={self.iface_online['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_inc.status, 200)
+        self.assertEqual(r_inc.json()["limit"], 1000)
+        self.assertEqual(len(r_inc.json()["items"]), 1)
+
+        # Invalid type -> 400
+        r_bad_type = self._request("GET", "/api/metrics/history?type=bogus", cookie=cookie)
+        self.assertEqual(r_bad_type.status, 400)
+        self.assertEqual(r_bad_type.json()["code"], "INVALID_QUERY_PARAM")
+
+        # Invalid entity_type for daily -> 400
+        r_bad_etype = self._request(
+            "GET",
+            "/api/metrics/history?type=daily&entity_type=bogus",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad_etype.status, 400)
+        self.assertEqual(r_bad_etype.json()["code"], "INVALID_QUERY_PARAM")
+
+        # Non-integer hours -> 400
+        r_bad_hours = self._request("GET", "/api/metrics/history?type=tunnels&hours=abc", cookie=cookie)
+        self.assertEqual(r_bad_hours.status, 400)
+        self.assertEqual(r_bad_hours.json()["code"], "INVALID_QUERY_PARAM")
+
+    # ------------------------------------------------------------------
+    # Clients, Status, Apply & Diagnostics tests
+    # ------------------------------------------------------------------
+
+    def test_clients_list_and_sync(self) -> None:
+        _, cookie = self._login()
+        self.health_monitor.run_once()
+
+        list_resp = self._request("GET", "/api/clients", cookie=cookie)
+        self.assertEqual(list_resp.status, 200)
+        clients = {c["id"]: c for c in list_resp.json()["clients"]}
+        self.assertIn("cli_alice", clients)
+        self.assertTrue(clients["cli_alice"]["online"])
+        self.assertEqual(clients["cli_alice"]["rx_bytes"], 50000)
+        self.assertEqual(clients["cli_alice"]["tx_bytes"], 120000)
+        self.assertIn("rx_mbps", clients["cli_alice"])
+        self.assertIn("tx_mbps", clients["cli_alice"])
+        self.assertFalse(clients["cli_removed"]["online"])
+        self.assertFalse(clients["cli_removed"]["present_in_amnezia"])
+
+        sync_resp = self._request("POST", "/api/clients/sync", cookie=cookie)
+        self.assertEqual(sync_resp.status, 200)
+        sync_data = sync_resp.json()
+        self.assertTrue(sync_data["ok"])
+        self.assertEqual(sync_data["amnezia"]["container_name"], "amnezia-awg2")
+        self.assertEqual(sync_data["amnezia"]["subnet"], "10.8.1.0/24")
+
+        synced_names = {c["name"]: c["present_in_amnezia"] for c in sync_data["clients"]}
+        self.assertTrue(synced_names["Phone Alice"])
+        self.assertTrue(synced_names["Laptop Bob"])
+        self.assertFalse(synced_names["Old Tablet"])
+
+    def test_status_apply_and_diagnostics(self) -> None:
+        _, cookie = self._login()
+
+        # Status when Amnezia container is reachable
+        status_resp = self._request("GET", "/api/status", cookie=cookie)
+        self.assertEqual(status_resp.status, 200)
+        status_data = status_resp.json()
+        self.assertTrue(status_data["amnezia_reachable"])
+        self.assertEqual(status_data["amnezia"]["container_name"], "amnezia-awg2")
+        self.assertIsNone(status_data["last_apply"])
+        self.assertEqual(status_data["env"]["WEBUI_PORT"], 8080)
+        self.assertIn("interfaces", status_data["warnings"])
+        self.assertIn("routes", status_data["warnings"])
+
+        # Apply rules
+        apply_resp = self._request("POST", "/api/apply", cookie=cookie)
+        self.assertEqual(apply_resp.status, 200)
+        apply_data = apply_resp.json()
+        self.assertTrue(apply_data["ok"])
+        self.assertEqual(apply_data["apply"]["container_name"], "amnezia-awg2")
+        self.assertIn("mynet0", apply_data["apply"]["active_interfaces"])
+
+        # Status now contains last_apply
+        status_after = self._request("GET", "/api/status", cookie=cookie)
+        self.assertEqual(status_after.status, 200)
+        self.assertIsNotNone(status_after.json()["last_apply"])
+        self.assertTrue(status_after.json()["last_apply"]["ok"])
+
+        # Diagnostics
+        diag_resp = self._request("GET", "/api/diagnostics", cookie=cookie)
+        self.assertEqual(diag_resp.status, 200)
+        diag_data = diag_resp.json()
+        self.assertEqual(diag_data["container_name"], "amnezia-awg2")
+        self.assertIn("awg_show", diag_data["sections"])
+        self.assertIn("ip_route_mynet_tables", diag_data["sections"])
+        self.assertTrue(diag_data["sections"]["awg_show"]["ok"])
+
+        # Status must NOT crash when Docker / Amnezia is unreachable
+        self.runner.reachable = False
+        status_down = self._request("GET", "/api/status", cookie=cookie)
+        self.assertEqual(status_down.status, 200)
+        self.assertFalse(status_down.json()["amnezia_reachable"])
+
+    # ------------------------------------------------------------------
+    # Static Web-UI serving & Path Traversal tests
+    # ------------------------------------------------------------------
+
+    def test_static_serving_spa_fallback_and_path_traversal_protection(self) -> None:
+        # Root -> index.html
+        root_resp = self._request("GET", "/")
+        self.assertEqual(root_resp.status, 200)
+        self.assertIn("text/html", root_resp.headers.get("content-type", ""))
+        self.assertIn(b"MyNet UI", root_resp.body)
+        self.assertEqual(root_resp.headers.get("x-frame-options"), "DENY")
+
+        # JS asset
+        js_resp = self._request("GET", "/app.js")
+        self.assertEqual(js_resp.status, 200)
+        self.assertIn("javascript", js_resp.headers.get("content-type", ""))
+        self.assertIn(b"console.log('mynet')", js_resp.body)
+
+        # HEAD on JS asset
+        head_resp = self._request("HEAD", "/app.js")
+        self.assertEqual(head_resp.status, 200)
+        self.assertEqual(head_resp.body, b"")
+        self.assertEqual(int(head_resp.headers["content-length"]), len(js_resp.body))
+
+        # SPA route without file extension -> index.html
+        spa_resp = self._request("GET", "/tunnels")
+        self.assertEqual(spa_resp.status, 200)
+        self.assertIn(b"MyNet UI", spa_resp.body)
+
+        # Missing file with extension -> 404
+        missing_resp = self._request("GET", "/missing.js")
+        self.assertEqual(missing_resp.status, 404)
+
+        # Path traversal attacks using raw HTTP connection so client doesn't normalize '..'
+        for attack_path in (
+            "/../../etc/passwd",
+            "/../outside_secret.txt",
+            "/%2e%2e/outside_secret.txt",
+            "/sub/../../outside_secret.txt",
+            "/..\\outside_secret.txt",
+        ):
+            with self.subTest(attack_path=attack_path):
+                attack_resp = self._raw_http_request("GET", attack_path)
+                self.assertIn(attack_resp.status, (403, 404))
+                self.assertNotIn(b"TOP_SECRET", attack_resp.body)
+                self.assertNotIn(b"MyNet UI", attack_resp.body)
+
+    def test_missing_static_dir_does_not_crash(self) -> None:
+        self.api_service.static_dir = None
+        resp = self._request("GET", "/")
+        self.assertEqual(resp.status, 200)
+        self.assertFalse(resp.json()["ui_installed"])
+
+        missing_resp = self._request("GET", "/app.js")
+        self.assertEqual(missing_resp.status, 404)
+
+    # ------------------------------------------------------------------
+    # Error handling tests (400, 404, 405, 500)
+    # ------------------------------------------------------------------
+
+    def test_invalid_json_body_oversize_unknown_route_method_and_internal_error(self) -> None:
+        _, cookie = self._login()
+
+        # Malformed JSON on public login endpoint -> 400 INVALID_JSON
+        bad_json_resp = self._request("POST", "/api/auth/login", raw_body=b"{broken json")
+        self.assertEqual(bad_json_resp.status, 400)
+        self.assertEqual(bad_json_resp.json()["code"], "INVALID_JSON")
+
+        # Non-object JSON root (list instead of dict) -> 400 INVALID_JSON
+        list_json_resp = self._request("POST", "/api/auth/login", raw_body=b"[1, 2, 3]")
+        self.assertEqual(list_json_resp.status, 400)
+        self.assertEqual(list_json_resp.json()["code"], "INVALID_JSON")
+
+        # Oversize Content-Length -> 400 PAYLOAD_TOO_LARGE
+        oversize_resp = self._raw_http_request(
+            "POST",
+            "/api/auth/login",
+            body=b"",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(MAX_JSON_BODY_BYTES + 1),
+            },
+        )
+        self.assertEqual(oversize_resp.status, 400)
+        self.assertEqual(oversize_resp.json()["code"], "PAYLOAD_TOO_LARGE")
+
+        # Unknown /api/* path (authenticated) -> 404 NOT_FOUND
+        not_found_resp = self._request("GET", "/api/unknown", cookie=cookie)
+        self.assertEqual(not_found_resp.status, 404)
+        self.assertEqual(not_found_resp.json()["code"], "NOT_FOUND")
+
+        # Wrong HTTP method on existing route -> 405 METHOD_NOT_ALLOWED
+        wrong_method_resp = self._request("POST", "/api/status", cookie=cookie)
+        self.assertEqual(wrong_method_resp.status, 405)
+        self.assertEqual(wrong_method_resp.json()["code"], "METHOD_NOT_ALLOWED")
+        self.assertIn("GET", wrong_method_resp.headers.get("allow", ""))
+
+        # Unexpected exception inside handler -> 500 INTERNAL_ERROR without leaking traceback
+        with (
+            self.assertLogs("mynet.api", level="ERROR") as captured_logs,
+            mock.patch.object(
+                self.apply_engine,
+                "collect_diagnostics",
+                side_effect=RuntimeError("SECRET_INTERNAL_TRACE_123"),
+            ),
+        ):
+            err_resp = self._request("GET", "/api/diagnostics", cookie=cookie)
+        self.assertEqual(err_resp.status, 500)
+        err_data = err_resp.json()
+        self.assertEqual(err_data["code"], "INTERNAL_ERROR")
+        self.assertNotIn("SECRET_INTERNAL_TRACE_123", json.dumps(err_data))
+        self.assertTrue(
+            any("SECRET_INTERNAL_TRACE_123" in record for record in captured_logs.output)
+        )
+
+    # ------------------------------------------------------------------
+    # Part 2 CRUD tests: interfaces, tables, ipsets, routes & auto-apply
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_sample_conf(
+        *,
+        address: str = "10.10.0.2/32, fd00::2/128",
+        priv_seed: str = "X",
+        pub_seed: str = "Y",
+        psk_seed: str | None = "Z",
+        endpoint: str = "203.0.113.50:51820",
+        awg2: bool = False,
+    ) -> str:
+        lines = [
+            "[Interface]",
+            f"Address = {address}",
+            f"PrivateKey = {_valid_awg_key(priv_seed)}",
+            "MTU = 1320",
+            "Jc = 4",
+            "Jmin = 40",
+            "Jmax = 70",
+            "S1 = 15",
+            "S2 = 20",
+        ]
+        if awg2:
+            lines.extend(
+                [
+                    "S3 = 10",
+                    "S4 = 12",
+                    "H1 = 1000-2000",
+                    "H2 = 3000-4000",
+                    "H3 = 5000-6000",
+                    "H4 = 7000-8000",
+                    "I1 = <b 0xc0a80101>",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "H1 = 100001",
+                    "H2 = 100002",
+                    "H3 = 100003",
+                    "H4 = 100004",
+                ]
+            )
+        lines.extend(
+            [
+                "",
+                "[Peer]",
+                f"PublicKey = {_valid_awg_key(pub_seed)}",
+            ]
+        )
+        if psk_seed is not None:
+            lines.append(f"PresharedKey = {_valid_awg_key(psk_seed)}")
+        lines.extend(
+            [
+                f"Endpoint = {endpoint}",
+                "AllowedIPs = 0.0.0.0/0, ::/0",
+                "PersistentKeepalive = 0",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _encode_vpn_uri(conf_text: str) -> str:
+        payload_dict = {
+            "defaultContainer": "amnezia-awg2",
+            "containers": [
+                {
+                    "container": "amnezia-awg2",
+                    "awg": {
+                        "last_config": json.dumps({"config": conf_text}),
+                    },
+                }
+            ],
+        }
+        raw_json = json.dumps(payload_dict).encode("utf-8")
+        compressed = struct.pack(">I", len(raw_json)) + zlib.compress(raw_json)
+        b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+        return f"vpn://{b64}"
+
+    def _assert_interface_secrets_masked(
+        self,
+        iface_payload: dict[str, Any],
+        *,
+        expected_has_private: bool = True,
+        expected_has_psk: bool = False,
+    ) -> None:
+        cfg = iface_payload["config"]
+        self.assertNotIn("private_key", cfg)
+        self.assertNotIn("preshared_key", cfg)
+        self.assertEqual(cfg.get("has_private_key"), expected_has_private)
+        self.assertEqual(cfg.get("has_preshared_key"), expected_has_psk)
+
+    def test_interfaces_full_crud_import_masking_validation_and_conflict(self) -> None:
+        _, cookie = self._login()
+        self.health_monitor.run_once()
+
+        # Unit check on sanitize_interface_for_api directly
+        sanitized_sample = sanitize_interface_for_api(self.iface_online)
+        self._assert_interface_secrets_masked(
+            sanitized_sample,
+            expected_has_private=True,
+            expected_has_psk=False,
+        )
+        # Original record in store is untouched
+        self.assertIn("private_key", self.iface_online["config"])
+
+        # 1. GET /api/interfaces returns sanitized list with runtime metrics & warnings
+        list_resp = self._request("GET", "/api/interfaces", cookie=cookie)
+        self.assertEqual(list_resp.status, 200)
+        ifaces_by_id = {item["id"]: item for item in list_resp.json()["interfaces"]}
+        self.assertEqual(len(ifaces_by_id), 2)
+        online_item = ifaces_by_id[self.iface_online["id"]]
+        disabled_item = ifaces_by_id[self.iface_disabled["id"]]
+        self._assert_interface_secrets_masked(online_item, expected_has_psk=False)
+        self._assert_interface_secrets_masked(disabled_item, expected_has_psk=False)
+        self.assertEqual(online_item["status"], "ONLINE")
+        self.assertIsNotNone(online_item["rtt_ms"])
+        self.assertEqual(online_item["rx_bytes"], 250000)
+        self.assertEqual(online_item["tx_bytes"], 90000)
+        self.assertIn("handshake_age_sec", online_item)
+        self.assertIn("packet_loss_pct", online_item)
+        self.assertIn("rx_mbps", online_item)
+        self.assertIn("tx_mbps", online_item)
+        self.assertIn("outages_24h", online_item)
+        self.assertEqual(online_item["warnings"], [])
+        self.assertEqual(disabled_item["status"], "DISABLED")
+
+        # 2. POST /api/interfaces importing .conf (with IPv6 stripped, PSK present, keepalive=0 -> 25)
+        conf_text = self._build_sample_conf(
+            address="10.10.0.2/32, fd00::2/128",
+            priv_seed="C",
+            pub_seed="D",
+            psk_seed="K",
+            endpoint="203.0.113.50:51820",
+            awg2=False,
+        )
+        create_conf_resp = self._request(
+            "POST",
+            "/api/interfaces",
+            json_body={
+                "name": "NL WireGuard",
+                "raw_config": conf_text,
+                "ping_target": "8.8.8.8",
+                "enabled": True,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(create_conf_resp.status, 201)
+        create_conf_data = create_conf_resp.json()
+        nl_iface = create_conf_data["interface"]
+        nl_id = nl_iface["id"]
+        self.assertEqual(nl_iface["name"], "NL WireGuard")
+        self.assertEqual(nl_iface["protocol"], "awg1")
+        self.assertEqual(nl_iface["config"]["address"], "10.10.0.2/32")
+        self.assertEqual(nl_iface["config"]["persistent_keepalive"], 25)
+        self.assertEqual(nl_iface["ping_target"], "8.8.8.8")
+        self._assert_interface_secrets_masked(nl_iface, expected_has_psk=True)
+        self.assertNotIn(_valid_awg_key("C"), create_conf_resp.body.decode("utf-8"))
+        self.assertNotIn(_valid_awg_key("K"), create_conf_resp.body.decode("utf-8"))
+        self.assertTrue(create_conf_data["apply"]["ok"])
+        self.assertEqual(create_conf_data["warnings"], [])
+
+        # 3. POST /api/interfaces importing vpn:// URI (AWG v2) with duplicate internal IP -> 201 + warning
+        awg2_conf = self._build_sample_conf(
+            address="10.10.0.2/32",
+            priv_seed="E",
+            pub_seed="F",
+            psk_seed=None,
+            endpoint="203.0.113.60:51820",
+            awg2=True,
+        )
+        vpn_uri = self._encode_vpn_uri(awg2_conf)
+        create_vpn_resp = self._request(
+            "POST",
+            "/api/interfaces",
+            json_body={
+                "name": "DE AWG2",
+                "vpn_uri": vpn_uri,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(create_vpn_resp.status, 201)
+        vpn_data = create_vpn_resp.json()
+        de_iface = vpn_data["interface"]
+        de_id = de_iface["id"]
+        self.assertEqual(de_iface["protocol"], "awg2")
+        self._assert_interface_secrets_masked(de_iface, expected_has_psk=False)
+        self.assertEqual(len(vpn_data["warnings"]), 1)
+        self.assertEqual(vpn_data["warnings"][0]["code"], "DUPLICATE_UPSTREAM_IP")
+        self.assertIn(nl_id, vpn_data["warnings"][0]["conflicting_interface_ids"])
+
+        # GET /api/interfaces also reflects DUPLICATE_UPSTREAM_IP warning
+        list_after_dup = self._request("GET", "/api/interfaces", cookie=cookie)
+        dup_map = {item["id"]: item for item in list_after_dup.json()["interfaces"]}
+        self.assertEqual(dup_map[de_id]["warnings"][0]["code"], "DUPLICATE_UPSTREAM_IP")
+        self.assertEqual(dup_map[nl_id]["warnings"][0]["code"], "DUPLICATE_UPSTREAM_IP")
+
+        # 4. Error 400 SUBNET_CONFLICT when tunnel IP overlaps amnezia.subnet (10.8.1.0/24)
+        conflict_conf = self._build_sample_conf(
+            address="10.8.1.55/32",
+            priv_seed="G",
+            pub_seed="H",
+            psk_seed=None,
+            endpoint="203.0.113.70:51820",
+        )
+        subnet_err_resp = self._request(
+            "POST",
+            "/api/interfaces",
+            json_body={"name": "Bad Subnet", "raw_config": conflict_conf},
+            cookie=cookie,
+        )
+        self.assertEqual(subnet_err_resp.status, 400)
+        self.assertEqual(subnet_err_resp.json()["code"], "SUBNET_CONFLICT")
+
+        # 5. Error 400 AWG2_INCOMPATIBLE_CONTAINER when entry container is amnezia-awg (v1)
+        orig_amnezia = self.store.get_amnezia()
+        self.store.update_amnezia_and_clients(
+            {**orig_amnezia, "container_name": "amnezia-awg"},
+            self.store.list_clients(),
+        )
+        try:
+            awg2_err_resp = self._request(
+                "POST",
+                "/api/interfaces",
+                json_body={"name": "Blocked AWG2", "raw_config": awg2_conf},
+                cookie=cookie,
+            )
+            self.assertEqual(awg2_err_resp.status, 400)
+            self.assertEqual(awg2_err_resp.json()["code"], "AWG2_INCOMPATIBLE_CONTAINER")
+        finally:
+            self.store.update_amnezia_and_clients(orig_amnezia, self.store.list_clients())
+
+        # 6. PUT /api/interfaces/{id} updating ONLY metadata (name, ping_target) without resending keys
+        put_meta_resp = self._request(
+            "PUT",
+            f"/api/interfaces/{nl_id}",
+            json_body={"name": "NL WireGuard Renamed", "ping_target": "9.9.9.9"},
+            cookie=cookie,
+        )
+        self.assertEqual(put_meta_resp.status, 200)
+        put_meta_iface = put_meta_resp.json()["interface"]
+        self.assertEqual(put_meta_iface["name"], "NL WireGuard Renamed")
+        self.assertEqual(put_meta_iface["ping_target"], "9.9.9.9")
+        self._assert_interface_secrets_masked(put_meta_iface, expected_has_psk=True)
+        # Verify secrets are preserved verbatim in SettingsStore
+        stored_nl = self.store.get_interface(nl_id)
+        self.assertEqual(stored_nl["config"]["private_key"], _valid_awg_key("C"))
+        self.assertEqual(stored_nl["config"]["preshared_key"], _valid_awg_key("K"))
+
+        # 7. PUT /api/interfaces/{id} updating config dict without private_key / preshared_key
+        put_cfg_resp = self._request(
+            "PUT",
+            f"/api/interfaces/{nl_id}",
+            json_body={
+                "config": {
+                    "mtu": 1380,
+                    "endpoint_host": "203.0.113.55",
+                    "private_key": "",
+                }
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(put_cfg_resp.status, 200)
+        put_cfg_iface = put_cfg_resp.json()["interface"]
+        self.assertEqual(put_cfg_iface["config"]["mtu"], 1380)
+        self.assertEqual(put_cfg_iface["config"]["endpoint_host"], "203.0.113.55")
+        self._assert_interface_secrets_masked(put_cfg_iface, expected_has_psk=True)
+        stored_nl_after = self.store.get_interface(nl_id)
+        self.assertEqual(stored_nl_after["config"]["private_key"], _valid_awg_key("C"))
+        self.assertEqual(stored_nl_after["config"]["preshared_key"], _valid_awg_key("K"))
+
+        # 8. PATCH /api/interfaces/{id}/toggle (explicit false, then empty body -> true)
+        toggle_off = self._request(
+            "PATCH",
+            f"/api/interfaces/{nl_id}/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(toggle_off.status, 200)
+        self.assertFalse(toggle_off.json()["interface"]["enabled"])
+        self._assert_interface_secrets_masked(toggle_off.json()["interface"], expected_has_psk=True)
+
+        toggle_on = self._request(
+            "PATCH",
+            f"/api/interfaces/{nl_id}/toggle",
+            cookie=cookie,
+        )
+        self.assertEqual(toggle_on.status, 200)
+        self.assertTrue(toggle_on.json()["interface"]["enabled"])
+        self._assert_interface_secrets_masked(toggle_on.json()["interface"], expected_has_psk=True)
+
+        # 9. 404 on unknown interface id
+        missing_put = self._request(
+            "PUT",
+            "/api/interfaces/if_does_not_exist",
+            json_body={"name": "Nope"},
+            cookie=cookie,
+        )
+        self.assertEqual(missing_put.status, 404)
+        self.assertEqual(missing_put.json()["code"], "NOT_FOUND")
+
+        # 10. 409 Conflict when deleting interface referenced by a balancing table
+        tbl_resp = self._request(
+            "POST",
+            "/api/tables",
+            json_body={"name": "Lock Pool", "interface_ids": [nl_id]},
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_resp.status, 201)
+        tbl_id = tbl_resp.json()["table"]["id"]
+
+        del_conflict = self._request("DELETE", f"/api/interfaces/{nl_id}", cookie=cookie)
+        self.assertEqual(del_conflict.status, 409)
+        conflict_body = del_conflict.json()
+        self.assertEqual(conflict_body["code"], "ENTITY_IN_USE")
+        self.assertIn(tbl_id, conflict_body["details"]["used_by"])
+
+        # Remove table, then DELETE interfaces succeeds
+        self.assertEqual(
+            self._request("DELETE", f"/api/tables/{tbl_id}", cookie=cookie).status,
+            200,
+        )
+        del_nl = self._request("DELETE", f"/api/interfaces/{nl_id}", cookie=cookie)
+        self.assertEqual(del_nl.status, 200)
+        self.assertTrue(del_nl.json()["ok"])
+        self.assertEqual(del_nl.json()["deleted_id"], nl_id)
+
+        del_de = self._request("DELETE", f"/api/interfaces/{de_id}", cookie=cookie)
+        self.assertEqual(del_de.status, 200)
+
+    def test_tables_full_crud_kill_switch_and_conflict(self) -> None:
+        _, cookie = self._login()
+        self.health_monitor.run_once()
+
+        # Table 1: only disabled interface -> kill_switch_active = True
+        r_tbl_ks = self._request(
+            "POST",
+            "/api/tables",
+            json_body={
+                "name": "Disabled Pool",
+                "interface_ids": [self.iface_disabled["id"]],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl_ks.status, 201)
+        tbl_ks_id = r_tbl_ks.json()["table"]["id"]
+        self.assertTrue(r_tbl_ks.json()["apply"]["ok"])
+
+        # Table 2: online + disabled interface -> online_count = 1, kill_switch_active = False
+        r_tbl_ok = self._request(
+            "POST",
+            "/api/tables",
+            json_body={
+                "name": "Active Pool",
+                "interface_ids": [self.iface_online["id"], self.iface_disabled["id"]],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl_ok.status, 201)
+        tbl_ok_id = r_tbl_ok.json()["table"]["id"]
+
+        # GET /api/tables verifies interfaces enrichment, online_count and kill_switch_active
+        list_resp = self._request("GET", "/api/tables", cookie=cookie)
+        self.assertEqual(list_resp.status, 200)
+        tables_by_id = {t["id"]: t for t in list_resp.json()["tables"]}
+
+        self.assertEqual(tables_by_id[tbl_ks_id]["online_count"], 0)
+        self.assertTrue(tables_by_id[tbl_ks_id]["kill_switch_active"])
+        self.assertEqual(tables_by_id[tbl_ks_id]["interfaces"][0]["status"], "DISABLED")
+
+        self.assertEqual(tables_by_id[tbl_ok_id]["online_count"], 1)
+        self.assertFalse(tables_by_id[tbl_ok_id]["kill_switch_active"])
+        ok_iface_statuses = {
+            item["id"]: item["status"] for item in tables_by_id[tbl_ok_id]["interfaces"]
+        }
+        self.assertEqual(ok_iface_statuses[self.iface_online["id"]], "ONLINE")
+        self.assertEqual(ok_iface_statuses[self.iface_disabled["id"]], "DISABLED")
+
+        # Toggle online interface off -> Active Pool switches to kill_switch_active=True immediately
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                f"/api/interfaces/{self.iface_online['id']}/toggle",
+                json_body={"enabled": False},
+                cookie=cookie,
+            ).status,
+            200,
+        )
+        list_after_toggle = self._request("GET", "/api/tables", cookie=cookie)
+        t_after = {t["id"]: t for t in list_after_toggle.json()["tables"]}[tbl_ok_id]
+        self.assertEqual(t_after["online_count"], 0)
+        self.assertTrue(t_after["kill_switch_active"])
+
+        # Re-enable online interface
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                f"/api/interfaces/{self.iface_online['id']}/toggle",
+                json_body={"enabled": True},
+                cookie=cookie,
+            ).status,
+            200,
+        )
+
+        # PUT /api/tables/{id} updates name and interface list
+        put_resp = self._request(
+            "PUT",
+            f"/api/tables/{tbl_ok_id}",
+            json_body={
+                "name": "Active Pool v2",
+                "interface_ids": [self.iface_online["id"]],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(put_resp.status, 200)
+        self.assertEqual(put_resp.json()["table"]["name"], "Active Pool v2")
+        self.assertEqual(put_resp.json()["table"]["interface_ids"], [self.iface_online["id"]])
+
+        # Validation 400 on unknown interface & 404 on unknown table
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/tables",
+                json_body={"name": "Bad", "interface_ids": ["if_missing"]},
+                cookie=cookie,
+            ).status,
+            400,
+        )
+        self.assertEqual(
+            self._request(
+                "PUT",
+                "/api/tables/tbl_missing",
+                json_body={"name": "X"},
+                cookie=cookie,
+            ).status,
+            404,
+        )
+
+        # Create route using tbl_ok_id -> DELETE tbl_ok_id must return 409 Conflict
+        route_resp = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Via Active Pool",
+                "priority": 10,
+                "action": "table",
+                "table_id": tbl_ok_id,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(route_resp.status, 201)
+        route_id = route_resp.json()["route"]["id"]
+
+        del_conflict = self._request("DELETE", f"/api/tables/{tbl_ok_id}", cookie=cookie)
+        self.assertEqual(del_conflict.status, 409)
+        self.assertEqual(del_conflict.json()["code"], "ENTITY_IN_USE")
+        self.assertIn(route_id, del_conflict.json()["details"]["used_by"])
+
+        # Delete route, then delete tables
+        self.assertEqual(
+            self._request("DELETE", f"/api/routes/{route_id}", cookie=cookie).status,
+            200,
+        )
+        del_ok = self._request("DELETE", f"/api/tables/{tbl_ok_id}", cookie=cookie)
+        self.assertEqual(del_ok.status, 200)
+        self.assertTrue(del_ok.json()["ok"])
+        self.assertEqual(del_ok.json()["deleted_id"], tbl_ok_id)
+        self.assertEqual(
+            self._request("DELETE", f"/api/tables/{tbl_ks_id}", cookie=cookie).status,
+            200,
+        )
+
+    def test_ipsets_full_crud_refresh_validation_and_conflict(self) -> None:
+        _, cookie = self._login()
+
+        url_payloads: dict[str, str] = {
+            "https://lists.example.invalid/set1.txt": "198.51.100.0/24\n203.0.113.10\n",
+        }
+        fetch_calls: list[str] = []
+
+        def fake_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            fetch_calls.append(url)
+            if url not in url_payloads:
+                raise RuntimeError("HTTP 404")
+            return url_payloads[url]
+
+        self.ipset_manager._fetcher = fake_fetcher
+
+        # Invalid id (> 20 chars) -> 400 INVALID_IPSET_ID
+        bad_id_resp = self._request(
+            "POST",
+            "/api/ipsets",
+            json_body={
+                "id": "a" * 21,
+                "name": "Too Long",
+                "manual_entries": ["192.0.2.1"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(bad_id_resp.status, 400)
+        self.assertEqual(bad_id_resp.json()["code"], "INVALID_IPSET_ID")
+
+        # POST /api/ipsets with manual entries + URL (atomic ipset swap, no ApplyEngine.apply)
+        with mock.patch.object(
+            self.apply_engine,
+            "apply",
+            wraps=self.apply_engine.apply,
+        ) as apply_spy:
+            create_resp = self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "custom_list",
+                    "name": "Custom Services",
+                    "urls": ["https://lists.example.invalid/set1.txt"],
+                    "manual_entries": ["192.0.2.5", "192.0.2.0/24"],
+                },
+                cookie=cookie,
+            )
+            self.assertEqual(create_resp.status, 201)
+            created = create_resp.json()
+            self.assertEqual(created["ipset"]["id"], "custom_list")
+            self.assertEqual(created["ipset"]["entry_count"], 4)
+            self.assertIsNotNone(created["ipset"]["last_update_at"])
+            self.assertIsNone(created["ipset"]["last_error"])
+            self.assertGreaterEqual(created["ipset"]["maxelem"], 262144)
+            self.assertEqual(created["status"]["entry_count"], 4)
+            self.assertEqual(apply_spy.call_count, 0)
+
+        # GET /api/ipsets includes runtime status fields (last_update_at, entry_count, last_error, maxelem)
+        list_resp = self._request("GET", "/api/ipsets", cookie=cookie)
+        self.assertEqual(list_resp.status, 200)
+        ipsets = list_resp.json()["ipsets"]
+        self.assertEqual(len(ipsets), 1)
+        self.assertEqual(ipsets[0]["id"], "custom_list")
+        self.assertEqual(ipsets[0]["entry_count"], 4)
+        self.assertIsNotNone(ipsets[0]["last_update_at"])
+        self.assertIsNone(ipsets[0]["last_error"])
+        self.assertGreaterEqual(ipsets[0]["maxelem"], 262144)
+
+        # PUT /api/ipsets/{id} updates entries via atomic swap WITHOUT rebuilding iptables
+        with mock.patch.object(
+            self.apply_engine,
+            "apply",
+            wraps=self.apply_engine.apply,
+        ) as apply_spy:
+            put_resp = self._request(
+                "PUT",
+                "/api/ipsets/custom_list",
+                json_body={
+                    "name": "Custom Services v2",
+                    "urls": ["https://lists.example.invalid/set1.txt"],
+                    "manual_entries": ["192.0.2.5"],
+                },
+                cookie=cookie,
+            )
+            self.assertEqual(put_resp.status, 200)
+            self.assertEqual(put_resp.json()["ipset"]["name"], "Custom Services v2")
+            self.assertEqual(put_resp.json()["ipset"]["entry_count"], 3)
+            self.assertEqual(apply_spy.call_count, 0)
+
+        # POST /api/ipsets/{id}/refresh re-fetches URL and performs atomic ipset swap without iptables rebuild
+        url_payloads["https://lists.example.invalid/set1.txt"] = (
+            "198.51.100.0/24\n203.0.113.10\n203.0.113.11\n203.0.113.12\n"
+        )
+        cmd_count_before = len(self.runner.commands)
+        with mock.patch.object(
+            self.apply_engine,
+            "apply",
+            wraps=self.apply_engine.apply,
+        ) as apply_spy:
+            refresh_resp = self._request(
+                "POST",
+                "/api/ipsets/custom_list/refresh",
+                cookie=cookie,
+            )
+            self.assertEqual(refresh_resp.status, 200)
+            self.assertEqual(refresh_resp.json()["ipset"]["entry_count"], 5)
+            self.assertEqual(apply_spy.call_count, 0)
+
+        refresh_cmds = self.runner.commands[cmd_count_before:]
+        self.assertTrue(
+            any("ipset" in cmd and "restore" in cmd for cmd in refresh_cmds),
+            "Expected atomic `ipset restore -exist` command on refresh",
+        )
+        self.assertFalse(
+            any("iptables" in cmd for cmd in refresh_cmds),
+            "Refresh must NOT rebuild iptables",
+        )
+
+        # Refresh on nonexistent ipset -> 404
+        self.assertEqual(
+            self._request("POST", "/api/ipsets/no_such_set/refresh", cookie=cookie).status,
+            404,
+        )
+
+        # Attach ipset to a route -> DELETE ipset returns 409 Conflict
+        route_resp = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Direct Custom Set",
+                "priority": 5,
+                "action": "direct",
+                "ipset_ids": ["custom_list"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(route_resp.status, 201)
+        route_id = route_resp.json()["route"]["id"]
+
+        del_conflict = self._request("DELETE", "/api/ipsets/custom_list", cookie=cookie)
+        self.assertEqual(del_conflict.status, 409)
+        self.assertEqual(del_conflict.json()["code"], "ENTITY_IN_USE")
+        self.assertIn(route_id, del_conflict.json()["details"]["used_by"])
+
+        # Remove route -> DELETE ipset removes files and calls apply
+        self.assertEqual(
+            self._request("DELETE", f"/api/routes/{route_id}", cookie=cookie).status,
+            200,
+        )
+        zone_file = self.ipset_manager.ipsets_dir / "custom_list.zone"
+        self.assertTrue(zone_file.exists())
+
+        with mock.patch.object(
+            self.apply_engine,
+            "apply",
+            wraps=self.apply_engine.apply,
+        ) as apply_spy:
+            del_resp = self._request("DELETE", "/api/ipsets/custom_list", cookie=cookie)
+            self.assertEqual(del_resp.status, 200)
+            self.assertTrue(del_resp.json()["ok"])
+            self.assertEqual(del_resp.json()["deleted_id"], "custom_list")
+            self.assertTrue(del_resp.json()["apply"]["ok"])
+            self.assertEqual(apply_spy.call_count, 1)
+
+        self.assertFalse(zone_file.exists())
+
+    def test_routes_full_crud_sorting_warnings_toggle_and_apply_hook(self) -> None:
+        _, cookie = self._login()
+
+        # Prepare a balancing table for action="table"
+        tbl_resp = self._request(
+            "POST",
+            "/api/tables",
+            json_body={
+                "name": "Main Pool",
+                "interface_ids": [self.iface_online["id"]],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_resp.status, 201)
+        tbl_id = tbl_resp.json()["table"]["id"]
+
+        # Create routes with fractional priorities out of order + verify ApplyEngine.apply hook
+        with mock.patch.object(
+            self.apply_engine,
+            "apply",
+            wraps=self.apply_engine.apply,
+        ) as apply_spy:
+            r_high = self._request(
+                "POST",
+                "/api/routes",
+                json_body={
+                    "name": "Removed Client Drop",
+                    "priority": 10.25,
+                    "action": "drop",
+                    "client_ids": ["cli_removed"],
+                },
+                cookie=cookie,
+            )
+            self.assertEqual(r_high.status, 201)
+            high_data = r_high.json()
+            high_id = high_data["route"]["id"]
+            self.assertAlmostEqual(high_data["route"]["priority"], 10.25)
+            self.assertEqual(len(high_data["warnings"]), 1)
+            self.assertEqual(high_data["warnings"][0]["code"], "CLIENT_MISSING_IN_AMNEZIA")
+            self.assertEqual(high_data["route"]["warnings"][0]["code"], "CLIENT_MISSING_IN_AMNEZIA")
+
+            r_low = self._request(
+                "POST",
+                "/api/routes",
+                json_body={
+                    "name": "Alice Via Pool",
+                    "priority": 2.5,
+                    "action": "table",
+                    "table_id": tbl_id,
+                    "client_ids": ["cli_alice"],
+                },
+                cookie=cookie,
+            )
+            self.assertEqual(r_low.status, 201)
+            low_id = r_low.json()["route"]["id"]
+            self.assertEqual(r_low.json()["warnings"], [])
+
+            self.assertEqual(apply_spy.call_count, 2)
+            for call in apply_spy.call_args_list:
+                self.assertEqual(
+                    call.kwargs.get("on_before_iptables_flush"),
+                    self.health_monitor.handle_pre_flush_stats,
+                )
+
+        # GET /api/routes is sorted by ascending priority and includes warnings
+        list_resp = self._request("GET", "/api/routes", cookie=cookie)
+        self.assertEqual(list_resp.status, 200)
+        routes = list_resp.json()["routes"]
+        self.assertEqual([r["id"] for r in routes], [low_id, high_id])
+        self.assertEqual(routes[0]["warnings"], [])
+        self.assertEqual(routes[1]["warnings"][0]["code"], "CLIENT_MISSING_IN_AMNEZIA")
+
+        # PUT /api/routes/{id} updates priority and changes action table -> direct
+        put_resp = self._request(
+            "PUT",
+            f"/api/routes/{low_id}",
+            json_body={
+                "name": "Alice Direct",
+                "priority": 20.5,
+                "action": "direct",
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(put_resp.status, 200)
+        self.assertEqual(put_resp.json()["route"]["action"], "direct")
+        self.assertIsNone(put_resp.json()["route"]["table_id"])
+        self.assertAlmostEqual(put_resp.json()["route"]["priority"], 20.5)
+
+        # Sorting updated after priority change
+        list_reordered = self._request("GET", "/api/routes", cookie=cookie)
+        self.assertEqual(
+            [r["id"] for r in list_reordered.json()["routes"]],
+            [high_id, low_id],
+        )
+
+        # Invalid negative priority -> 400 INVALID_PRIORITY
+        bad_prio = self._request(
+            "POST",
+            "/api/routes",
+            json_body={"name": "Bad", "priority": -1, "action": "direct"},
+            cookie=cookie,
+        )
+        self.assertEqual(bad_prio.status, 400)
+        self.assertEqual(bad_prio.json()["code"], "INVALID_PRIORITY")
+
+        # PATCH /api/routes/{id}/toggle (explicit false, then invert -> true)
+        toggle_off = self._request(
+            "PATCH",
+            f"/api/routes/{high_id}/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(toggle_off.status, 200)
+        self.assertFalse(toggle_off.json()["route"]["enabled"])
+
+        toggle_on = self._request(
+            "PATCH",
+            f"/api/routes/{high_id}/toggle",
+            cookie=cookie,
+        )
+        self.assertEqual(toggle_on.status, 200)
+        self.assertTrue(toggle_on.json()["route"]["enabled"])
+
+        # DELETE /api/routes/{id} + 404 on second delete
+        del_resp = self._request("DELETE", f"/api/routes/{high_id}", cookie=cookie)
+        self.assertEqual(del_resp.status, 200)
+        self.assertTrue(del_resp.json()["ok"])
+        self.assertEqual(del_resp.json()["deleted_id"], high_id)
+
+        self.assertEqual(
+            self._request("DELETE", f"/api/routes/{high_id}", cookie=cookie).status,
+            404,
+        )
+
+    def test_mutation_propagates_mynet_error_when_amnezia_unavailable(self) -> None:
+        _, cookie = self._login()
+        self.runner.reachable = False
+
+        resp = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Persisted Offline Route",
+                "priority": 1,
+                "action": "direct",
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(resp.status, 500)
+        payload = resp.json()
+        self.assertIn("error", payload)
+        self.assertIn("code", payload)
+        # Configuration change remains safely saved in settings.json for the next apply
+        saved_names = [r["name"] for r in self.store.list_routes()]
+        self.assertIn("Persisted Offline Route", saved_names)
+
+
+if __name__ == "__main__":
+    unittest.main()
