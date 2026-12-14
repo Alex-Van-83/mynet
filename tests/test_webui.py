@@ -1,0 +1,547 @@
+"""Static audit, ES-module integrity, and HTTP serving tests for MyNet Web-UI."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+from mynet.api import MyNetAPIService, MyNetHTTPServer, create_http_server
+from mynet.apply_engine import ApplyEngine
+from mynet.auth import AuthManager
+from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
+from mynet.env import EnvConfig
+from mynet.healthcheck import HealthMonitor
+from mynet.ipset_manager import IPSetManager
+from mynet.metrics_db import MetricsDB
+from mynet.store import SettingsStore
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+WEBUI_DIR = PROJECT_ROOT / "webui"
+
+REQUIRED_WEBUI_FILES: tuple[str, ...] = (
+    "index.html",
+    "favicon.svg",
+    "css/styles.css",
+    "js/main.js",
+    "js/api.js",
+    "js/ui.js",
+    "js/icons.js",
+    "js/charts.js",
+    "js/views/login.js",
+    "js/views/dashboard.js",
+    "js/views/tunnels.js",
+    "js/views/tables.js",
+    "js/views/ipsets.js",
+    "js/views/routes.js",
+    "js/views/clients.js",
+    "js/views/diagnostics.js",
+)
+
+FORBIDDEN_CDN_DOMAINS: tuple[str, ...] = (
+    "cdn.tailwindcss.com",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "unpkg.com",
+    "jsdelivr.net",
+    "cdnjs.cloudflare.com",
+    "esm.sh",
+    "skypack.dev",
+)
+
+ALLOWED_SVG_XMLNS = "http://www.w3.org/2000/svg"
+
+_JS_COMMENT_OR_STRING_RE = re.compile(
+    r"""
+    (?P<string>
+        "(?:\\.|[^"\\])*"
+        | '(?:\\.|[^'\\])*'
+        | `(?:\\.|[^`\\])*`
+    )
+    | (?P<comment>
+        //[^\n]*
+        | /\*[\s\S]*?\*/
+    )
+    """,
+    re.VERBOSE,
+)
+
+_IMPORT_STMT_RE = re.compile(
+    r"""
+    ^\s*import\s+
+    (?:
+        (?P<clause>[^;]+?)\s+from\s+
+    )?
+    ['"](?P<specifier>[^'"]+)['"]
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
+
+_EXPORT_DECL_RE = re.compile(
+    r"^\s*export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    re.MULTILINE,
+)
+
+_EXPORT_BLOCK_RE = re.compile(
+    r"^\s*export\s*\{([^}]+)\}",
+    re.MULTILINE,
+)
+
+_EXPORT_DEFAULT_RE = re.compile(
+    r"^\s*export\s+default\b",
+    re.MULTILINE,
+)
+
+
+def _strip_js_comments(source: str) -> str:
+    """Remove // and /* */ comments from JS source while preserving string literals."""
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group("comment") is not None:
+            return "\n" * match.group("comment").count("\n")
+        return match.group(0)
+
+    return _JS_COMMENT_OR_STRING_RE.sub(_replace, source)
+
+
+def _extract_js_exports(source: str) -> set[str]:
+    """Return all exported symbol names (plus 'default' if present) from a JS module."""
+    cleaned = _strip_js_comments(source)
+    exports: set[str] = set(_EXPORT_DECL_RE.findall(cleaned))
+
+    for block in _EXPORT_BLOCK_RE.findall(cleaned):
+        for raw_item in block.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            if " as " in item:
+                _, alias = item.rsplit(" as ", 1)
+                exports.add(alias.strip())
+            else:
+                exports.add(item)
+
+    if _EXPORT_DEFAULT_RE.search(cleaned):
+        exports.add("default")
+
+    return exports
+
+
+def _parse_import_clause(clause: str) -> tuple[bool, list[str]]:
+    """Parse an ES import clause into (needs_default, named_imported_symbols)."""
+    clause = clause.strip()
+    if not clause:
+        return False, []
+
+    needs_default = False
+    named: list[str] = []
+
+    # Namespace import: `* as foo` or `Default, * as foo`
+    if "*" in clause:
+        before_star = clause.split("*", 1)[0].strip().rstrip(",").strip()
+        if before_star:
+            needs_default = True
+        return needs_default, named
+
+    brace_start = clause.find("{")
+    if brace_start == -1:
+        # Pure default import: `import Foo from '...'`
+        return True, []
+
+    before_brace = clause[:brace_start].strip().rstrip(",").strip()
+    if before_brace:
+        needs_default = True
+
+    brace_end = clause.find("}", brace_start)
+    if brace_end != -1:
+        inner = clause[brace_start + 1 : brace_end]
+        for raw_item in inner.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            if " as " in item:
+                orig_name, _ = item.split(" as ", 1)
+                named.append(orig_name.strip())
+            else:
+                named.append(item)
+
+    return needs_default, named
+
+
+class _DummyDockerRunner:
+    """Minimal fake runner so MyNetAPIService can run without a local Docker daemon."""
+
+    def __call__(
+        self,
+        cmd: Sequence[str],
+        timeout: float = 15.0,
+        *,
+        input_text: str | None = None,
+    ) -> CommandResult:
+        return CommandResult(0, "", "")
+
+
+class TestWebUIFilesAndCDN(unittest.TestCase):
+    """Audit Web-UI files for completeness, 0 external CDN dependencies, and JS integrity."""
+
+    def test_required_webui_files_exist_and_nonempty(self) -> None:
+        self.assertTrue(WEBUI_DIR.is_dir(), f"Каталог Web-UI не найден: {WEBUI_DIR}")
+        for rel_path in REQUIRED_WEBUI_FILES:
+            file_path = WEBUI_DIR / rel_path
+            with self.subTest(file=rel_path):
+                self.assertTrue(file_path.is_file(), f"Отсутствует файл Web-UI: {rel_path}")
+                content = file_path.read_text(encoding="utf-8")
+                self.assertGreater(
+                    len(content.strip()),
+                    0,
+                    f"Файл Web-UI пуст: {rel_path}",
+                )
+
+    def test_zero_external_cdn_links(self) -> None:
+        audited_files = sorted(
+            p
+            for p in WEBUI_DIR.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".html", ".css", ".js", ".svg"}
+        )
+        self.assertGreaterEqual(len(audited_files), len(REQUIRED_WEBUI_FILES))
+
+        external_tag_re = re.compile(
+            r"""<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*['"](?:https?:)?//""",
+            re.IGNORECASE,
+        )
+        remote_import_re = re.compile(
+            r"""(?:import\s+[^;]*?from\s*|import\s*\(|@import\s+(?:url\s*\()?)\s*['"](?:https?:)?//""",
+            re.IGNORECASE,
+        )
+
+        for file_path in audited_files:
+            rel_path = file_path.relative_to(WEBUI_DIR).as_posix()
+            text = file_path.read_text(encoding="utf-8")
+            lower_text = text.lower()
+
+            with self.subTest(file=rel_path):
+                for domain in FORBIDDEN_CDN_DOMAINS:
+                    self.assertNotIn(
+                        domain,
+                        lower_text,
+                        f"Найден запрещённый CDN-домен '{domain}' в {rel_path}",
+                    )
+
+                self.assertIsNone(
+                    external_tag_re.search(text),
+                    f"Найдена внешняя ссылка <script>/<link> в {rel_path}",
+                )
+                self.assertIsNone(
+                    remote_import_re.search(text),
+                    f"Найден внешний import/@import в {rel_path}",
+                )
+
+                if file_path.suffix.lower() in {".html", ".css", ".svg"}:
+                    sanitized = text
+                    if file_path.suffix.lower() in {".svg", ".html"}:
+                        sanitized = sanitized.replace(ALLOWED_SVG_XMLNS, "")
+
+                    self.assertNotIn(
+                        "http://",
+                        sanitized.lower(),
+                        f"Найдена внешняя ссылка http:// в {rel_path}",
+                    )
+                    self.assertNotIn(
+                        "https://",
+                        sanitized.lower(),
+                        f"Найдена внешняя ссылка https:// в {rel_path}",
+                    )
+                    self.assertNotRegex(
+                        sanitized,
+                        r"(?:^|[\s\"'(=])//[A-Za-z0-9._-]+",
+                        f"Найдена protocol-relative CDN-ссылка '//' в {rel_path}",
+                    )
+
+    def test_index_html_local_assets_exist(self) -> None:
+        index_html = (WEBUI_DIR / "index.html").read_text(encoding="utf-8")
+        refs = re.findall(r"""(?:href|src)\s*=\s*['"](/[^'"]+)['"]""", index_html)
+        self.assertGreater(len(refs), 0, "В webui/index.html не найдено локальных ссылок href/src")
+        self.assertIn("/favicon.svg", refs)
+        self.assertIn("/css/styles.css", refs)
+        self.assertIn("/js/main.js", refs)
+
+        base_resolved = WEBUI_DIR.resolve()
+        for ref in refs:
+            clean_ref = ref.split("?", 1)[0].split("#", 1)[0]
+            target = (base_resolved / clean_ref.lstrip("/")).resolve()
+            with self.subTest(asset=ref):
+                self.assertTrue(
+                    target.is_relative_to(base_resolved),
+                    f"Ссылка выходит за пределы webui/: {ref}",
+                )
+                self.assertTrue(
+                    target.is_file(),
+                    f"Локальный ресурс из index.html не существует: {ref}",
+                )
+
+    def test_es_module_imports_and_exports_integrity(self) -> None:
+        js_files = sorted((WEBUI_DIR / "js").rglob("*.js"))
+        self.assertGreaterEqual(len(js_files), 13)
+
+        base_resolved = WEBUI_DIR.resolve()
+        exports_cache: dict[Path, set[str]] = {
+            p.resolve(): _extract_js_exports(p.read_text(encoding="utf-8"))
+            for p in js_files
+        }
+
+        total_imports_checked = 0
+        for js_file in js_files:
+            rel_src = js_file.relative_to(WEBUI_DIR).as_posix()
+            cleaned = _strip_js_comments(js_file.read_text(encoding="utf-8"))
+
+            for match in _IMPORT_STMT_RE.finditer(cleaned):
+                specifier = match.group("specifier").strip()
+                clause = match.group("clause") or ""
+                total_imports_checked += 1
+
+                with self.subTest(source=rel_src, specifier=specifier):
+                    self.assertTrue(
+                        specifier.startswith("./") or specifier.startswith("../"),
+                        f"Неотносительный ES-импорт '{specifier}' в {rel_src}",
+                    )
+                    target = (js_file.parent / specifier).resolve()
+                    self.assertTrue(
+                        target.is_relative_to(base_resolved),
+                        f"Импорт выходит за пределы webui/: '{specifier}' в {rel_src}",
+                    )
+                    self.assertTrue(
+                        target.is_file(),
+                        f"Целевой модуль '{specifier}' из {rel_src} не найден",
+                    )
+
+                    target_exports = exports_cache.get(target)
+                    if target_exports is None:
+                        target_exports = _extract_js_exports(target.read_text(encoding="utf-8"))
+                        exports_cache[target] = target_exports
+
+                    needs_default, named_symbols = _parse_import_clause(clause)
+                    if needs_default:
+                        self.assertIn(
+                            "default",
+                            target_exports,
+                            f"Модуль '{specifier}' не имеет default export (импорт в {rel_src})",
+                        )
+                    for sym in named_symbols:
+                        self.assertIn(
+                            sym,
+                            target_exports,
+                            f"Символ '{sym}' импортирован в {rel_src}, но не экспортируется из '{specifier}'",
+                        )
+
+        self.assertGreater(total_imports_checked, 0, "Не найдено ни одного ES-импорта в webui/js")
+
+    def test_main_js_element_ids_exist_in_index_html(self) -> None:
+        index_html = (WEBUI_DIR / "index.html").read_text(encoding="utf-8")
+        html_ids = set(re.findall(r"""\bid\s*=\s*['"]([^'"]+)['"]""", index_html))
+
+        main_js = _strip_js_comments((WEBUI_DIR / "js" / "main.js").read_text(encoding="utf-8"))
+        queried_ids = set(re.findall(r"""getElementById\(\s*['"]([^'"]+)['"]\s*\)""", main_js))
+
+        self.assertGreater(len(queried_ids), 0, "В main.js не найдено вызовов getElementById")
+        missing_ids = sorted(queried_ids - html_ids)
+        self.assertEqual(
+            missing_ids,
+            [],
+            f"В webui/index.html отсутствуют элементы с id, используемые в main.js: {missing_ids}",
+        )
+
+    def test_js_syntax_with_node_check(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node не найден в PATH")
+
+        probe = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("node недоступен для запуска в текущем окружении")
+
+        js_files = sorted((WEBUI_DIR / "js").rglob("*.js"))
+        self.assertGreater(len(js_files), 0)
+
+        for js_file in js_files:
+            rel_path = js_file.relative_to(WEBUI_DIR).as_posix()
+            with self.subTest(file=rel_path):
+                res = subprocess.run(
+                    [node_bin, "--check", str(js_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"Синтаксическая ошибка JS в {rel_path}:\n{res.stderr or res.stdout}",
+                )
+
+
+class TestWebUIHTTPServing(unittest.TestCase):
+    """Integration tests serving the real webui/ directory through MyNetHTTPServer."""
+
+    def setUp(self) -> None:
+        self.tmp_ctx = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp_ctx.name)
+
+        self.env = EnvConfig(
+            healthcheck_interval=15,
+            healthcheck_ping_target="1.1.1.1",
+            webui_port=8080,
+            session_ttl=3600,
+        )
+
+        proc_dir = self.tmp_dir / "proc"
+        proc_dir.mkdir()
+        (proc_dir / "loadavg").write_text("0.10 0.10 0.10 1/100 100\n", encoding="utf-8")
+        (proc_dir / "meminfo").write_text(
+            "MemTotal: 1024000 kB\nMemFree: 512000 kB\nMemAvailable: 512000 kB\n",
+            encoding="utf-8",
+        )
+
+        self.docker = AmneziaDockerClient(runner=_DummyDockerRunner())
+        self.store = SettingsStore(self.tmp_dir / "configs" / "settings.json")
+        self.ipset_manager = IPSetManager(
+            self.docker,
+            ipsets_dir=self.tmp_dir / "data" / "ipsets",
+            env=self.env,
+        )
+        self.apply_engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env,
+            runtime_state_path=self.tmp_dir / "data" / "runtime_state.json",
+        )
+        self.metrics_db = MetricsDB(self.tmp_dir / "data" / "metrics.db")
+        self.auth_manager = AuthManager(
+            auth_path=self.tmp_dir / "data" / "auth.json",
+            secret_path=self.tmp_dir / ".ui_secret",
+            initial_password_path=self.tmp_dir / ".admin_initial_password",
+            session_ttl=3600,
+            pbkdf2_iterations=1_000,
+        )
+        self.auth_manager.ensure_initialized()
+        self.health_monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,
+            self.metrics_db,
+            env=self.env,
+            proc_root=proc_dir,
+        )
+
+        self.api_service = MyNetAPIService(
+            store=self.store,
+            docker=self.docker,
+            ipset_manager=self.ipset_manager,
+            apply_engine=self.apply_engine,
+            metrics_db=self.metrics_db,
+            auth_manager=self.auth_manager,
+            health_monitor=self.health_monitor,
+            env=self.env,
+            static_dir=WEBUI_DIR,
+        )
+        self.server: MyNetHTTPServer = create_http_server(
+            self.api_service,
+            host="127.0.0.1",
+            port=0,
+        )
+        self.port = int(self.server.server_address[1])
+        self.server_thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self.server_thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join(timeout=3.0)
+        self.metrics_db.close()
+        self.tmp_ctx.cleanup()
+
+    def _raw_get(self, path: str) -> tuple[int, dict[str, str], bytes]:
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            body = resp.read()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, headers, body
+        finally:
+            conn.close()
+
+    def test_serve_root_and_static_assets_content_types(self) -> None:
+        # GET /
+        status, headers, body = self._raw_get("/")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
+        html = body.decode("utf-8")
+        self.assertIn("MyNet", html)
+        self.assertIn("/js/main.js", html)
+
+        # GET /css/styles.css
+        status, headers, body = self._raw_get("/css/styles.css")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "text/css; charset=utf-8")
+        self.assertGreater(len(body), 0)
+
+        # GET /js/main.js
+        status, headers, body = self._raw_get("/js/main.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/javascript; charset=utf-8")
+        self.assertIn(b"mountDashboard", body)
+
+        # GET /favicon.svg
+        status, headers, body = self._raw_get("/favicon.svg")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "image/svg+xml")
+        self.assertIn(b"<svg", body)
+
+    def test_spa_fallback_serves_index_html(self) -> None:
+        index_bytes = (WEBUI_DIR / "index.html").read_bytes()
+        for spa_path in ("/tunnels", "/dashboard", "/routes"):
+            with self.subTest(path=spa_path):
+                status, headers, body = self._raw_get(spa_path)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
+                self.assertEqual(body, index_bytes)
+
+    def test_path_traversal_returns_403(self) -> None:
+        for attack_path in (
+            "/../mynet/api.py",
+            "/%2e%2e/mynet/api.py",
+            "/..\\mynet\\api.py",
+        ):
+            with self.subTest(path=attack_path):
+                status, _headers, body = self._raw_get(attack_path)
+                self.assertEqual(status, 403)
+                self.assertNotIn(b"MyNetAPIService", body)
+
+    def test_api_health_endpoint(self) -> None:
+        status, headers, body = self._raw_get("/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(payload.get("status"), "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

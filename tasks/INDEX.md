@@ -1,9 +1,28 @@
 # Реестр спринтов и задач
 
-Текущий спринт: `3`
+Текущий спринт: `4`
+
+## Спринт 4: Локальный Web-UI без CDN, Docker-контейнеризация, `setup-webui.sh` и деплой на `Server1`
+Статус спринта: `in_progress`
+Краткая цель: Реализовать автономный русскоязычный Web-UI (`webui/`) без внешних CDN в утверждённом дизайне Stitch (единые полноширинные таблицы и центрированные модальные окна добавления/редактирования по двойному клику, локальные интерактивные графики, 26 REST API эндпоинтов), собрать Docker-образ (`Dockerfile`, `.dockerignore`) и скрипт управления `setup-webui.sh` (`default`, `--pass`, `--update`, `--uninstall`, строго без публикации порта на хост), покрыть автотестами и выполнить боевое развёртывание на `Server1`.
+
+| ID       | Файл                   | Краткое описание                                                                                                                                         | Изменяемые файлы (Scope)                                                                                                      | Depends on                         | Статус        |
+| :------- | :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :--------------------------------- | :------------ |
+| `4_1_1`  | `tasks/task-4_1_1.md`  | Каркас SPA, CSS-тема Stitch без CDN, общие UI-компоненты (унифицированные таблицы, модалки, тосты), inline SVG-иконки и REST API клиент (26 эндпоинтов)  | `webui/index.html`, `webui/css/styles.css`, `webui/js/api.js`, `webui/js/ui.js`, `webui/js/icons.js`, `webui/favicon.svg`     | нет                                | `done`        |
+| `4_2_1`  | `tasks/task-4_2_1.md`  | Автономный локальный SVG-движок графиков без CDN (скорость/RTT туннелей, CPU/RAM/conntrack сервера, разбивка по маршрутам, интерактивные тултипы)        | `webui/js/charts.js`                                                                                                          | нет                                | `done`        |
+| `4_3_1`  | `tasks/task-4_3_1.md`  | Контейнеризация и деплой-скрипт: `Dockerfile` (`python:3.12-alpine` + `docker-cli`), `.dockerignore` и `setup-webui.sh` (`default`/`--pass`/`--update`/`--uninstall`) | `Dockerfile`, `.dockerignore`, `setup-webui.sh`                                                                               | нет                                | `done`        |
+| `4_4_1`  | `tasks/task-4_4_1.md`  | Экран авторизации (`login.js`) и экран «Дашборд и мониторинг» (`dashboard.js`): KPI, статусы туннелей, графики `/api/metrics/history`, маршруты, инциденты | `webui/js/views/login.js`, `webui/js/views/dashboard.js`                                                                      | `4_1_1`, `4_2_1`                   | `done`        |
+| `4_5_1`  | `tasks/task-4_5_1.md`  | Вкладки «Туннели» (`tunnels.js`) и «Таблицы балансировки» (`tables.js`) с унифицированными таблицами и модалками добавления/редактирования по double-click | `webui/js/views/tunnels.js`, `webui/js/views/tables.js`                                                                       | `4_1_1`                            | `done`        |
+| `4_6_1`  | `tasks/task-4_6_1.md`  | Вкладки «IP-списки» (`ipsets.js`) и «Маршруты» (`routes.js`) с унифицированными таблицами, строкой правила по умолчанию и модалками по double-click      | `webui/js/views/ipsets.js`, `webui/js/views/routes.js`                                                                        | `4_1_1`                            | `done`        |
+| `4_7_1`  | `tasks/task-4_7_1.md`  | Вкладки «Клиенты» (`clients.js`, без KPI-карточек, read-only модалка по double-click) и «Диагностика и настройки» (`diagnostics.js`: терминал, env, пароль) | `webui/js/views/clients.js`, `webui/js/views/diagnostics.js`                                                                  | `4_1_1`                            | `done`        |
+| `4_8_1`  | `tasks/task-4_8_1.md`  | Главный контроллер и роутер SPA (`webui/js/main.js`): сессия, навигация, кнопка «Применить правила», глобальное автообновление, мобильное меню, выход    | `webui/js/main.js`                                                                                                            | `4_4_1`, `4_5_1`, `4_6_1`, `4_7_1` | `done`        |
+| `4_9_1`  | `tasks/task-4_9_1.md`  | Автотесты Web-UI (0 внешних CDN, целостность ES-модулей, раздача статики и SPA-fallback) и тесты `Dockerfile`/`.dockerignore`/`setup-webui.sh`           | `tests/test_webui.py`, `tests/test_deploy_scripts.py`                                                                         | `4_3_1`, `4_8_1`                   | `done`        |
+| `4_10_1` | `tasks/task-4_10_1.md` | Финальная проверка всех unit-тестов (Спринты 1–4), аудит безопасности, `git commit`/`push` и боевое развёртывание на `Server1`                           | Git / `Server1`                                                                                                               | `4_9_1`                            | `in_progress` |
+
+---
 
 ## Спринт 3: Фоновые сервисы, SQLite-хранилище метрик, авторизация и REST API
-Статус спринта: `in_progress`
+Статус спринта: `done`
 Краткая цель: Реализовать полный автономный бэкенд MyNet на Python 3.12 (stdlib): SQLite-хранилище метрик (WAL, retention 240ч/90д) с защитой от сброса счётчиков, менеджер авторизации и подписанных cookie-сессий (`PBKDF2-HMAC-SHA256`, `.ui_secret`), фоновые наблюдатели (`IPSetUpdater`, `DockerEventsWatcher`), единый цикл `HealthMonitor` (`awg show all dump`, `ping -I mynetN`, автомат `ONLINE`/`OFFLINE` + `apply_routing_only`, `MYNET_STATS`, CPU/RAM/`conntrack`), полный REST API (26 эндпоинтов с маскированием секретных ключей и автоприменением под единым `lock`), а также единую точку входа `python -m mynet`.
 
 | ID      | Файл                  | Краткое описание                                                                                                                                    | Изменяемые файлы (Scope)                                 | Depends on                | Статус    |
@@ -15,7 +34,7 @@
 | `3_5_1` | `tasks/task-3_5_1.md` | REST API (ч. 1): `ThreadingHTTPServer`, cookie-auth, единый контракт ошибок, статика `webui/`, `/api/health`, `/api/auth/*`, `/api/dashboard`, `/api/metrics/*`, `/api/clients*`, `/api/status`, `/api/apply`, `/api/diagnostics` | `mynet/api.py`, `tests/test_api.py`                      | `3_1_1`, `3_2_1`, `3_4_1` | `done` |
 | `3_5_2` | `tasks/task-3_5_2.md` | REST API (ч. 2): CRUD `/api/interfaces*` (импорт `.conf`/`vpn://`, маскирование ключей), `/api/tables*`, `/api/ipsets*` (`refresh`), `/api/routes*` и автоприменение под `lock` | `mynet/api.py`, `tests/test_api.py`                      | `3_5_1` (авто)            | `done` |
 | `3_6_1` | `tasks/task-3_6_1.md` | Оркестратор сервиса и точка входа (`MyNetApp`, `python -m mynet`): первичная синхронизация, запуск фоновых циклов и HTTP-сервера, graceful shutdown | `mynet/app.py`, `mynet/__main__.py`, `tests/test_app.py` | `3_3_1`, `3_5_2`          | `done` |
-| `3_7_1` | `tasks/task-3_7_1.md` | Финальная проверка всех unit-тестов (Спринты 1–3), аудит секретов, `git commit`/`push` и строго `read-only` проверка метрик/утилит на `Server1`      | Git / `Server1` (строго `read-only`)                     | `3_6_1`                   | `in_progress` |
+| `3_7_1` | `tasks/task-3_7_1.md` | Финальная проверка всех unit-тестов (Спринты 1–3), аудит секретов, `git commit`/`push` и строго `read-only` проверка метрик/утилит на `Server1`      | Git / `Server1` (строго `read-only`)                     | `3_6_1`                   | `done` |
 
 ---
 

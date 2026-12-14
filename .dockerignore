@@ -1,0 +1,32 @@
+# VCS, IDE, Python caches
+.git
+.gitignore
+.obsidian
+.pytest_cache
+__pycache__
+**/__pycache__
+*.py[cod]
+**/*.py[cod]
+.DS_Store
+
+# Orchestration, tests, documentation
+AGENTS.md
+tasks/
+tests/
+docs/
+
+# Runtime configs, data, secrets
+configs/
+data/
+.env
+cascade.env
+.ui_secret
+.ui_auth
+.admin_initial_password
+
+# Share / temporary / archive files
+*.vpn
+*share*.txt
+_vpn_tmp.txt
+*.tmp
+*.tgz

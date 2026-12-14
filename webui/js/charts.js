@@ -1,0 +1,1139 @@
+/**
+ * Автономный локальный SVG-движок графиков и диаграмм для MyNet Web-UI.
+ * Нулевые внешние зависимости, тёмная палитра Stitch.
+ */
+
+export const CHART_PALETTE = [
+  '#38BDF8',
+  '#10B981',
+  '#A78BFA',
+  '#F59E0B',
+  '#FB7185',
+  '#2DD4BF',
+  '#818CF8',
+  '#F97316',
+];
+
+const THEME = {
+  bg: '#0B0F17',
+  surface: '#121826',
+  border: '#1F2937',
+  text: '#E5E7EB',
+  textMuted: '#9CA3AF',
+  textDim: '#6B7280',
+  crosshair: '#4B5563',
+};
+
+const STYLES_ID = 'mynet-charts-base-styles';
+const SAFE_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|(rgb|rgba|hsl|hsla)\([0-9.,%\s+-]+\)|var\(--[a-zA-Z0-9_-]+\))$/;
+
+let chartUidCounter = 0;
+
+function ensureBaseStyles() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById(STYLES_ID)) return;
+
+  const style = document.createElement('style');
+  style.id = STYLES_ID;
+  style.textContent = `
+.mynet-chart {
+  position: relative;
+  width: 100%;
+  color: ${THEME.text};
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.mynet-chart .chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 10px;
+}
+.mynet-chart .chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid ${THEME.border};
+  background: rgba(18, 24, 38, 0.75);
+  color: ${THEME.text};
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.mynet-chart .chart-legend-item:hover {
+  border-color: #374151;
+  background: rgba(31, 41, 55, 0.85);
+}
+.mynet-chart .chart-legend-item.is-hidden {
+  opacity: 0.42;
+  text-decoration: line-through;
+}
+.mynet-chart .chart-legend-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.mynet-chart .chart-stage {
+  position: relative;
+  width: 100%;
+}
+.mynet-chart .chart-svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+  touch-action: pan-y;
+}
+.mynet-chart .chart-tooltip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 20;
+  pointer-events: none;
+  display: none;
+  min-width: 150px;
+  max-width: 280px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid ${THEME.border};
+  background: rgba(11, 15, 23, 0.96);
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.48);
+  color: ${THEME.text};
+  font-size: 12px;
+  line-height: 1.4;
+}
+.mynet-chart .chart-tooltip-time {
+  color: ${THEME.textMuted};
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid ${THEME.border};
+}
+.mynet-chart .chart-tooltip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 2px;
+}
+.mynet-chart .chart-tooltip-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: ${THEME.text};
+}
+.mynet-chart .chart-tooltip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.mynet-chart .chart-tooltip-val {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #F9FAFB;
+}
+.chart-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 120px;
+  padding: 20px 16px;
+  border-radius: 10px;
+  border: 1px dashed ${THEME.border};
+  background: rgba(18, 24, 38, 0.45);
+  color: ${THEME.textMuted};
+  font-size: 13px;
+}
+.chart-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+.chart-bar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.chart-bar-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.chart-bar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.chart-bar-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.chart-bar-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: ${THEME.text};
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chart-bar-sublabel {
+  font-size: 11px;
+  color: ${THEME.textMuted};
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chart-bar-metrics {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chart-bar-mbps {
+  color: #38BDF8;
+  font-weight: 500;
+}
+.chart-bar-bytes {
+  color: ${THEME.text};
+  font-weight: 600;
+}
+.chart-bar-pct {
+  color: ${THEME.textMuted};
+  min-width: 44px;
+  text-align: right;
+}
+.chart-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: ${THEME.border};
+  overflow: hidden;
+}
+.chart-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+`;
+  if (typeof document.head.prepend === 'function') {
+    document.head.prepend(style);
+  } else {
+    document.head.appendChild(style);
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeColor(color, fallback) {
+  if (typeof color === 'string') {
+    const trimmed = color.trim();
+    if (SAFE_COLOR_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return fallback;
+}
+
+function toFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function normalizeTsMs(ts) {
+  const num = toFiniteNumber(ts);
+  if (num === null) return null;
+  // Unix seconds (< 1e12) -> milliseconds
+  return Math.abs(num) < 1e12 ? num * 1000 : num;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatTimeAxis(ms, mode) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = pad2(d.getDate());
+  const mm = pad2(d.getMonth() + 1);
+  const hh = pad2(d.getHours());
+  const mi = pad2(d.getMinutes());
+  if (mode === 'date') return `${dd}.${mm}`;
+  if (mode === 'datetime') return `${dd}.${mm} ${hh}:${mi}`;
+  return `${hh}:${mi}`;
+}
+
+function formatTooltipTime(ms, mode) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const dd = pad2(d.getDate());
+  const mm = pad2(d.getMonth() + 1);
+  const yyyy = d.getFullYear();
+  if (mode === 'date') return `${dd}.${mm}.${yyyy}`;
+  const hh = pad2(d.getHours());
+  const mi = pad2(d.getMinutes());
+  const ss = pad2(d.getSeconds());
+  return ss !== '00' ? `${dd}.${mm} ${hh}:${mi}:${ss}` : `${dd}.${mm} ${hh}:${mi}`;
+}
+
+function formatAxisTick(value, step, yUnit) {
+  if (!Number.isFinite(value)) return '';
+  const abs = Math.abs(value);
+  let text;
+  if (abs >= 1e6) {
+    text = `${(value / 1e6).toFixed(abs >= 1e7 ? 0 : 1)}M`;
+  } else if (abs >= 1e4) {
+    text = `${(value / 1e3).toFixed(abs >= 1e5 ? 0 : 1)}k`;
+  } else {
+    let frac = 0;
+    if (step > 0 && step < 1) {
+      frac = Math.min(3, Math.ceil(-Math.log10(step)));
+    } else if (Math.abs(value - Math.round(value)) > 1e-6) {
+      frac = 1;
+    }
+    text = Number(value.toFixed(frac)).toString();
+  }
+  return yUnit === '%' ? `${text}%` : text;
+}
+
+function formatTooltipValue(value, decimals, yUnit) {
+  if (value === null || !Number.isFinite(value)) return '—';
+  const safeDecimals = Math.max(0, Math.min(6, Number.isInteger(decimals) ? decimals : 1));
+  const numStr = value.toFixed(safeDecimals);
+  if (!yUnit) return numStr;
+  return yUnit === '%' ? `${numStr}%` : `${numStr} ${yUnit}`;
+}
+
+function formatBytes(bytes) {
+  const num = toFiniteNumber(bytes);
+  if (num === null || num <= 0) return '0 Б';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let idx = 0;
+  let val = num;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  if (idx === 0) return `${Math.round(val)} ${units[0]}`;
+  const digits = val < 10 ? 2 : val < 100 ? 1 : 0;
+  return `${val.toFixed(digits)} ${units[idx]}`;
+}
+
+function niceStep(rawStep) {
+  if (!Number.isFinite(rawStep) || rawStep <= 0) return 1;
+  const exp = Math.floor(Math.log10(rawStep));
+  const pow = Math.pow(10, exp);
+  const frac = rawStep / pow;
+  let niceFrac;
+  if (frac <= 1) niceFrac = 1;
+  else if (frac <= 2) niceFrac = 2;
+  else if (frac <= 2.5) niceFrac = 2.5;
+  else if (frac <= 5) niceFrac = 5;
+  else niceFrac = 10;
+  return niceFrac * pow;
+}
+
+function computeYScale(values, fixedMin, fixedMax) {
+  const hasMin = fixedMin !== null && fixedMin !== undefined && Number.isFinite(Number(fixedMin));
+  const hasMax = fixedMax !== null && fixedMax !== undefined && Number.isFinite(Number(fixedMax));
+
+  let dataMin = Infinity;
+  let dataMax = -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (v < dataMin) dataMin = v;
+    if (v > dataMax) dataMax = v;
+  }
+
+  if (!Number.isFinite(dataMin) || !Number.isFinite(dataMax)) {
+    const lo = hasMin ? Number(fixedMin) : 0;
+    const hi = hasMax ? Number(fixedMax) : lo + 4;
+    const step = (hi - lo) / 4 || 1;
+    return {
+      min: lo,
+      max: hi,
+      step,
+      ticks: [lo, lo + step, lo + 2 * step, lo + 3 * step, hi],
+    };
+  }
+
+  if (hasMin && hasMax) {
+    const lo = Number(fixedMin);
+    const hi = Number(fixedMax) > lo ? Number(fixedMax) : lo + 1;
+    const segments = 4;
+    const step = (hi - lo) / segments;
+    const ticks = [];
+    for (let i = 0; i <= segments; i += 1) {
+      ticks.push(lo + step * i);
+    }
+    return { min: lo, max: hi, step, ticks };
+  }
+
+  let lo = hasMin ? Number(fixedMin) : dataMin;
+  let hi = hasMax ? Number(fixedMax) : dataMax;
+
+  if (!hasMax) {
+    if (hi > 0) {
+      hi = hi * 1.1;
+    } else if (hi === 0 && lo === 0) {
+      hi = 1;
+    } else if (hi === lo) {
+      hi = lo + 1;
+    } else {
+      hi = hi + (hi - lo) * 0.1;
+    }
+  }
+
+  if (!hasMin) {
+    if (lo === hi) {
+      lo = lo - 1;
+    } else {
+      const pad = (hi - lo) * 0.08;
+      lo = dataMin >= 0 ? Math.max(0, lo - pad) : lo - pad;
+    }
+  }
+
+  if (hi <= lo) {
+    hi = lo + 1;
+  }
+
+  const targetIntervals = 4;
+  const step = niceStep((hi - lo) / targetIntervals);
+  const scaleMin = hasMin ? lo : Math.floor(lo / step) * step;
+  const scaleMax = hasMax ? hi : Math.ceil(hi / step) * step;
+
+  const finalMax = scaleMax > scaleMin ? scaleMax : scaleMin + step;
+  const ticks = [];
+  const count = Math.max(1, Math.round((finalMax - scaleMin) / step));
+
+  if (count <= 6) {
+    for (let i = 0; i <= count; i += 1) {
+      const val = scaleMin + step * i;
+      if (val <= finalMax + step * 1e-6) {
+        ticks.push(Math.abs(val) < 1e-12 ? 0 : val);
+      }
+    }
+  } else {
+    const adjustedStep = (finalMax - scaleMin) / 4;
+    for (let i = 0; i <= 4; i += 1) {
+      const val = scaleMin + adjustedStep * i;
+      ticks.push(Math.abs(val) < 1e-12 ? 0 : val);
+    }
+  }
+
+  return {
+    min: scaleMin,
+    max: finalMax,
+    step,
+    ticks,
+  };
+}
+
+function cleanupContainer(containerEl) {
+  if (containerEl && typeof containerEl._mynetChartCleanup === 'function') {
+    try {
+      containerEl._mynetChartCleanup();
+    } catch (_) {
+      // ignore cleanup errors
+    }
+    containerEl._mynetChartCleanup = null;
+  }
+}
+
+function renderEmptyState(containerEl, text, height) {
+  const minH = Number.isFinite(height) && height > 0 ? Math.max(100, height) : 120;
+  containerEl.innerHTML = `<div class="chart-empty" style="min-height:${Math.round(minH)}px">${escapeHtml(text)}</div>`;
+}
+
+function findNearestIndex(sortedArray, target) {
+  let lo = 0;
+  let hi = sortedArray.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sortedArray[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(sortedArray[lo - 1] - target) <= Math.abs(sortedArray[lo] - target)) {
+    return lo - 1;
+  }
+  return lo;
+}
+
+function lookupSeriesValueAt(seriesItem, tsMs, toleranceMs) {
+  const pts = seriesItem.points;
+  if (!pts.length) return null;
+  let lo = 0;
+  let hi = pts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (pts[mid].ts < tsMs) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = pts[lo];
+  if (lo > 0 && Math.abs(pts[lo - 1].ts - tsMs) < Math.abs(best.ts - tsMs)) {
+    best = pts[lo - 1];
+  }
+  if (Math.abs(best.ts - tsMs) <= toleranceMs) {
+    return best.value;
+  }
+  return null;
+}
+
+/**
+ * Отрисовка адаптивного интерактивного линейного SVG-графика.
+ */
+export function renderLineChart(containerEl, options = {}) {
+  if (!containerEl) return null;
+  ensureBaseStyles();
+  cleanupContainer(containerEl);
+
+  const height = Number.isFinite(Number(options.height)) && Number(options.height) >= 80
+    ? Number(options.height)
+    : 220;
+  const yUnit = typeof options.yUnit === 'string' ? options.yUnit : '';
+  const yMinOpt = options.yMin === undefined ? 0 : options.yMin;
+  const yMaxOpt = options.yMax === undefined ? null : options.yMax;
+  const timeFormatOpt = options.timeFormat || null;
+  const emptyText = typeof options.emptyText === 'string' && options.emptyText
+    ? options.emptyText
+    : 'Нет данных за выбранный период';
+  const showArea = options.area === undefined ? true : Boolean(options.area);
+  const decimals = Number.isInteger(options.decimals) ? options.decimals : 1;
+
+  const rawSeries = Array.isArray(options.series) ? options.series : [];
+  const normalizedSeries = rawSeries.map((s, idx) => {
+    const fallbackColor = CHART_PALETTE[idx % CHART_PALETTE.length];
+    const color = sanitizeColor(s && s.color, fallbackColor);
+    const name = s && s.name !== undefined && s.name !== null ? String(s.name) : `Серия ${idx + 1}`;
+    const rawPoints = Array.isArray(s && s.points) ? s.points : [];
+    const points = [];
+    for (let i = 0; i < rawPoints.length; i += 1) {
+      const p = rawPoints[i];
+      if (!p || typeof p !== 'object') continue;
+      const ts = normalizeTsMs(p.ts);
+      if (ts === null) continue;
+      const value = toFiniteNumber(p.value);
+      points.push({ ts, value });
+    }
+    points.sort((a, b) => a.ts - b.ts);
+    return { idx, name, color, points };
+  });
+
+  const hasAnyValidPoint = normalizedSeries.some((s) => s.points.some((p) => p.value !== null));
+  if (!normalizedSeries.length || !hasAnyValidPoint) {
+    renderEmptyState(containerEl, emptyText, height);
+    return null;
+  }
+
+  const chartUid = ++chartUidCounter;
+  const hiddenSeries = new Set();
+
+  const root = document.createElement('div');
+  root.className = 'mynet-chart';
+
+  const legendEl = document.createElement('div');
+  legendEl.className = 'chart-legend';
+  legendEl.innerHTML = normalizedSeries
+    .map(
+      (s) =>
+        `<button type="button" class="chart-legend-item" data-series-idx="${s.idx}" aria-pressed="true">` +
+        `<span class="chart-legend-swatch" style="background:${s.color}"></span>` +
+        `<span>${escapeHtml(s.name)}</span>` +
+        `</button>`
+    )
+    .join('');
+
+  const stageEl = document.createElement('div');
+  stageEl.className = 'chart-stage';
+
+  root.appendChild(legendEl);
+  root.appendChild(stageEl);
+  containerEl.innerHTML = '';
+  containerEl.appendChild(root);
+
+  let lastRenderedWidth = 0;
+  let resizeTimer = null;
+  let resizeObserver = null;
+
+  function draw() {
+    const rectWidth = containerEl.clientWidth || (containerEl.getBoundingClientRect && containerEl.getBoundingClientRect().width) || 0;
+    const width = Math.max(240, Math.round(rectWidth || 640));
+    lastRenderedWidth = width;
+
+    const visibleSeries = normalizedSeries.filter((s) => !hiddenSeries.has(s.idx));
+    if (!visibleSeries.length) {
+      stageEl.innerHTML =
+        `<div class="chart-empty" style="min-height:${Math.round(height)}px">` +
+        `Все серии скрыты — нажмите на элемент легенды выше` +
+        `</div>`;
+      return;
+    }
+
+    const visibleValues = [];
+    const tsSet = new Set();
+    let xMin = Infinity;
+    let xMax = -Infinity;
+
+    for (let i = 0; i < visibleSeries.length; i += 1) {
+      const pts = visibleSeries[i].points;
+      for (let j = 0; j < pts.length; j += 1) {
+        const pt = pts[j];
+        if (pt.ts < xMin) xMin = pt.ts;
+        if (pt.ts > xMax) xMax = pt.ts;
+        tsSet.add(pt.ts);
+        if (pt.value !== null) {
+          visibleValues.push(pt.value);
+        }
+      }
+    }
+
+    if (!visibleValues.length || !Number.isFinite(xMin) || !Number.isFinite(xMax)) {
+      stageEl.innerHTML = `<div class="chart-empty" style="min-height:${Math.round(height)}px">${escapeHtml(emptyText)}</div>`;
+      return;
+    }
+
+    const allTimestamps = Array.from(tsSet).sort((a, b) => a - b);
+    const yScale = computeYScale(visibleValues, yMinOpt, yMaxOpt);
+    const xSpan = xMax - xMin;
+    const resolvedTimeFormat = timeFormatOpt || (xSpan <= 36 * 3600 * 1000 ? 'time' : 'datetime');
+
+    const yTickLabels = yScale.ticks.map((t) => formatAxisTick(t, yScale.step, yUnit));
+    const maxYLabelChars = yTickLabels.reduce((m, s) => Math.max(m, s.length), 2);
+    const showUnitHeader = Boolean(yUnit && yUnit !== '%');
+
+    const padTop = showUnitHeader ? 22 : 14;
+    const padRight = 16;
+    const padBottom = 28;
+    const padLeft = Math.max(44, Math.min(84, Math.ceil(maxYLabelChars * 6.8 + 14)));
+    const plotW = Math.max(80, width - padLeft - padRight);
+    const plotH = Math.max(60, height - padTop - padBottom);
+
+    const mapX = (ts) => {
+      if (xSpan <= 0) return padLeft + plotW / 2;
+      return padLeft + ((ts - xMin) / xSpan) * plotW;
+    };
+
+    const ySpan = yScale.max - yScale.min || 1;
+    const mapY = (val) => {
+      const ratio = (val - yScale.min) / ySpan;
+      return padTop + plotH - ratio * plotH;
+    };
+
+    const baselineVal = Math.min(yScale.max, Math.max(yScale.min, 0));
+    const baselineY = mapY(baselineVal);
+
+    // Build gradients for area fill
+    const areaTopOpacity = visibleSeries.length <= 2 ? 0.24 : 0.1;
+    const areaBottomOpacity = 0.01;
+    const defsParts = [];
+    if (showArea) {
+      for (let i = 0; i < visibleSeries.length; i += 1) {
+        const s = visibleSeries[i];
+        defsParts.push(
+          `<linearGradient id="mynet-grad-${chartUid}-${s.idx}" x1="0" y1="0" x2="0" y2="1">` +
+            `<stop offset="0%" stop-color="${s.color}" stop-opacity="${areaTopOpacity}"/>` +
+            `<stop offset="100%" stop-color="${s.color}" stop-opacity="${areaBottomOpacity}"/>` +
+          `</linearGradient>`
+        );
+      }
+    }
+
+    // Horizontal grid & Y axis labels
+    const gridParts = [];
+    for (let i = 0; i < yScale.ticks.length; i += 1) {
+      const tickVal = yScale.ticks[i];
+      const y = mapY(tickVal);
+      if (y < padTop - 2 || y > padTop + plotH + 2) continue;
+      const isBase = i === 0;
+      gridParts.push(
+        `<line x1="${padLeft}" y1="${y.toFixed(1)}" x2="${(padLeft + plotW).toFixed(1)}" y2="${y.toFixed(1)}" ` +
+          `stroke="${THEME.border}" stroke-width="1"${isBase ? '' : ' stroke-dasharray="3 3"'}/>` +
+        `<text x="${(padLeft - 8).toFixed(1)}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" ` +
+          `fill="${THEME.textMuted}" font-size="11">${escapeHtml(yTickLabels[i])}</text>`
+      );
+    }
+
+    if (showUnitHeader) {
+      gridParts.push(
+        `<text x="${(padLeft - 8).toFixed(1)}" y="11" text-anchor="end" ` +
+          `fill="${THEME.textDim}" font-size="10">${escapeHtml(yUnit)}</text>`
+      );
+    }
+
+    // X axis labels (4-6 labels depending on width, or 1 for single timestamp)
+    const xAxisParts = [];
+    if (xSpan <= 0) {
+      const x = mapX(xMin);
+      xAxisParts.push(
+        `<text x="${x.toFixed(1)}" y="${(padTop + plotH + 18).toFixed(1)}" text-anchor="middle" ` +
+          `fill="${THEME.textMuted}" font-size="11">${escapeHtml(formatTimeAxis(xMin, resolvedTimeFormat))}</text>`
+      );
+    } else {
+      const desiredTicks = Math.max(4, Math.min(6, Math.floor(plotW / 110) + 1));
+      const labelStepCount = Math.min(desiredTicks, Math.max(2, allTimestamps.length));
+      for (let i = 0; i < labelStepCount; i += 1) {
+        const frac = labelStepCount === 1 ? 0.5 : i / (labelStepCount - 1);
+        const tsVal = xMin + xSpan * frac;
+        const x = padLeft + plotW * frac;
+        const anchor = i === 0 ? 'start' : i === labelStepCount - 1 ? 'end' : 'middle';
+        xAxisParts.push(
+          `<line x1="${x.toFixed(1)}" y1="${(padTop + plotH).toFixed(1)}" x2="${x.toFixed(1)}" y2="${(padTop + plotH + 4).toFixed(1)}" stroke="${THEME.border}" stroke-width="1"/>` +
+          `<text x="${x.toFixed(1)}" y="${(padTop + plotH + 18).toFixed(1)}" text-anchor="${anchor}" ` +
+            `fill="${THEME.textMuted}" font-size="11">${escapeHtml(formatTimeAxis(tsVal, resolvedTimeFormat))}</text>`
+        );
+      }
+    }
+
+    // Series areas, lines, and isolated single-point markers
+    const areaParts = [];
+    const lineParts = [];
+    const singleDotParts = [];
+
+    for (let i = 0; i < visibleSeries.length; i += 1) {
+      const s = visibleSeries[i];
+      const segments = [];
+      let current = [];
+
+      for (let j = 0; j < s.points.length; j += 1) {
+        const pt = s.points[j];
+        if (pt.value === null) {
+          if (current.length) {
+            segments.push(current);
+            current = [];
+          }
+        } else {
+          current.push(pt);
+        }
+      }
+      if (current.length) segments.push(current);
+
+      for (let k = 0; k < segments.length; k += 1) {
+        const seg = segments[k];
+        if (seg.length === 1) {
+          const cx = mapX(seg[0].ts);
+          const cy = mapY(seg[0].value);
+          singleDotParts.push(
+            `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="3.5" fill="${s.color}" stroke="${THEME.bg}" stroke-width="1.5"/>`
+          );
+          continue;
+        }
+
+        const coords = [];
+        for (let m = 0; m < seg.length; m += 1) {
+          coords.push(`${mapX(seg[m].ts).toFixed(2)},${mapY(seg[m].value).toFixed(2)}`);
+        }
+        const linePath = `M${coords.join('L')}`;
+        lineParts.push(
+          `<path d="${linePath}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+        );
+
+        if (showArea) {
+          const firstX = mapX(seg[0].ts).toFixed(2);
+          const lastX = mapX(seg[seg.length - 1].ts).toFixed(2);
+          const areaPath = `${linePath}L${lastX},${baselineY.toFixed(2)}L${firstX},${baselineY.toFixed(2)}Z`;
+          areaParts.push(
+            `<path d="${areaPath}" fill="url(#mynet-grad-${chartUid}-${s.idx})"/>`
+          );
+        }
+      }
+    }
+
+    const hoverDotsMarkup = visibleSeries
+      .map(
+        (s) =>
+          `<circle class="chart-hover-dot" data-series-idx="${s.idx}" r="4.2" fill="${s.color}" ` +
+          `stroke="${THEME.bg}" stroke-width="2" style="display:none"/>`
+      )
+      .join('');
+
+    stageEl.innerHTML =
+      `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" width="100%" height="${height}" role="img">` +
+        (defsParts.length ? `<defs>${defsParts.join('')}</defs>` : '') +
+        `<g class="chart-grid">${gridParts.join('')}</g>` +
+        `<g class="chart-x-axis">${xAxisParts.join('')}</g>` +
+        `<g class="chart-areas">${areaParts.join('')}</g>` +
+        `<g class="chart-lines">${lineParts.join('')}</g>` +
+        `<g class="chart-single-dots">${singleDotParts.join('')}</g>` +
+        `<g class="chart-hover-layer">` +
+          `<line class="chart-crosshair" x1="0" y1="${padTop}" x2="0" y2="${(padTop + plotH).toFixed(1)}" ` +
+            `stroke="${THEME.crosshair}" stroke-width="1" stroke-dasharray="3 3" style="display:none"/>` +
+          hoverDotsMarkup +
+        `</g>` +
+        `<rect class="chart-hit-area" x="${padLeft}" y="${padTop}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>` +
+      `</svg>` +
+      `<div class="chart-tooltip"></div>`;
+
+    const svgEl = stageEl.querySelector('.chart-svg');
+    const hitArea = stageEl.querySelector('.chart-hit-area');
+    const crosshairEl = stageEl.querySelector('.chart-crosshair');
+    const tooltipEl = stageEl.querySelector('.chart-tooltip');
+    const dotByIdx = new Map();
+    stageEl.querySelectorAll('.chart-hover-dot').forEach((dot) => {
+      dotByIdx.set(Number(dot.getAttribute('data-series-idx')), dot);
+    });
+
+    // Compute snapping tolerance for multi-series with slightly offset timestamps
+    let snapToleranceMs = 0;
+    if (allTimestamps.length > 1) {
+      let minStep = Infinity;
+      for (let i = 1; i < allTimestamps.length; i += 1) {
+        const diff = allTimestamps[i] - allTimestamps[i - 1];
+        if (diff > 0 && diff < minStep) minStep = diff;
+      }
+      if (Number.isFinite(minStep)) {
+        snapToleranceMs = Math.min(minStep * 0.45, 5000);
+      }
+    }
+
+    function hideHover() {
+      if (crosshairEl) crosshairEl.style.display = 'none';
+      if (tooltipEl) tooltipEl.style.display = 'none';
+      dotByIdx.forEach((dot) => {
+        dot.style.display = 'none';
+      });
+    }
+
+    function handlePointer(clientX, clientY) {
+      if (!svgEl || !tooltipEl || !allTimestamps.length) return;
+      const svgRect = svgEl.getBoundingClientRect();
+      if (!svgRect.width || !svgRect.height) return;
+
+      const scaleX = width / svgRect.width;
+      const svgX = (clientX - svgRect.left) * scaleX;
+      const clampedPlotX = Math.max(padLeft, Math.min(padLeft + plotW, svgX));
+
+      let targetTs;
+      if (xSpan <= 0) {
+        targetTs = allTimestamps[0];
+      } else {
+        const ratio = (clampedPlotX - padLeft) / plotW;
+        const approxTs = xMin + ratio * xSpan;
+        const nearestIdx = findNearestIndex(allTimestamps, approxTs);
+        targetTs = allTimestamps[nearestIdx];
+      }
+
+      const snapSvgX = mapX(targetTs);
+      if (crosshairEl) {
+        crosshairEl.setAttribute('x1', snapSvgX.toFixed(2));
+        crosshairEl.setAttribute('x2', snapSvgX.toFixed(2));
+        crosshairEl.style.display = '';
+      }
+
+      const rowsHtml = [];
+      for (let i = 0; i < visibleSeries.length; i += 1) {
+        const s = visibleSeries[i];
+        const val = lookupSeriesValueAt(s, targetTs, snapToleranceMs);
+        const dot = dotByIdx.get(s.idx);
+        if (dot) {
+          if (val !== null) {
+            dot.setAttribute('cx', snapSvgX.toFixed(2));
+            dot.setAttribute('cy', mapY(val).toFixed(2));
+            dot.style.display = '';
+          } else {
+            dot.style.display = 'none';
+          }
+        }
+        rowsHtml.push(
+          `<div class="chart-tooltip-row">` +
+            `<span class="chart-tooltip-name">` +
+              `<span class="chart-tooltip-dot" style="background:${s.color}"></span>` +
+              `<span>${escapeHtml(s.name)}</span>` +
+            `</span>` +
+            `<span class="chart-tooltip-val">${escapeHtml(formatTooltipValue(val, decimals, yUnit))}</span>` +
+          `</div>`
+        );
+      }
+
+      tooltipEl.innerHTML =
+        `<div class="chart-tooltip-time">${escapeHtml(formatTooltipTime(targetTs, resolvedTimeFormat))}</div>` +
+        rowsHtml.join('');
+      tooltipEl.style.display = 'block';
+
+      const stageRect = stageEl.getBoundingClientRect();
+      const relX = (snapSvgX / width) * stageRect.width;
+      const relY = clientY - stageRect.top;
+      const tipW = tooltipEl.offsetWidth || 160;
+      const tipH = tooltipEl.offsetHeight || 60;
+      const margin = 8;
+
+      let left = relX + 12;
+      if (left + tipW > stageRect.width - margin) {
+        left = relX - 12 - tipW;
+      }
+      left = Math.max(margin, Math.min(stageRect.width - tipW - margin, left));
+
+      let top = relY - tipH / 2;
+      if (!Number.isFinite(top)) top = margin;
+      top = Math.max(margin, Math.min(Math.max(margin, stageRect.height - tipH - margin), top));
+
+      tooltipEl.style.left = `${Math.round(left)}px`;
+      tooltipEl.style.top = `${Math.round(top)}px`;
+    }
+
+    if (hitArea) {
+      hitArea.addEventListener('pointermove', (ev) => {
+        handlePointer(ev.clientX, ev.clientY);
+      });
+      hitArea.addEventListener('pointerdown', (ev) => {
+        handlePointer(ev.clientX, ev.clientY);
+      });
+      hitArea.addEventListener('pointerleave', hideHover);
+      hitArea.addEventListener('mouseleave', hideHover);
+      hitArea.addEventListener(
+        'touchstart',
+        (ev) => {
+          if (ev.touches && ev.touches[0]) {
+            handlePointer(ev.touches[0].clientX, ev.touches[0].clientY);
+          }
+        },
+        { passive: true }
+      );
+      hitArea.addEventListener(
+        'touchmove',
+        (ev) => {
+          if (ev.touches && ev.touches[0]) {
+            handlePointer(ev.touches[0].clientX, ev.touches[0].clientY);
+          }
+        },
+        { passive: true }
+      );
+    }
+  }
+
+  // Toggle series visibility via legend clicks
+  legendEl.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.chart-legend-item') : null;
+    if (!btn) return;
+    const idx = Number(btn.getAttribute('data-series-idx'));
+    if (!Number.isInteger(idx)) return;
+    if (hiddenSeries.has(idx)) {
+      hiddenSeries.delete(idx);
+      btn.classList.remove('is-hidden');
+      btn.setAttribute('aria-pressed', 'true');
+    } else {
+      hiddenSeries.add(idx);
+      btn.classList.add('is-hidden');
+      btn.setAttribute('aria-pressed', 'false');
+    }
+    draw();
+  });
+
+  draw();
+
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(() => {
+      const nextWidth = Math.max(240, Math.round(containerEl.clientWidth || 0));
+      if (!nextWidth || Math.abs(nextWidth - lastRenderedWidth) < 4) return;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        draw();
+      }, 60);
+    });
+    resizeObserver.observe(containerEl);
+  }
+
+  containerEl._mynetChartCleanup = () => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    if (resizeObserver) resizeObserver.disconnect();
+  };
+
+  return {
+    redraw: draw,
+    destroy: () => cleanupContainer(containerEl),
+  };
+}
+
+/**
+ * Отрисовка горизонтального рейтинга направлений трафика.
+ */
+export function renderBarBreakdown(containerEl, options = {}) {
+  if (!containerEl) return null;
+  ensureBaseStyles();
+  cleanupContainer(containerEl);
+
+  const emptyText = typeof options.emptyText === 'string' && options.emptyText
+    ? options.emptyText
+    : 'Нет данных по направлениям';
+  const rawItems = Array.isArray(options.items) ? options.items : [];
+
+  if (!rawItems.length) {
+    renderEmptyState(containerEl, emptyText, 120);
+    return null;
+  }
+
+  const normalized = rawItems.map((item, idx) => {
+    const rawBytes = toFiniteNumber(item && item.bytes);
+    const bytes = rawBytes !== null && rawBytes > 0 ? rawBytes : 0;
+    const rawMbps = toFiniteNumber(item && item.mbps);
+    const mbps = rawMbps !== null && rawMbps >= 0 ? rawMbps : null;
+    const fallbackColor = CHART_PALETTE[idx % CHART_PALETTE.length];
+    return {
+      idx,
+      label: item && item.label !== undefined && item.label !== null ? String(item.label) : `Направление ${idx + 1}`,
+      sublabel: item && item.sublabel ? String(item.sublabel) : '',
+      bytes,
+      mbps,
+      color: sanitizeColor(item && item.color, fallbackColor),
+    };
+  });
+
+  const totalBytes = normalized.reduce((sum, item) => sum + item.bytes, 0);
+  const ordered = totalBytes > 0
+    ? [...normalized].sort((a, b) => (b.bytes - a.bytes) || (a.idx - b.idx))
+    : normalized;
+
+  const rowsHtml = ordered
+    .map((item) => {
+      const pct = totalBytes > 0 ? (item.bytes / totalBytes) * 100 : 0;
+      const barWidth = pct > 0 ? Math.max(1.2, Math.min(100, pct)) : 0;
+      const mbpsHtml = item.mbps !== null
+        ? `<span class="chart-bar-mbps">${escapeHtml(item.mbps.toFixed(1))} Мбит/с</span>`
+        : '';
+      const sublabelHtml = item.sublabel
+        ? `<span class="chart-bar-sublabel">${escapeHtml(item.sublabel)}</span>`
+        : '';
+
+      return (
+        `<div class="chart-bar-item">` +
+          `<div class="chart-bar-header">` +
+            `<div class="chart-bar-title">` +
+              `<span class="chart-bar-dot" style="background:${item.color}"></span>` +
+              `<span class="chart-bar-label" title="${escapeHtml(item.label)}">${escapeHtml(item.label)}</span>` +
+              sublabelHtml +
+            `</div>` +
+            `<div class="chart-bar-metrics">` +
+              mbpsHtml +
+              `<span class="chart-bar-bytes">${escapeHtml(formatBytes(item.bytes))}</span>` +
+              `<span class="chart-bar-pct">${pct.toFixed(1)}%</span>` +
+            `</div>` +
+          `</div>` +
+          `<div class="chart-bar-track">` +
+            `<div class="chart-bar-fill" style="width:${barWidth.toFixed(2)}%;background:${item.color}"></div>` +
+          `</div>` +
+        `</div>`
+      );
+    })
+    .join('');
+
+  containerEl.innerHTML = `<div class="chart-bars">${rowsHtml}</div>`;
+  return { destroy: () => cleanupContainer(containerEl) };
+}
+
+/**
+ * Отрисовка системных метрик входного сервера (RAM/Conntrack % или CPU Load Average).
+ */
+export function renderSystemMetricsChart(containerEl, options = {}) {
+  if (!containerEl) return null;
+
+  const items = Array.isArray(options.items) ? options.items : [];
+  const height = Number.isFinite(Number(options.height)) && Number(options.height) >= 80
+    ? Number(options.height)
+    : 210;
+  const mode = options.mode === 'load' ? 'load' : 'resources';
+  const emptyText = typeof options.emptyText === 'string' && options.emptyText
+    ? options.emptyText
+    : 'Нет системных метрик за выбранный период';
+
+  if (mode === 'load') {
+    const load1Points = [];
+    const load5Points = [];
+    const load15Points = [];
+
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || typeof item !== 'object') continue;
+      const ts = toFiniteNumber(item.ts);
+      if (ts === null) continue;
+      load1Points.push({ ts, value: toFiniteNumber(item.load1) });
+      load5Points.push({ ts, value: toFiniteNumber(item.load5) });
+      load15Points.push({ ts, value: toFiniteNumber(item.load15) });
+    }
+
+    return renderLineChart(containerEl, {
+      series: [
+        { name: 'Load 1m', color: CHART_PALETTE[0], points: load1Points },
+        { name: 'Load 5m', color: CHART_PALETTE[1], points: load5Points },
+        { name: 'Load 15m', color: CHART_PALETTE[3], points: load15Points },
+      ],
+      height,
+      yUnit: '',
+      yMin: 0,
+      yMax: null,
+      timeFormat: options.timeFormat,
+      emptyText,
+      area: options.area === undefined ? true : Boolean(options.area),
+      decimals: 2,
+    });
+  }
+
+  const ramPoints = [];
+  const ctPoints = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || typeof item !== 'object') continue;
+    const ts = toFiniteNumber(item.ts);
+    if (ts === null) continue;
+
+    const memTotal = toFiniteNumber(item.mem_total_kb);
+    const memUsed = toFiniteNumber(item.mem_used_kb);
+    const ramPct =
+      memTotal !== null && memTotal > 0 && memUsed !== null
+        ? Math.max(0, (memUsed / memTotal) * 100)
+        : null;
+
+    const ctMax = toFiniteNumber(item.conntrack_max);
+    const ctCount = toFiniteNumber(item.conntrack_count);
+    const ctPct =
+      ctMax !== null && ctMax > 0 && ctCount !== null
+        ? Math.max(0, (ctCount / ctMax) * 100)
+        : null;
+
+    ramPoints.push({ ts, value: ramPct });
+    ctPoints.push({ ts, value: ctPct });
+  }
+
+  return renderLineChart(containerEl, {
+    series: [
+      { name: 'RAM', color: CHART_PALETTE[0], points: ramPoints },
+      { name: 'Conntrack', color: CHART_PALETTE[2], points: ctPoints },
+    ],
+    height,
+    yUnit: '%',
+    yMin: 0,
+    yMax: 100,
+    timeFormat: options.timeFormat,
+    emptyText,
+    area: options.area === undefined ? true : Boolean(options.area),
+    decimals: 1,
+  });
+}
