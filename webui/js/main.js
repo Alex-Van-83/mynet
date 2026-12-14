@@ -656,7 +656,31 @@ function navigate(tabId) {
  * Переключение между экраном авторизации и основным приложением
  * ============================================================================ */
 
-function showLogin() {
+/**
+ * Определяет режим экрана авторизации через GET /api/health.
+ * Если пароль администратора ещё не задан (password_configured === false),
+ * возвращает 'setup', иначе 'login'.
+ * @returns {Promise<'setup' | 'login'>}
+ */
+async function resolveAuthMode() {
+  try {
+    const health = await api.health();
+    if (health && health.password_configured === false) {
+      return 'setup';
+    }
+  } catch (_err) {
+    // При сетевой ошибке открываем стандартную форму входа
+  }
+  return 'login';
+}
+
+/**
+ * Показывает экран авторизации или первичной настройки пароля.
+ * @param {'login' | 'setup'} [mode='login']
+ */
+function showLogin(mode = 'login') {
+  const resolvedMode = mode === 'setup' ? 'setup' : 'login';
+
   authenticated = false;
   currentTabId = null;
   statusCache = null;
@@ -678,11 +702,13 @@ function showLogin() {
   if (els.loginRoot) {
     els.loginRoot.classList.remove('hidden');
   }
-  document.title = 'Вход — MyNet';
+  document.title =
+    resolvedMode === 'setup' ? 'Первичная настройка — MyNet' : 'Вход — MyNet';
 
   unmountLoginView();
   if (els.loginRoot) {
     loginView = mountLogin(els.loginRoot, {
+      mode: resolvedMode,
       onSuccess: () => {
         enterApp();
       },
@@ -709,11 +735,13 @@ function enterApp() {
   navigate(initialTab);
 }
 
-function handleSessionExpired() {
+async function handleSessionExpired() {
   if (!authenticated) {
     return;
   }
-  showLogin();
+  authenticated = false;
+  const mode = await resolveAuthMode();
+  showLogin(mode);
   showToast('Сессия истекла. Выполните вход повторно.', 'warning', 6000);
 }
 
@@ -802,7 +830,8 @@ async function handleLogout() {
     }
   }
 
-  showLogin();
+  const mode = await resolveAuthMode();
+  showLogin(mode);
   showToast('Вы вышли из системы.', 'info');
 }
 
@@ -881,10 +910,12 @@ async function bootstrap() {
     if (me && me.authenticated) {
       enterApp();
     } else {
-      showLogin();
+      const mode = await resolveAuthMode();
+      showLogin(mode);
     }
   } catch (err) {
-    showLogin();
+    const mode = await resolveAuthMode();
+    showLogin(mode);
     if (err && err.status !== 401) {
       showToast(formatApiError(err), 'error', 6500);
     }

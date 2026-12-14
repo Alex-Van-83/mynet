@@ -6,7 +6,6 @@ IMAGE_NAME="mynet:latest"
 CONTAINER_NAME="mynet"
 ENV_FILE="${SCRIPT_DIR}/.env"
 UI_SECRET_FILE="${SCRIPT_DIR}/.ui_secret"
-INIT_PASS_FILE="${SCRIPT_DIR}/.admin_initial_password"
 AUTH_FILE="${SCRIPT_DIR}/data/auth.json"
 
 SUPPORTED_ENV_VARS=(
@@ -204,45 +203,30 @@ prepare_host_files_and_auth() {
 
     mkdir -p "${SCRIPT_DIR}/configs" "${SCRIPT_DIR}/data"
     ensure_secret_file "${UI_SECRET_FILE}"
-    ensure_secret_file "${INIT_PASS_FILE}"
 
     if ! file_has_nonempty_content "${UI_SECRET_FILE}"; then
         info "Генерация криптографического секрета сессий (.ui_secret)..."
         generate_secret_to_file "${UI_SECRET_FILE}" "import secrets; print(secrets.token_hex(32))"
     fi
 
-    GENERATED_INITIAL_PASSWORD=0
-
     if [[ "${mode}" == "pass" ]]; then
         info "Обновление пароля администратора..."
         printf '%s\n' "${custom_pass}" | docker run --rm -i \
             -v "${SCRIPT_DIR}/data:/app/data" \
             -v "${UI_SECRET_FILE}:/app/.ui_secret" \
-            -v "${INIT_PASS_FILE}:/app/.admin_initial_password" \
             "${IMAGE_NAME}" python -m mynet.auth --set-password-stdin >/dev/null
-        (
-            umask 077
-            : > "${INIT_PASS_FILE}"
-        )
-        chmod 600 "${INIT_PASS_FILE}"
-        return 0
+    else
+        docker run --rm \
+            -v "${SCRIPT_DIR}/data:/app/data" \
+            -v "${UI_SECRET_FILE}:/app/.ui_secret" \
+            "${IMAGE_NAME}" python -m mynet.auth --init >/dev/null
     fi
 
-    if [[ "${mode}" == "install" ]]; then
-        if [[ ! -s "${AUTH_FILE}" ]]; then
-            if ! file_has_nonempty_content "${INIT_PASS_FILE}"; then
-                info "Генерация начального пароля администратора (.admin_initial_password)..."
-                generate_secret_to_file "${INIT_PASS_FILE}" "import secrets; print(secrets.token_urlsafe(12))"
-            fi
-            GENERATED_INITIAL_PASSWORD=1
-        fi
+    if [[ -s "${AUTH_FILE}" ]]; then
+        PASSWORD_CONFIGURED=1
+    else
+        PASSWORD_CONFIGURED=0
     fi
-
-    docker run --rm \
-        -v "${SCRIPT_DIR}/data:/app/data" \
-        -v "${UI_SECRET_FILE}:/app/.ui_secret" \
-        -v "${INIT_PASS_FILE}:/app/.admin_initial_password" \
-        "${IMAGE_NAME}" python -m mynet.auth --init >/dev/null
 }
 
 start_mynet_container() {
@@ -270,7 +254,6 @@ start_mynet_container() {
         -v "${SCRIPT_DIR}/configs:/app/configs" \
         -v "${SCRIPT_DIR}/data:/app/data" \
         -v "${UI_SECRET_FILE}:/app/.ui_secret" \
-        -v "${INIT_PASS_FILE}:/app/.admin_initial_password" \
         "${docker_env_args[@]}" \
         "${IMAGE_NAME}" >/dev/null
 }
@@ -461,10 +444,9 @@ main() {
     esac
     printf '  - Адрес Web-UI внутри VPN: http://%s:%s\n' "${gateway_ip}" "${WEBUI_PORT}"
     printf '  - Безопасность: порт Web-UI НЕ опубликован на хост (доступ только изнутри VPN).\n'
-    if [[ "${GENERATED_INITIAL_PASSWORD}" -eq 1 && "${mode}" == "install" ]]; then
-        printf '  - Начальный пароль администратора: %s\n' "${INIT_PASS_FILE}"
-        printf '  - Рекомендация: смените пароль после первого входа в Web-UI\n'
-        printf '    (или выполните: bash setup-webui.sh --pass '\''<новый_пароль>'\'').\n'
+    if [[ "${mode}" == "install" && "${PASSWORD_CONFIGURED}" -eq 0 ]]; then
+        printf '  - Пароль администратора ещё не задан — вы зададите его при первом открытии Web-UI в браузере.\n'
+        printf '  - (При необходимости пароль можно задать или сбросить с сервера: bash setup-webui.sh --pass '\''<пароль>'\'')\n'
     fi
     printf '============================================================\n'
 }

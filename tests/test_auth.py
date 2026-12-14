@@ -21,7 +21,7 @@ from mynet.auth import (
     AuthManager,
     main,
 )
-from mynet.constants import BadRequestError, UnauthorizedError
+from mynet.constants import BadRequestError, ConflictError, UnauthorizedError
 
 TEST_PBKDF2_ITERATIONS: int = 2_000
 
@@ -135,11 +135,11 @@ class AuthManagerTests(unittest.TestCase):
         manager = self._make_manager(session_ttl=1800)
         manager.ensure_initialized()
 
-        # Password not yet configured -> 401 INVALID_CREDENTIALS
+        # Password not yet configured -> 401 PASSWORD_NOT_CONFIGURED
         with self.assertRaises(UnauthorizedError) as ctx_unconfigured:
             manager.login("anything")
         self.assertEqual(ctx_unconfigured.exception.http_status, 401)
-        self.assertEqual(ctx_unconfigured.exception.code, "INVALID_CREDENTIALS")
+        self.assertEqual(ctx_unconfigured.exception.code, "PASSWORD_NOT_CONFIGURED")
 
         manager.set_password("StrongPass#1")
 
@@ -156,6 +156,52 @@ class AuthManagerTests(unittest.TestCase):
         self.assertEqual(meta["ver"], 1)
         self.assertEqual(meta["ttl_remaining"], 1800)
         self.assertEqual(len(meta["jti"]), 16)
+
+    def test_setup_initial_password_success_validation_and_conflict(self) -> None:
+        manager = self._make_manager(session_ttl=3600)
+        self.assertFalse(manager.is_password_configured())
+        self.assertFalse(self.auth_path.exists())
+        self.assertFalse(self.secret_path.exists())
+
+        # Login before password is configured -> 401 PASSWORD_NOT_CONFIGURED
+        with self.assertRaises(UnauthorizedError) as ctx_login:
+            manager.login("anything")
+        self.assertEqual(ctx_login.exception.http_status, 401)
+        self.assertEqual(ctx_login.exception.code, "PASSWORD_NOT_CONFIGURED")
+
+        # Empty or too short password -> 400 BadRequestError, password remains unconfigured
+        for bad_pw in ("", "123", "x" * (MAX_PASSWORD_LENGTH + 1)):
+            with self.subTest(bad_pw_len=len(bad_pw)):
+                with self.assertRaises(BadRequestError) as ctx_bad:
+                    manager.setup_initial_password(bad_pw)
+                self.assertEqual(ctx_bad.exception.http_status, 400)
+                self.assertFalse(manager.is_password_configured())
+                self.assertFalse(self.auth_path.exists())
+
+        # First valid setup creates auth.json + .ui_secret and returns valid session token
+        token, meta = manager.setup_initial_password("FirstAdmin#2026", now_ts=1_700_000_000)
+        self.assertTrue(manager.is_password_configured())
+        self.assertTrue(self.auth_path.exists())
+        self.assertTrue(self.secret_path.exists())
+        self.assertTrue(manager.verify_password("FirstAdmin#2026"))
+        self.assertEqual(meta["sub"], "admin")
+        self.assertEqual(meta["ver"], 1)
+        self.assertEqual(meta["iat"], 1_700_000_000)
+        self.assertEqual(meta["exp"], 1_700_003_600)
+
+        verified = manager.verify_session_token(token, now_ts=1_700_000_100)
+        self.assertEqual(verified["sub"], "admin")
+        self.assertEqual(verified["ver"], 1)
+        self.assertEqual(verified["ttl_remaining"], 3500)
+
+        # Second call -> 409 ConflictError PASSWORD_ALREADY_CONFIGURED, original password intact
+        with self.assertRaises(ConflictError) as ctx_conflict:
+            manager.setup_initial_password("AnotherAdmin#9999", now_ts=1_700_000_200)
+        self.assertEqual(ctx_conflict.exception.http_status, 409)
+        self.assertEqual(ctx_conflict.exception.code, "PASSWORD_ALREADY_CONFIGURED")
+        self.assertTrue(manager.verify_password("FirstAdmin#2026"))
+        self.assertFalse(manager.verify_password("AnotherAdmin#9999"))
+        self.assertEqual(manager.verify_session_token(token, now_ts=1_700_000_200)["ver"], 1)
 
     def test_session_token_validation_expiry_tampering_and_secret_rotation(self) -> None:
         manager = self._make_manager(session_ttl=600)

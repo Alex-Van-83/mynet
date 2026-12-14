@@ -161,7 +161,22 @@ class TestSetupWebUIScript(unittest.TestCase):
         self.assertIn("/configs:/app/configs", text)
         self.assertIn("/data:/app/data", text)
         self.assertIn(":/app/.ui_secret", text)
-        self.assertIn(":/app/.admin_initial_password", text)
+
+    def test_install_does_not_autogenerate_initial_password(self) -> None:
+        text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertNotIn(
+            ".admin_initial_password",
+            text,
+            "setup-webui.sh не должен создавать или монтировать .admin_initial_password при установке",
+        )
+        self.assertNotIn(
+            "INIT_PASS_FILE",
+            text,
+            "setup-webui.sh не должен содержать устаревшую переменную INIT_PASS_FILE",
+        )
+        self.assertIn("python -m mynet.auth --init", text)
+        self.assertIn("python -m mynet.auth --set-password-stdin", text)
+        self.assertRegex(text, r"(?m)^\s*--pass\)")
 
     def test_security_no_host_port_publishing_in_docker_run(self) -> None:
         text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")

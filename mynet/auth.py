@@ -24,6 +24,7 @@ from mynet.constants import (
     DEFAULT_INITIAL_PASSWORD_PATH,
     DEFAULT_UI_SECRET_PATH,
     BadRequestError,
+    ConflictError,
     MyNetError,
     UnauthorizedError,
 )
@@ -442,6 +443,22 @@ class AuthManager:
                 "ttl_remaining": exp - now,
             }
 
+    def setup_initial_password(
+        self,
+        new_password: str,
+        *,
+        now_ts: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Configure initial administrator password once and return a signed session token."""
+        with self._lock:
+            if self._load_auth_record() is not None:
+                raise ConflictError(
+                    "Пароль администратора уже задан.",
+                    code="PASSWORD_ALREADY_CONFIGURED",
+                )
+            self.set_password(new_password)
+            return self.create_session_token(now_ts=now_ts)
+
     def login(
         self,
         password: str,
@@ -450,6 +467,11 @@ class AuthManager:
     ) -> tuple[str, dict[str, Any]]:
         """Authenticate administrator password and return a signed session token."""
         with self._lock:
+            if self._load_auth_record() is None:
+                raise UnauthorizedError(
+                    "Пароль администратора ещё не задан. Задайте пароль при первом входе.",
+                    code="PASSWORD_NOT_CONFIGURED",
+                )
             if not self.verify_password(password):
                 raise UnauthorizedError(
                     "Неверный пароль администратора.",

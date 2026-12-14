@@ -161,6 +161,12 @@ export async function apiRequest(
 export const api = {
   // Системная проверка и авторизация
   health: () => apiRequest('GET', '/api/health', { skipAuthRedirect: true }),
+  setupPassword(password) {
+    return apiRequest('POST', '/api/auth/setup', {
+      body: { password },
+      skipAuthRedirect: true,
+    });
+  },
   login: (password) =>
     apiRequest('POST', '/api/auth/login', {
       body: { password },

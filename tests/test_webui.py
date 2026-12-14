@@ -391,6 +391,29 @@ class TestWebUIFilesAndCDN(unittest.TestCase):
                     f"Синтаксическая ошибка JS в {rel_path}:\n{res.stderr or res.stdout}",
                 )
 
+    def test_first_login_setup_flow_contract(self) -> None:
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        self.assertIn("setupPassword", api_js, "В webui/js/api.js должен быть метод setupPassword")
+        self.assertIn("/api/auth/setup", api_js, "В webui/js/api.js должен вызываться POST /api/auth/setup")
+
+        login_js = (WEBUI_DIR / "js" / "views" / "login.js").read_text(encoding="utf-8")
+        self.assertNotIn(
+            ".admin_initial_password",
+            login_js,
+            "В webui/js/views/login.js не должно оставаться упоминаний .admin_initial_password",
+        )
+        self.assertIn("mode = 'login'", login_js)
+        self.assertIn("'setup'", login_js)
+        self.assertIn("login-password-confirm", login_js)
+        self.assertIn("api.setupPassword", login_js)
+        self.assertIn("PASSWORD_ALREADY_CONFIGURED", login_js)
+        self.assertIn("PASSWORD_NOT_CONFIGURED", login_js)
+        self.assertIn("bash setup-webui.sh --pass", login_js)
+
+        main_js = (WEBUI_DIR / "js" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("resolveAuthMode", main_js)
+        self.assertIn("password_configured", main_js)
+
 
 class TestWebUIHTTPServing(unittest.TestCase):
     """Integration tests serving the real webui/ directory through MyNetHTTPServer."""

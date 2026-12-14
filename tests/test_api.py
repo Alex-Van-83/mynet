@@ -663,6 +663,111 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertTrue(me_new.json()["authenticated"])
         self.assertEqual(me_new.json()["session"]["ver"], 2)
 
+    def test_initial_password_setup_lifecycle_and_conflict_protection(self) -> None:
+        # Simulate fresh installation without data/auth.json
+        auth_file = self.tmp_dir / "data" / "auth.json"
+        if auth_file.exists():
+            auth_file.unlink()
+
+        health_before = self._request("GET", "/api/health")
+        self.assertEqual(health_before.status, 200)
+        self.assertEqual(
+            health_before.json(),
+            {"status": "ok", "service": "mynet", "password_configured": False},
+        )
+
+        # Protected endpoints must still return 401 without session even when password is not configured
+        for method, path in (
+            ("GET", "/api/auth/me"),
+            ("GET", "/api/dashboard"),
+            ("GET", "/api/interfaces"),
+            ("GET", "/api/routes"),
+            ("GET", "/api/status"),
+        ):
+            with self.subTest(method=method, path=path):
+                unauth_resp = self._request(method, path)
+                self.assertEqual(unauth_resp.status, 401)
+                self.assertEqual(unauth_resp.json()["code"], "UNAUTHORIZED")
+
+        # POST /api/auth/login before setup -> 401 PASSWORD_NOT_CONFIGURED
+        login_before = self._request("POST", "/api/auth/login", json_body={"password": "anything"})
+        self.assertEqual(login_before.status, 401)
+        self.assertEqual(login_before.json()["code"], "PASSWORD_NOT_CONFIGURED")
+
+        # POST /api/auth/setup validation errors -> 400 Bad Request, password stays unconfigured
+        missing_pw = self._request("POST", "/api/auth/setup", json_body={})
+        self.assertEqual(missing_pw.status, 400)
+        self.assertEqual(missing_pw.json()["code"], "VALIDATION_ERROR")
+
+        short_pw = self._request("POST", "/api/auth/setup", json_body={"password": "123"})
+        self.assertEqual(short_pw.status, 400)
+        self.assertEqual(short_pw.json()["code"], "VALIDATION_ERROR")
+        self.assertFalse(self._request("GET", "/api/health").json()["password_configured"])
+
+        # Public POST /api/auth/setup without cookie -> 200 + HttpOnly; SameSite=Strict Set-Cookie
+        setup_resp = self._request(
+            "POST",
+            "/api/auth/setup",
+            json_body={"password": "FirstSetupPass#2026"},
+        )
+        self.assertEqual(setup_resp.status, 200)
+        setup_data = setup_resp.json()
+        self.assertTrue(setup_data["ok"])
+        self.assertEqual(setup_data["session"]["sub"], "admin")
+        self.assertEqual(setup_data["session"]["ver"], 1)
+
+        set_cookie_headers = setup_resp.set_cookies()
+        self.assertEqual(len(set_cookie_headers), 1)
+        self.assertIn("mynet_session=", set_cookie_headers[0])
+        self.assertIn("HttpOnly", set_cookie_headers[0])
+        self.assertIn("SameSite=Strict", set_cookie_headers[0])
+        cookie = setup_resp.cookie_pair()
+
+        # Health now reports password_configured: True and cookie grants immediate access
+        health_after = self._request("GET", "/api/health")
+        self.assertEqual(health_after.status, 200)
+        self.assertTrue(health_after.json()["password_configured"])
+
+        me_resp = self._request("GET", "/api/auth/me", cookie=cookie)
+        self.assertEqual(me_resp.status, 200)
+        self.assertTrue(me_resp.json()["authenticated"])
+        self.assertEqual(me_resp.json()["session"]["sub"], "admin")
+
+        # Repeated POST /api/auth/setup (both without cookie and with cookie) -> 409 PASSWORD_ALREADY_CONFIGURED
+        repeat_no_cookie = self._request(
+            "POST",
+            "/api/auth/setup",
+            json_body={"password": "HijackAttempt#999"},
+        )
+        self.assertEqual(repeat_no_cookie.status, 409)
+        self.assertEqual(repeat_no_cookie.json()["code"], "PASSWORD_ALREADY_CONFIGURED")
+
+        repeat_with_cookie = self._request(
+            "POST",
+            "/api/auth/setup",
+            json_body={"password": "HijackAttempt#999"},
+            cookie=cookie,
+        )
+        self.assertEqual(repeat_with_cookie.status, 409)
+        self.assertEqual(repeat_with_cookie.json()["code"], "PASSWORD_ALREADY_CONFIGURED")
+
+        # Configured password works for login and was not overwritten
+        login_ok = self._request(
+            "POST",
+            "/api/auth/login",
+            json_body={"password": "FirstSetupPass#2026"},
+        )
+        self.assertEqual(login_ok.status, 200)
+        self.assertTrue(login_ok.json()["ok"])
+
+        login_hijack = self._request(
+            "POST",
+            "/api/auth/login",
+            json_body={"password": "HijackAttempt#999"},
+        )
+        self.assertEqual(login_hijack.status, 401)
+        self.assertEqual(login_hijack.json()["code"], "INVALID_CREDENTIALS")
+
     # ------------------------------------------------------------------
     # Dashboard & metrics tests
     # ------------------------------------------------------------------

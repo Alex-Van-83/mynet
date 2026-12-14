@@ -225,6 +225,7 @@ class MyNetAPIService:
         # Public endpoints (no session cookie required)
         self._register_route("GET", "/api/health", self._handle_health, require_auth=False)
         self._register_route("POST", "/api/auth/login", self._handle_auth_login, require_auth=False)
+        self._register_route("POST", "/api/auth/setup", self._handle_auth_setup, require_auth=False)
 
         # Authenticated session endpoints
         self._register_route("POST", "/api/auth/logout", self._handle_auth_logout)
@@ -374,9 +375,11 @@ class MyNetAPIService:
         return value
 
     def _is_public_endpoint(self, method: str, normalized_path: str) -> bool:
-        """Return True ONLY for explicitly public API endpoints (`GET /api/health`, `POST /api/auth/login`)."""
-        return (method == "GET" and normalized_path == "/api/health") or (
-            method == "POST" and normalized_path == "/api/auth/login"
+        """Return True ONLY for explicitly public API endpoints (`GET /api/health`, `POST /api/auth/login`, `POST /api/auth/setup`)."""
+        return (
+            (method == "GET" and normalized_path == "/api/health")
+            or (method == "POST" and normalized_path == "/api/auth/login")
+            or (method == "POST" and normalized_path == "/api/auth/setup")
         )
 
     def _route_dispatch(
@@ -398,7 +401,7 @@ class MyNetAPIService:
             else {}
         )
 
-        # Middleware: enforce cookie auth for all /api/* except GET /api/health and POST /api/auth/login
+        # Middleware: enforce cookie auth for all /api/* except GET /api/health, POST /api/auth/login, and POST /api/auth/setup
         session_meta: dict[str, Any] | None = None
         if not self._is_public_endpoint(method_upper, normalized_path):
             token = self.auth_manager.extract_session_token_from_cookie_header(cookie_header)
@@ -507,6 +510,19 @@ class MyNetAPIService:
                 "service": "mynet",
                 "password_configured": self.auth_manager.is_password_configured(),
             },
+        )
+
+    def _handle_auth_setup(self, ctx: RequestContext) -> APIResponse:
+        password = self._require_str_field(ctx.body, "password", allow_empty=True)
+        token, session_meta = self.auth_manager.setup_initial_password(password)
+        cookie_value = self.auth_manager.build_session_cookie(token)
+        return APIResponse(
+            status=200,
+            body={
+                "ok": True,
+                "session": session_meta,
+            },
+            headers=(("Set-Cookie", cookie_value),),
         )
 
     def _handle_auth_login(self, ctx: RequestContext) -> APIResponse:
