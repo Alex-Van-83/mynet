@@ -274,6 +274,21 @@ class _MockDockerRunner:
                     f"       4      8000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x{DIR_LOCAL_MARK:x}/0xffff0000\n",
                     "",
                 )
+            if "-L" in inner and "-t" in inner and "mangle" in inner:
+                return CommandResult(
+                    0,
+                    "Chain PREROUTING (policy ACCEPT 16 packets, 32000 bytes)\n"
+                    " pkts bytes target     prot opt in     out     source               destination\n"
+                    "   16 32000 MYNET_PREROUTING  all  --  *      *       0.0.0.0/0            0.0.0.0/0\n\n"
+                    "Chain MYNET_PREROUTING (1 references)\n"
+                    " pkts bytes target     prot opt in     out     source               destination\n"
+                    "   16 32000 MYNET_STATS  all  --  *      *       0.0.0.0/0            0.0.0.0/0\n\n"
+                    "Chain MYNET_STATS (1 references)\n"
+                    " pkts bytes target     prot opt in     out     source               destination\n"
+                    f"   12 24000            all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x{DIR_DIRECT_MARK:x}/0xffff0000\n"
+                    f"    4  8000            all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x{DIR_LOCAL_MARK:x}/0xffff0000\n",
+                    "",
+                )
             if "-S" in inner:
                 return CommandResult(0, "-P PREROUTING ACCEPT\n-P FORWARD ACCEPT\n", "")
             return CommandResult(0, "", "")
@@ -1022,6 +1037,12 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertIn("awg_show", diag_data["sections"])
         self.assertIn("ip_route_mynet_tables", diag_data["sections"])
         self.assertTrue(diag_data["sections"]["awg_show"]["ok"])
+        self.assertEqual(
+            diag_data["sections"]["iptables_mangle_stats"]["command"],
+            "iptables -w 5 -t mangle -L -n -v",
+        )
+        self.assertTrue(diag_data["sections"]["iptables_mangle_stats"]["ok"])
+        self.assertIn("Chain MYNET_STATS", diag_data["sections"]["iptables_mangle_stats"]["stdout"])
 
         # Status must NOT crash when Docker / Amnezia is unreachable
         self.runner.reachable = False

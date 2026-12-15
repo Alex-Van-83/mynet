@@ -457,28 +457,55 @@ class FakeAmneziaEnvironment:
         if op == "-S":
             return CommandResult(0, "\n".join(lines) + "\n", "")
 
-        if op == "-L" and len(op_args) >= 2:
-            chain = op_args[1]
-            if f"-N {chain}" not in lines:
-                return CommandResult(1, "", f"iptables: No chain/target/match by that name.")
-            out_lines = [
-                f"Chain {chain} (1 references)",
-                "    pkts      bytes target     prot opt in     out     source               destination",
-            ]
+        if op == "-L":
+            if len(op_args) >= 2 and not op_args[1].startswith("-"):
+                chain = op_args[1]
+                if f"-N {chain}" not in lines:
+                    return CommandResult(1, "", f"iptables: No chain/target/match by that name.")
+                out_lines = [
+                    f"Chain {chain} (1 references)",
+                    "    pkts      bytes target     prot opt in     out     source               destination",
+                ]
+                for line in lines:
+                    if not line.startswith(f"-A {chain} "):
+                        continue
+                    m = re.search(r"--mark\s+0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+)", line)
+                    if not m:
+                        continue
+                    mark_hex = f"0x{int(m.group(1), 16):08x}"
+                    mask_hex = f"0x{int(m.group(2), 16):08x}"
+                    pkts, nbytes = self.stats_counters.get(mark_hex, (0, 0))
+                    out_lines.append(
+                        f"    {pkts:4d}     {nbytes:6d}            0    --  *      *       "
+                        f"0.0.0.0/0            0.0.0.0/0            connmark match  {mark_hex}/{mask_hex}"
+                    )
+                return CommandResult(0, "\n".join(out_lines) + "\n", "")
+
+            chain_headers: list[tuple[str, str]] = []
+            seen_chains: set[str] = set()
             for line in lines:
-                if not line.startswith(f"-A {chain} "):
-                    continue
-                m = re.search(r"--mark\s+0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+)", line)
-                if not m:
-                    continue
-                mark_hex = f"0x{int(m.group(1), 16):08x}"
-                mask_hex = f"0x{int(m.group(2), 16):08x}"
-                pkts, nbytes = self.stats_counters.get(mark_hex, (0, 0))
-                out_lines.append(
-                    f"    {pkts:4d}     {nbytes:6d}            0    --  *      *       "
-                    f"0.0.0.0/0            0.0.0.0/0            connmark match  {mark_hex}/{mask_hex}"
-                )
-            return CommandResult(0, "\n".join(out_lines) + "\n", "")
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "-P" and parts[1] not in seen_chains:
+                    seen_chains.add(parts[1])
+                    chain_headers.append(
+                        (parts[1], f"Chain {parts[1]} (policy {parts[2]} 0 packets, 0 bytes)")
+                    )
+                elif len(parts) >= 2 and parts[0] == "-N" and parts[1] not in seen_chains:
+                    seen_chains.add(parts[1])
+                    chain_headers.append((parts[1], f"Chain {parts[1]} (1 references)"))
+
+            out_blocks: list[str] = []
+            for chain_name, header in chain_headers:
+                block = [
+                    header,
+                    " pkts bytes target     prot opt in     out     source               destination",
+                ]
+                prefix = f"-A {chain_name} "
+                for line in lines:
+                    if line.startswith(prefix):
+                        block.append(f"    0     0 {line[len(prefix):]}")
+                out_blocks.append("\n".join(block))
+            return CommandResult(0, "\n\n".join(out_blocks) + ("\n" if out_blocks else ""), "")
 
         if op == "-N" and len(op_args) >= 2:
             chain = op_args[1]
@@ -965,7 +992,13 @@ class TestApplyEngineIntegration(unittest.TestCase):
         }
         self.assertEqual(set(sections.keys()), expected_sections)
         self.assertFalse(sections["ipset_summary"]["ok"])
-        self.assertFalse(sections["iptables_mangle_stats"]["ok"])
+        self.assertEqual(
+            sections["iptables_mangle_stats"]["command"],
+            "iptables -w 5 -t mangle -L -n -v",
+        )
+        self.assertTrue(sections["iptables_mangle_stats"]["ok"])
+        self.assertIn("Chain PREROUTING", sections["iptables_mangle_stats"]["stdout"])
+        self.assertNotIn("Chain MYNET_STATS", sections["iptables_mangle_stats"]["stdout"])
         self.assertTrue(sections["awg_show"]["ok"])
         self.assertTrue(sections["ip_rule"]["ok"])
         self.assertEqual(sections["ip_route_mynet_tables"]["stdout"], "")
@@ -982,7 +1015,15 @@ class TestApplyEngineIntegration(unittest.TestCase):
         diag_after = self.engine.collect_diagnostics()
         self.assertTrue(diag_after["sections"]["ipset_summary"]["ok"])
         self.assertIn("mynet_services", diag_after["sections"]["ipset_summary"]["stdout"])
+        self.assertEqual(
+            diag_after["sections"]["iptables_mangle_stats"]["command"],
+            "iptables -w 5 -t mangle -L -n -v",
+        )
         self.assertTrue(diag_after["sections"]["iptables_mangle_stats"]["ok"])
+        mangle_stats_out = diag_after["sections"]["iptables_mangle_stats"]["stdout"]
+        self.assertIn("Chain PREROUTING", mangle_stats_out)
+        self.assertIn("Chain MYNET_PREROUTING", mangle_stats_out)
+        self.assertIn("Chain MYNET_STATS", mangle_stats_out)
         mynet_routes_out = diag_after["sections"]["ip_route_mynet_tables"]["stdout"]
         self.assertIn("table 100", mynet_routes_out)
         self.assertIn("table 101", mynet_routes_out)

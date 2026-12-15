@@ -22,7 +22,6 @@ from mynet.constants import (
     DEFAULT_IPSETS_DIR,
     DEFAULT_RUNTIME_STATE_PATH,
     DEFAULT_SETTINGS_PATH,
-    IPTABLES_STATS_CHAIN,
     IPTABLES_WAIT_SECONDS,
     ROUTE_TABLE_MIN,
     MyNetError,
@@ -717,7 +716,7 @@ class ApplyEngine:
             ("iptables_mangle", ["iptables", "-w", wait_sec, "-t", "mangle", "-S"]),
             (
                 "iptables_mangle_stats",
-                ["iptables", "-w", wait_sec, "-t", "mangle", "-L", IPTABLES_STATS_CHAIN, "-vnx"],
+                ["iptables", "-w", wait_sec, "-t", "mangle", "-L", "-n", "-v"],
             ),
             ("iptables_filter", ["iptables", "-w", wait_sec, "-t", "filter", "-S"]),
             ("iptables_nat", ["iptables", "-w", wait_sec, "-t", "nat", "-S"]),
