@@ -186,6 +186,8 @@ export const api = {
   // Мониторинг и метрики
   getDashboard: () => apiRequest('GET', '/api/dashboard'),
   getMetricsTunnels: () => apiRequest('GET', '/api/metrics/tunnels'),
+  getMetricsTunnelsTree: (params) =>
+    apiRequest('GET', '/api/metrics/tunnels-tree', { query: params }),
   getMetricsClients: (params) =>
     apiRequest('GET', '/api/metrics/clients', { query: params }),
   getMetricsClientRoutes: (params) =>

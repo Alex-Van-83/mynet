@@ -154,6 +154,7 @@ class ApplyResult:
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
     client_stats_map: dict[str, str] = field(default_factory=dict)
+    interface_stats_map: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize apply result into a JSON-ready dictionary."""
@@ -168,6 +169,7 @@ class ApplyResult:
             "pre_flush_stats": copy.deepcopy(self.pre_flush_stats),
             "direction_marks": dict(self.direction_marks),
             "client_stats_map": dict(self.client_stats_map),
+            "interface_stats_map": dict(self.interface_stats_map),
             "ip_rule_base_priority": self.ip_rule_base_priority,
             "warnings": list(self.warnings),
             "errors": list(self.errors),
@@ -207,6 +209,7 @@ class RuntimeState:
 
     direction_marks: dict[str, int] = field(default_factory=dict)
     client_stats_map: dict[str, str] = field(default_factory=dict)
+    interface_stats_map: dict[str, str] = field(default_factory=dict)
     ip_rule_base_priority: int | None = None
     amnezia_subnet: str | None = None
     endpoint_ips: list[str] = field(default_factory=list)
@@ -218,6 +221,7 @@ class RuntimeState:
         return {
             "direction_marks": dict(self.direction_marks),
             "client_stats_map": dict(self.client_stats_map),
+            "interface_stats_map": dict(self.interface_stats_map),
             "ip_rule_base_priority": self.ip_rule_base_priority,
             "amnezia_subnet": self.amnezia_subnet,
             "endpoint_ips": list(self.endpoint_ips),
@@ -249,6 +253,18 @@ class RuntimeState:
                     and val.strip()
                 ):
                     client_stats_map[key.strip()] = val.strip()
+
+        interface_stats_map: dict[str, str] = {}
+        raw_interface_stats_map = raw.get("interface_stats_map")
+        if isinstance(raw_interface_stats_map, Mapping):
+            for key, val in raw_interface_stats_map.items():
+                if (
+                    isinstance(key, str)
+                    and key.strip()
+                    and isinstance(val, str)
+                    and val.strip()
+                ):
+                    interface_stats_map[key.strip()] = val.strip()
 
         raw_prio = raw.get("ip_rule_base_priority")
         ip_rule_base_priority = (
@@ -287,6 +303,7 @@ class RuntimeState:
         return cls(
             direction_marks=direction_marks,
             client_stats_map=client_stats_map,
+            interface_stats_map=interface_stats_map,
             ip_rule_base_priority=ip_rule_base_priority,
             amnezia_subnet=amnezia_subnet,
             endpoint_ips=endpoint_ips,
@@ -552,11 +569,17 @@ class ApplyEngine:
                 if self._state.direction_marks
                 else None
             )
+            snapshot_ifaces = (
+                {**plan.interface_stats_map, **self._state.interface_stats_map}
+                if self._state.interface_stats_map
+                else plan.interface_stats_map
+            )
             pre_flush_counters = self._rules_executor.apply_plan(
                 resolved_container,
                 plan,
                 previous_direction_marks=snapshot_marks,
                 previous_client_stats_map=self._state.client_stats_map or plan.client_stats_map,
+                previous_interface_stats_map=snapshot_ifaces,
                 previous_base_priority=self._state.ip_rule_base_priority,
                 amnezia_subnet=effective_cleanup_subnet,
                 on_before_iptables_flush=on_before_iptables_flush,
@@ -616,11 +639,13 @@ class ApplyEngine:
                 warnings=tuple(warnings),
                 errors=tuple(errors),
                 client_stats_map=dict(plan.client_stats_map),
+                interface_stats_map=dict(plan.interface_stats_map),
             )
 
             next_state = RuntimeState(
                 direction_marks=dict(plan.direction_marks),
                 client_stats_map=dict(plan.client_stats_map),
+                interface_stats_map=dict(plan.interface_stats_map),
                 ip_rule_base_priority=plan.base_priority,
                 amnezia_subnet=current_subnet,
                 endpoint_ips=new_endpoint_ips,
@@ -685,6 +710,7 @@ class ApplyEngine:
                     resolved_container,
                     marks_for_snapshot,
                     client_stats_map=self._state.client_stats_map,
+                    interface_stats_map=self._state.interface_stats_map,
                 )
             except Exception as exc:
                 err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
@@ -777,6 +803,7 @@ class ApplyEngine:
             next_state = RuntimeState(
                 direction_marks=dict(self._state.direction_marks),
                 client_stats_map=dict(self._state.client_stats_map),
+                interface_stats_map=dict(self._state.interface_stats_map),
                 ip_rule_base_priority=None,
                 amnezia_subnet=self._state.amnezia_subnet,
                 endpoint_ips=[],

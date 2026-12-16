@@ -791,6 +791,75 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
                 f"В webui/js/views/routes.js отсутствует '{marker}'",
             )
 
+    def test_tunnels_tree_and_3d_analytics_ui_contract(self) -> None:
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        self.assertIn(
+            "getMetricsTunnelsTree",
+            api_js,
+            "В webui/js/api.js должен быть метод getMetricsTunnelsTree",
+        )
+        self.assertIn(
+            "/api/metrics/tunnels-tree",
+            api_js,
+            "В webui/js/api.js должен вызываться /api/metrics/tunnels-tree",
+        )
+
+        dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
+        for marker in (
+            'data-multiselect="tunnel-clients"',
+            'data-multiselect="tunnel-routes"',
+            "data-tunnel-group-by",
+            "data-tunnel-dir",
+            "data-tree-toggle",
+            "data-tunnels-period-badge",
+            "data-tunnels-chart-hint",
+            "getMetricsTunnelsTree",
+            "tunnels_traffic",
+            "tunnels-tree-table",
+            "tree-row-parent",
+            "tree-row-child",
+            "tree-toggle-btn",
+            "tree-chevron",
+            "chart-filter-hint",
+            "По таблицам",
+            "По туннелям",
+        ):
+            self.assertIn(
+                marker,
+                dashboard_js,
+                f"В webui/js/views/dashboard.js отсутствует '{marker}'",
+            )
+
+        tunnel_metrics_match = re.search(
+            r"const\s+TUNNEL_METRICS\s*=\s*\[(?P<body>[\s\S]*?)\];",
+            dashboard_js,
+        )
+        self.assertIsNotNone(
+            tunnel_metrics_match,
+            "В webui/js/views/dashboard.js должна быть определена константа TUNNEL_METRICS",
+        )
+        assert tunnel_metrics_match is not None
+        self.assertRegex(
+            tunnel_metrics_match.group("body"),
+            r"""id\s*:\s*['"]volume['"]""",
+            "В TUNNEL_METRICS в webui/js/views/dashboard.js должна быть вкладка volume",
+        )
+
+        styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+        for marker in (
+            ".tunnels-tree-table",
+            ".tree-row-parent",
+            ".tree-row-child",
+            ".tree-toggle-btn",
+            ".tree-chevron",
+            ".chart-filter-hint",
+        ):
+            self.assertIn(
+                marker,
+                styles_css,
+                f"В webui/css/styles.css отсутствует стиль '{marker}'",
+            )
+
     def test_stacked_area_chart_render_with_node(self) -> None:
         node_bin = shutil.which("node")
         if not node_bin:
@@ -1393,6 +1462,154 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertEqual(by_client["c2"].get("group_id"), "c2")
         self.assertEqual(by_client["c2"].get("rx_bytes"), 153_600)
         self.assertEqual(by_client["c2"].get("tx_bytes"), 25_600)
+
+    def test_api_tunnels_tree_and_tunnels_traffic_smoke(self) -> None:
+        # Без авторизации эндпоинты закрыты
+        unauth_status, _, _ = self._raw_get("/api/metrics/tunnels-tree")
+        self.assertEqual(unauth_status, 401)
+
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        cookie_pair = setup_headers.get("set-cookie", "").split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair)
+        auth_headers = {"Cookie": cookie_pair}
+
+        sample_awg_params = {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        }
+        iface1, _ = self.store.create_interface(
+            name="NL 1",
+            protocol="awg1",
+            config={
+                "private_key": "A" * 43 + "=",
+                "public_key": "B" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.1.2/32",
+                "endpoint_host": "198.51.100.10",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=True,
+        )
+        iface2, _ = self.store.create_interface(
+            name="Reserve",
+            protocol="awg1",
+            config={
+                "private_key": "C" * 43 + "=",
+                "public_key": "D" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.2.2/32",
+                "endpoint_host": "198.51.100.20",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=False,
+        )
+        tbl = self.store.create_table(
+            name="Нидерланды",
+            interface_ids=[iface1["id"]],
+        )
+        route, _ = self.store.create_route(
+            name="YouTube",
+            priority=110.0,
+            action="table",
+            table_id=tbl["id"],
+        )
+
+        now_ts = int(time.time()) - 60
+        self.metrics_db.record_client_route_sample(
+            now_ts,
+            "c1",
+            route["id"],
+            interface_id=iface1["id"],
+            rx_bytes_delta=300_000,
+            tx_bytes_delta=50_000,
+            rx_mbps=4.2,
+            tx_mbps=0.8,
+        )
+
+        # GET /api/metrics/tunnels-tree?client_id=c1&direction_id=r1&days=7 (arbitrary filter id -> 200 OK)
+        status, headers, body = self._raw_get(
+            "/api/metrics/tunnels-tree?client_id=c1&direction_id=r1&days=7",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        tree_r1 = json.loads(body.decode("utf-8"))
+        self.assertEqual(tree_r1.get("days"), 7)
+        self.assertEqual(tree_r1.get("client_ids"), ["c1"])
+        self.assertEqual(tree_r1.get("direction_ids"), ["r1"])
+        self.assertTrue(tree_r1.get("has_filter"))
+        self.assertIsInstance(tree_r1.get("tables"), list)
+        self.assertIsNotNone(tree_r1.get("unassigned"))
+
+        # GET /api/metrics/tunnels-tree с реальным route["id"]
+        status, _, body = self._raw_get(
+            f"/api/metrics/tunnels-tree?client_id=c1&direction_id={route['id']}&days=7",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        tree_real = json.loads(body.decode("utf-8"))
+        self.assertEqual(len(tree_real["tables"]), 1)
+        self.assertEqual(tree_real["tables"][0]["id"], tbl["id"])
+        self.assertEqual(tree_real["tables"][0]["rx_bytes"], 300_000)
+        self.assertEqual(tree_real["tables"][0]["tx_bytes"], 50_000)
+        self.assertEqual(tree_real["unassigned"]["tunnels"][0]["id"], iface2["id"])
+
+        # GET /api/metrics/history?type=tunnels_traffic&group_by=tunnel
+        status, headers, body = self._raw_get(
+            f"/api/metrics/history?type=tunnels_traffic&group_by=tunnel&client_id=c1&direction_id={route['id']}&hours=24",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        hist_tunnel = json.loads(body.decode("utf-8"))
+        self.assertEqual(hist_tunnel.get("type"), "tunnels_traffic")
+        self.assertEqual(hist_tunnel.get("group_by"), "tunnel")
+        self.assertEqual(len(hist_tunnel.get("items", [])), 1)
+        self.assertEqual(hist_tunnel["items"][0].get("interface_id"), iface1["id"])
+        self.assertEqual(hist_tunnel["items"][0].get("rx_bytes"), 300_000)
+
+        # GET /api/metrics/history?type=tunnels_traffic&group_by=table
+        status, headers, body = self._raw_get(
+            f"/api/metrics/history?type=tunnels_traffic&group_by=table&client_id=c1&direction_id={route['id']}&hours=24",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        hist_table = json.loads(body.decode("utf-8"))
+        self.assertEqual(hist_table.get("type"), "tunnels_traffic")
+        self.assertEqual(hist_table.get("group_by"), "table")
+        self.assertEqual(len(hist_table.get("items", [])), 1)
+        self.assertEqual(hist_table["items"][0].get("table_id"), tbl["id"])
+        self.assertEqual(hist_table["items"][0].get("rx_bytes"), 300_000)
 
 
 if __name__ == "__main__":

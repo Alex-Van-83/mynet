@@ -21,7 +21,7 @@ CLIENT_ROUTE_DAILY_RETENTION_DAYS: int = 90
 VALID_ENTITY_TYPES: tuple[str, ...] = ("tunnel", "client", "route")
 VALID_INCIDENT_REASONS: tuple[str, ...] = ("handshake_timeout", "ping_loss")
 VALID_CLIENT_ROUTE_GRANULARITIES: tuple[str, ...] = ("auto", "raw", "hourly", "daily")
-VALID_CLIENT_ROUTE_GROUP_BY: tuple[str, ...] = ("route", "client")
+VALID_CLIENT_ROUTE_GROUP_BY: tuple[str, ...] = ("route", "client", "interface")
 
 __all__ = [
     "DETAIL_RETENTION_HOURS",
@@ -257,6 +257,7 @@ class MetricsDB:
                     ts INTEGER NOT NULL,
                     client_id TEXT NOT NULL,
                     direction_id TEXT NOT NULL,
+                    interface_id TEXT NOT NULL DEFAULT '',
                     rx_bytes_delta INTEGER NOT NULL DEFAULT 0,
                     tx_bytes_delta INTEGER NOT NULL DEFAULT 0,
                     rx_mbps REAL NOT NULL DEFAULT 0.0,
@@ -271,13 +272,14 @@ class MetricsDB:
                     hour_ts INTEGER NOT NULL,
                     client_id TEXT NOT NULL,
                     direction_id TEXT NOT NULL,
+                    interface_id TEXT NOT NULL DEFAULT '',
                     rx_bytes INTEGER NOT NULL DEFAULT 0,
                     tx_bytes INTEGER NOT NULL DEFAULT 0,
                     total_bytes INTEGER NOT NULL DEFAULT 0,
                     max_rx_mbps REAL NOT NULL DEFAULT 0.0,
                     max_tx_mbps REAL NOT NULL DEFAULT 0.0,
                     samples_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (hour_ts, client_id, direction_id)
+                    PRIMARY KEY (hour_ts, client_id, direction_id, interface_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_cr_hourly_client_hour
                     ON client_route_hourly (client_id, hour_ts);
@@ -288,12 +290,13 @@ class MetricsDB:
                     day TEXT NOT NULL,
                     client_id TEXT NOT NULL,
                     direction_id TEXT NOT NULL,
+                    interface_id TEXT NOT NULL DEFAULT '',
                     rx_bytes INTEGER NOT NULL DEFAULT 0,
                     tx_bytes INTEGER NOT NULL DEFAULT 0,
                     total_bytes INTEGER NOT NULL DEFAULT 0,
                     max_rx_mbps REAL NOT NULL DEFAULT 0.0,
                     max_tx_mbps REAL NOT NULL DEFAULT 0.0,
-                    PRIMARY KEY (day, client_id, direction_id)
+                    PRIMARY KEY (day, client_id, direction_id, interface_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_cr_daily_client_day
                     ON client_route_daily (client_id, day);
@@ -301,6 +304,174 @@ class MetricsDB:
                     ON client_route_daily (day);
                 """
             )
+            self._migrate_client_route_tables_to_3d()
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_cr_points_iface_ts
+                    ON client_route_points (interface_id, ts)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_cr_hourly_iface_hour
+                    ON client_route_hourly (interface_id, hour_ts)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_cr_daily_iface_day
+                    ON client_route_daily (interface_id, day)
+                """
+            )
+
+    def _table_columns(self, table_name: str) -> set[str]:
+        rows = self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(row["name"]) for row in rows}
+
+    def _migrate_client_route_tables_to_3d(self) -> None:
+        """Idempotently migrate legacy 2D client_route_* tables to 3D (with interface_id)."""
+        needs_points = "interface_id" not in self._table_columns("client_route_points")
+        needs_hourly = "interface_id" not in self._table_columns("client_route_hourly")
+        needs_daily = "interface_id" not in self._table_columns("client_route_daily")
+
+        if not (needs_points or needs_hourly or needs_daily):
+            return
+
+        started_tx = False
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+
+        try:
+            if needs_points:
+                self._conn.execute(
+                    "ALTER TABLE client_route_points "
+                    "ADD COLUMN interface_id TEXT NOT NULL DEFAULT ''"
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_points_iface_ts
+                        ON client_route_points (interface_id, ts)
+                    """
+                )
+
+            if needs_hourly:
+                self._conn.execute("DROP TABLE IF EXISTS client_route_hourly_v2_old")
+                self._conn.execute(
+                    "ALTER TABLE client_route_hourly RENAME TO client_route_hourly_v2_old"
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE client_route_hourly (
+                        hour_ts INTEGER NOT NULL,
+                        client_id TEXT NOT NULL,
+                        direction_id TEXT NOT NULL,
+                        interface_id TEXT NOT NULL DEFAULT '',
+                        rx_bytes INTEGER NOT NULL DEFAULT 0,
+                        tx_bytes INTEGER NOT NULL DEFAULT 0,
+                        total_bytes INTEGER NOT NULL DEFAULT 0,
+                        max_rx_mbps REAL NOT NULL DEFAULT 0.0,
+                        max_tx_mbps REAL NOT NULL DEFAULT 0.0,
+                        samples_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (hour_ts, client_id, direction_id, interface_id)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO client_route_hourly (
+                        hour_ts, client_id, direction_id, interface_id,
+                        rx_bytes, tx_bytes, total_bytes,
+                        max_rx_mbps, max_tx_mbps, samples_count
+                    )
+                    SELECT
+                        hour_ts, client_id, direction_id, '',
+                        rx_bytes, tx_bytes, total_bytes,
+                        max_rx_mbps, max_tx_mbps, samples_count
+                    FROM client_route_hourly_v2_old
+                    """
+                )
+                self._conn.execute("DROP TABLE client_route_hourly_v2_old")
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_hourly_client_hour
+                        ON client_route_hourly (client_id, hour_ts)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_hourly_iface_hour
+                        ON client_route_hourly (interface_id, hour_ts)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_hourly_hour
+                        ON client_route_hourly (hour_ts)
+                    """
+                )
+
+            if needs_daily:
+                self._conn.execute("DROP TABLE IF EXISTS client_route_daily_v2_old")
+                self._conn.execute(
+                    "ALTER TABLE client_route_daily RENAME TO client_route_daily_v2_old"
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE client_route_daily (
+                        day TEXT NOT NULL,
+                        client_id TEXT NOT NULL,
+                        direction_id TEXT NOT NULL,
+                        interface_id TEXT NOT NULL DEFAULT '',
+                        rx_bytes INTEGER NOT NULL DEFAULT 0,
+                        tx_bytes INTEGER NOT NULL DEFAULT 0,
+                        total_bytes INTEGER NOT NULL DEFAULT 0,
+                        max_rx_mbps REAL NOT NULL DEFAULT 0.0,
+                        max_tx_mbps REAL NOT NULL DEFAULT 0.0,
+                        PRIMARY KEY (day, client_id, direction_id, interface_id)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO client_route_daily (
+                        day, client_id, direction_id, interface_id,
+                        rx_bytes, tx_bytes, total_bytes,
+                        max_rx_mbps, max_tx_mbps
+                    )
+                    SELECT
+                        day, client_id, direction_id, '',
+                        rx_bytes, tx_bytes, total_bytes,
+                        max_rx_mbps, max_tx_mbps
+                    FROM client_route_daily_v2_old
+                    """
+                )
+                self._conn.execute("DROP TABLE client_route_daily_v2_old")
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_daily_client_day
+                        ON client_route_daily (client_id, day)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_daily_iface_day
+                        ON client_route_daily (interface_id, day)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_cr_daily_day
+                        ON client_route_daily (day)
+                    """
+                )
+
+            if started_tx:
+                self._conn.commit()
+        except Exception:
+            if started_tx and self._conn.in_transaction:
+                self._conn.rollback()
+            raise
 
     def _accumulate_daily_traffic(
         self,
@@ -478,6 +649,7 @@ class MetricsDB:
         client_id: str,
         direction_id: str,
         *,
+        interface_id: str = "",
         rx_bytes_delta: int = 0,
         tx_bytes_delta: int = 0,
         rx_mbps: float = 0.0,
@@ -485,6 +657,7 @@ class MetricsDB:
         write_point: bool = True,
     ) -> None:
         ts_int = int(ts)
+        clean_iface = str(interface_id or "").strip()
         rx_delta = max(0, int(rx_bytes_delta))
         tx_delta = max(0, int(tx_bytes_delta))
         rx_rate = max(0.0, float(rx_mbps))
@@ -497,12 +670,21 @@ class MetricsDB:
             self._conn.execute(
                 """
                 INSERT INTO client_route_points (
-                    ts, client_id, direction_id,
+                    ts, client_id, direction_id, interface_id,
                     rx_bytes_delta, tx_bytes_delta, rx_mbps, tx_mbps
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ts_int, client_id, direction_id, rx_delta, tx_delta, rx_rate, tx_rate),
+                (
+                    ts_int,
+                    client_id,
+                    direction_id,
+                    clean_iface,
+                    rx_delta,
+                    tx_delta,
+                    rx_rate,
+                    tx_rate,
+                ),
             )
 
         if rx_delta > 0 or tx_delta > 0:
@@ -514,12 +696,12 @@ class MetricsDB:
             self._conn.execute(
                 """
                 INSERT INTO client_route_hourly (
-                    hour_ts, client_id, direction_id,
+                    hour_ts, client_id, direction_id, interface_id,
                     rx_bytes, tx_bytes, total_bytes,
                     max_rx_mbps, max_tx_mbps, samples_count
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(hour_ts, client_id, direction_id) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(hour_ts, client_id, direction_id, interface_id) DO UPDATE SET
                     rx_bytes = rx_bytes + excluded.rx_bytes,
                     tx_bytes = tx_bytes + excluded.tx_bytes,
                     total_bytes = total_bytes + excluded.total_bytes,
@@ -531,6 +713,7 @@ class MetricsDB:
                     hour_ts,
                     client_id,
                     direction_id,
+                    clean_iface,
                     rx_delta,
                     tx_delta,
                     total_delta,
@@ -543,12 +726,12 @@ class MetricsDB:
             self._conn.execute(
                 """
                 INSERT INTO client_route_daily (
-                    day, client_id, direction_id,
+                    day, client_id, direction_id, interface_id,
                     rx_bytes, tx_bytes, total_bytes,
                     max_rx_mbps, max_tx_mbps
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(day, client_id, direction_id) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, client_id, direction_id, interface_id) DO UPDATE SET
                     rx_bytes = rx_bytes + excluded.rx_bytes,
                     tx_bytes = tx_bytes + excluded.tx_bytes,
                     total_bytes = total_bytes + excluded.total_bytes,
@@ -559,6 +742,7 @@ class MetricsDB:
                     day,
                     client_id,
                     direction_id,
+                    clean_iface,
                     rx_delta,
                     tx_delta,
                     total_delta,
@@ -573,13 +757,14 @@ class MetricsDB:
         client_id: str,
         direction_id: str,
         *,
+        interface_id: str = "",
         rx_bytes_delta: int = 0,
         tx_bytes_delta: int = 0,
         rx_mbps: float = 0.0,
         tx_mbps: float = 0.0,
         write_point: bool = True,
     ) -> None:
-        """Record a sparse (client, direction) sample and roll up hourly/daily aggregates."""
+        """Record a sparse (client, direction, interface) sample and roll up hourly/daily aggregates."""
         rx_delta = max(0, int(rx_bytes_delta))
         tx_delta = max(0, int(tx_bytes_delta))
         rx_rate = max(0.0, float(rx_mbps))
@@ -595,6 +780,7 @@ class MetricsDB:
                 ts,
                 client_id,
                 direction_id,
+                interface_id=interface_id,
                 rx_bytes_delta=rx_delta,
                 tx_bytes_delta=tx_delta,
                 rx_mbps=rx_rate,
@@ -604,13 +790,25 @@ class MetricsDB:
 
     def record_client_route_samples_batch(
         self,
-        samples: Sequence[tuple[int, str, str, int, int, float, float]],
+        samples: Sequence[
+            tuple[int, str, str, int, int, float, float]
+            | tuple[int, str, str, str, int, int, float, float]
+        ],
         *,
         write_point: bool = True,
     ) -> None:
-        """Record a batch of sparse (client, direction) samples in one SQLite transaction."""
-        non_zero: list[tuple[int, str, str, int, int, float, float]] = []
-        for ts, client_id, direction_id, rx_b, tx_b, rx_m, tx_m in samples:
+        """Record a batch of sparse (client, direction[, interface]) samples in one transaction."""
+        non_zero: list[tuple[int, str, str, str, int, int, float, float]] = []
+        for sample in samples:
+            if len(sample) == 7:
+                ts, client_id, direction_id, rx_b, tx_b, rx_m, tx_m = sample
+                iface_id = ""
+            elif len(sample) == 8:
+                ts, client_id, direction_id, iface_id, rx_b, tx_b, rx_m, tx_m = sample
+            else:
+                raise ValueError(
+                    f"Invalid client_route sample tuple length {len(sample)}; expected 7 or 8"
+                )
             rx_delta = max(0, int(rx_b))
             tx_delta = max(0, int(tx_b))
             rx_rate = max(0.0, float(rx_m))
@@ -619,17 +817,38 @@ class MetricsDB:
                 continue
             if not write_point and rx_delta == 0 and tx_delta == 0:
                 continue
-            non_zero.append((int(ts), client_id, direction_id, rx_delta, tx_delta, rx_rate, tx_rate))
+            non_zero.append(
+                (
+                    int(ts),
+                    client_id,
+                    direction_id,
+                    str(iface_id or "").strip(),
+                    rx_delta,
+                    tx_delta,
+                    rx_rate,
+                    tx_rate,
+                )
+            )
 
         if not non_zero:
             return
 
         with self._lock, self._conn:
-            for ts_int, client_id, direction_id, rx_delta, tx_delta, rx_rate, tx_rate in non_zero:
+            for (
+                ts_int,
+                client_id,
+                direction_id,
+                iface_id,
+                rx_delta,
+                tx_delta,
+                rx_rate,
+                tx_rate,
+            ) in non_zero:
                 self._write_client_route_sample_unlocked(
                     ts_int,
                     client_id,
                     direction_id,
+                    interface_id=iface_id,
                     rx_bytes_delta=rx_delta,
                     tx_bytes_delta=tx_delta,
                     rx_mbps=rx_rate,
@@ -1153,34 +1372,20 @@ class MetricsDB:
             for row in rows
         ]
 
-    def get_client_route_history(
-        self,
+    @staticmethod
+    def _resolve_client_route_window(
         *,
-        client_id: str | None = None,
-        client_ids: Sequence[str] | None = None,
-        direction_id: str | None = None,
-        direction_ids: Sequence[str] | None = None,
-        group_by: str = "route",
-        hours: int | None = None,
-        days: int | None = None,
-        granularity: str = "auto",
-        now_ts: int | None = None,
-    ) -> tuple[str, list[dict[str, Any]]]:
-        """Return normalized client x direction traffic history with automatic granularity."""
+        hours: int | None,
+        days: int | None,
+        granularity: str,
+        now_ts: int | None,
+    ) -> tuple[str, int, str]:
+        """Validate granularity and return ``(effective_granularity, since_ts, since_day)``."""
         if granularity not in VALID_CLIENT_ROUTE_GRANULARITIES:
             raise ValueError(
                 f"Invalid granularity {granularity!r}; "
                 f"expected one of {VALID_CLIENT_ROUTE_GRANULARITIES}"
             )
-        if group_by not in VALID_CLIENT_ROUTE_GROUP_BY:
-            raise ValueError(
-                f"Invalid group_by {group_by!r}; "
-                f"expected one of {VALID_CLIENT_ROUTE_GROUP_BY}"
-            )
-
-        filter_clients = _normalize_id_filter(client_id, client_ids)
-        filter_dirs = _normalize_id_filter(direction_id, direction_ids)
-        group_col = "direction_id" if group_by == "route" else "client_id"
 
         now = int(time.time()) if now_ts is None else int(now_ts)
         max_hours = CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24
@@ -1216,6 +1421,47 @@ class MetricsDB:
             since_day = utc_day_from_ts(since_ts)
             effective = "raw" if granularity == "auto" else granularity
 
+        return effective, since_ts, since_day
+
+    def get_client_route_history(
+        self,
+        *,
+        client_id: str | None = None,
+        client_ids: Sequence[str] | None = None,
+        direction_id: str | None = None,
+        direction_ids: Sequence[str] | None = None,
+        interface_id: str | None = None,
+        interface_ids: Sequence[str] | None = None,
+        exclude_empty_interface: bool = False,
+        group_by: str = "route",
+        hours: int | None = None,
+        days: int | None = None,
+        granularity: str = "auto",
+        now_ts: int | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Return normalized client x direction x interface traffic history with automatic granularity."""
+        effective, since_ts, since_day = self._resolve_client_route_window(
+            hours=hours,
+            days=days,
+            granularity=granularity,
+            now_ts=now_ts,
+        )
+        if group_by not in VALID_CLIENT_ROUTE_GROUP_BY:
+            raise ValueError(
+                f"Invalid group_by {group_by!r}; "
+                f"expected one of {VALID_CLIENT_ROUTE_GROUP_BY}"
+            )
+
+        filter_clients = _normalize_id_filter(client_id, client_ids)
+        filter_dirs = _normalize_id_filter(direction_id, direction_ids)
+        filter_ifaces = _normalize_id_filter(interface_id, interface_ids)
+        if group_by == "route":
+            group_col = "direction_id"
+        elif group_by == "client":
+            group_col = "client_id"
+        else:
+            group_col = "interface_id"
+
         items: list[dict[str, Any]] = []
 
         if effective == "raw":
@@ -1223,6 +1469,9 @@ class MetricsDB:
             params: list[Any] = [since_ts]
             _append_id_filter_clause(clauses, params, "client_id", filter_clients)
             _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
 
             with self._lock:
                 rows = self._conn.execute(
@@ -1271,6 +1520,9 @@ class MetricsDB:
             params = [since_hour]
             _append_id_filter_clause(clauses, params, "client_id", filter_clients)
             _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
 
             with self._lock:
                 rows = self._conn.execute(
@@ -1320,6 +1572,9 @@ class MetricsDB:
             params = [since_day]
             _append_id_filter_clause(clauses, params, "client_id", filter_clients)
             _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
 
             with self._lock:
                 rows = self._conn.execute(
@@ -1363,5 +1618,250 @@ class MetricsDB:
                     "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
                 }
                 items.append(entry)
+
+        return effective, items
+
+    def get_client_route_interface_totals(
+        self,
+        *,
+        client_ids: Sequence[str] | None = None,
+        direction_ids: Sequence[str] | None = None,
+        interface_ids: Sequence[str] | None = None,
+        days: int = 30,
+        exclude_empty_interface: bool = False,
+        now_ts: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return summed direction x interface traffic totals from ``client_route_daily``."""
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
+        since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
+
+        filter_clients = _normalize_id_filter(None, client_ids)
+        filter_dirs = _normalize_id_filter(None, direction_ids)
+        filter_ifaces = _normalize_id_filter(None, interface_ids)
+
+        clauses = ["day >= ?"]
+        params: list[Any] = [since_day]
+        _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+        _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+        _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+        if exclude_empty_interface:
+            clauses.append("interface_id != ''")
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    direction_id,
+                    interface_id,
+                    COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                    COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                    COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                    COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
+                    COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
+                FROM client_route_daily
+                WHERE {' AND '.join(clauses)}
+                GROUP BY direction_id, interface_id
+                ORDER BY direction_id ASC, interface_id ASC
+                """,
+                params,
+            ).fetchall()
+
+        return [
+            {
+                "direction_id": str(row["direction_id"]),
+                "interface_id": str(row["interface_id"]),
+                "rx_bytes": int(row["rx_bytes"]),
+                "tx_bytes": int(row["tx_bytes"]),
+                "total_bytes": int(row["total_bytes"]),
+                "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
+                "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
+            }
+            for row in rows
+        ]
+
+    def get_direction_interface_history(
+        self,
+        *,
+        client_ids: Sequence[str] | None = None,
+        direction_ids: Sequence[str] | None = None,
+        interface_ids: Sequence[str] | None = None,
+        hours: int | None = None,
+        days: int | None = None,
+        granularity: str = "auto",
+        exclude_empty_interface: bool = True,
+        now_ts: int | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Return traffic history grouped by ``(time_bucket, direction_id, interface_id)``."""
+        effective, since_ts, since_day = self._resolve_client_route_window(
+            hours=hours,
+            days=days,
+            granularity=granularity,
+            now_ts=now_ts,
+        )
+
+        filter_clients = _normalize_id_filter(None, client_ids)
+        filter_dirs = _normalize_id_filter(None, direction_ids)
+        filter_ifaces = _normalize_id_filter(None, interface_ids)
+
+        items: list[dict[str, Any]] = []
+
+        if effective == "raw":
+            clauses = ["ts >= ?"]
+            params: list[Any] = [since_ts]
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
+
+            with self._lock:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        ts,
+                        direction_id,
+                        interface_id,
+                        COALESCE(SUM(rx_bytes_delta), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes_delta), 0) AS tx_bytes,
+                        COALESCE(SUM(rx_mbps), 0.0) AS rx_mbps,
+                        COALESCE(SUM(tx_mbps), 0.0) AS tx_mbps
+                    FROM client_route_points
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY ts, direction_id, interface_id
+                    ORDER BY ts ASC, direction_id ASC, interface_id ASC
+                    """,
+                    params,
+                ).fetchall()
+
+            for row in rows:
+                ts_val = int(row["ts"])
+                rx_bytes = int(row["rx_bytes"])
+                tx_bytes = int(row["tx_bytes"])
+                rx_mbps = round(float(row["rx_mbps"]), 4)
+                tx_mbps = round(float(row["tx_mbps"]), 4)
+                items.append(
+                    {
+                        "ts": ts_val,
+                        "day": utc_day_from_ts(ts_val),
+                        "direction_id": str(row["direction_id"]),
+                        "interface_id": str(row["interface_id"]),
+                        "rx_bytes": rx_bytes,
+                        "tx_bytes": tx_bytes,
+                        "total_bytes": rx_bytes + tx_bytes,
+                        "rx_mbps": rx_mbps,
+                        "tx_mbps": tx_mbps,
+                        "total_mbps": round(rx_mbps + tx_mbps, 4),
+                        "max_rx_mbps": rx_mbps,
+                        "max_tx_mbps": tx_mbps,
+                    }
+                )
+
+        elif effective == "hourly":
+            since_hour = utc_hour_ts(since_ts)
+            clauses = ["hour_ts >= ?"]
+            params = [since_hour]
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
+
+            with self._lock:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        hour_ts AS ts,
+                        direction_id,
+                        interface_id,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(SUM(max_rx_mbps), 0.0) AS max_rx_mbps,
+                        COALESCE(SUM(max_tx_mbps), 0.0) AS max_tx_mbps
+                    FROM client_route_hourly
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY hour_ts, direction_id, interface_id
+                    ORDER BY hour_ts ASC, direction_id ASC, interface_id ASC
+                    """,
+                    params,
+                ).fetchall()
+
+            for row in rows:
+                ts_val = int(row["ts"])
+                rx_bytes = int(row["rx_bytes"])
+                tx_bytes = int(row["tx_bytes"])
+                total_bytes = int(row["total_bytes"])
+                rx_mbps = bytes_delta_to_mbps(rx_bytes, 3600.0)
+                tx_mbps = bytes_delta_to_mbps(tx_bytes, 3600.0)
+                items.append(
+                    {
+                        "ts": ts_val,
+                        "day": utc_day_from_ts(ts_val),
+                        "direction_id": str(row["direction_id"]),
+                        "interface_id": str(row["interface_id"]),
+                        "rx_bytes": rx_bytes,
+                        "tx_bytes": tx_bytes,
+                        "total_bytes": total_bytes,
+                        "rx_mbps": rx_mbps,
+                        "tx_mbps": tx_mbps,
+                        "total_mbps": round(rx_mbps + tx_mbps, 4),
+                        "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
+                        "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
+                    }
+                )
+
+        else:  # daily
+            clauses = ["day >= ?"]
+            params = [since_day]
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
+
+            with self._lock:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        day,
+                        direction_id,
+                        interface_id,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(SUM(max_rx_mbps), 0.0) AS max_rx_mbps,
+                        COALESCE(SUM(max_tx_mbps), 0.0) AS max_tx_mbps
+                    FROM client_route_daily
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY day, direction_id, interface_id
+                    ORDER BY day ASC, direction_id ASC, interface_id ASC
+                    """,
+                    params,
+                ).fetchall()
+
+            for row in rows:
+                day_str = str(row["day"])
+                rx_bytes = int(row["rx_bytes"])
+                tx_bytes = int(row["tx_bytes"])
+                total_bytes = int(row["total_bytes"])
+                rx_mbps = bytes_delta_to_mbps(rx_bytes, 86400.0)
+                tx_mbps = bytes_delta_to_mbps(tx_bytes, 86400.0)
+                items.append(
+                    {
+                        "ts": _utc_day_to_ts(day_str),
+                        "day": day_str,
+                        "direction_id": str(row["direction_id"]),
+                        "interface_id": str(row["interface_id"]),
+                        "rx_bytes": rx_bytes,
+                        "tx_bytes": tx_bytes,
+                        "total_bytes": total_bytes,
+                        "rx_mbps": rx_mbps,
+                        "tx_mbps": tx_mbps,
+                        "total_mbps": round(rx_mbps + tx_mbps, 4),
+                        "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
+                        "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
+                    }
+                )
 
         return effective, items

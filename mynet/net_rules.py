@@ -13,6 +13,7 @@ from typing import Any
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
     CLIENT_OTHER_ID,
+    CONNMARK_FULL_MASK,
     CONNMARK_HIGH_MASK,
     CONNMARK_LOW_MASK,
     DEFAULT_AMNEZIA_GATEWAY_IP,
@@ -98,7 +99,7 @@ _BUILTIN_IPTABLES_CHAINS: frozenset[str] = frozenset(
 _IPTABLES_TABLES: tuple[str, ...] = ("mangle", "filter", "nat")
 _HIGH_MASK_HEX: str = f"0x{CONNMARK_HIGH_MASK:08x}"
 _LOW_MASK_HEX: str = f"0x{CONNMARK_LOW_MASK:08x}"
-_FULL_MASK_HEX: str = "0xffffffff"
+_FULL_MASK_HEX: str = f"0x{CONNMARK_FULL_MASK:08x}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,18 +138,29 @@ class ClientRouteCounter:
 
 
 class StatsSnapshot(dict[str, TrafficCounter]):
-    """Per-direction total counters carrying per-(client, direction) RX/TX matrix."""
+    """Per-direction total counters carrying 2D `(client, direction)` and 3D `(client, direction, interface)` RX/TX matrices."""
 
     def __init__(
         self,
         directions: Mapping[str, TrafficCounter] | None = None,
         *,
         client_routes: Mapping[tuple[str, str], ClientRouteCounter] | None = None,
+        client_route_interfaces: Mapping[tuple[str, str, str], ClientRouteCounter] | None = None,
     ) -> None:
         super().__init__(directions or {})
         self.client_routes: dict[tuple[str, str], ClientRouteCounter] = (
             dict(client_routes) if client_routes is not None else {}
         )
+        if client_route_interfaces is not None:
+            self.client_route_interfaces: dict[tuple[str, str, str], ClientRouteCounter] = dict(
+                client_route_interfaces
+            )
+        elif client_routes is not None:
+            self.client_route_interfaces = {
+                (cid, did, ""): cr for (cid, did), cr in client_routes.items()
+            }
+        else:
+            self.client_route_interfaces = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +177,7 @@ class NetworkPlan:
     custom_chains: dict[str, list[str]]
     warnings: tuple[str, ...]
     client_stats_map: dict[str, str] = field(default_factory=dict)
+    interface_stats_map: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,6 +508,7 @@ def parse_mynet_mangle_stats_output(
     raw_output: str,
     direction_marks: Mapping[str, int],
     client_stats_map: Mapping[str, str] | None = None,
+    interface_stats_map: Mapping[str, str] | None = None,
 ) -> StatsSnapshot:
     """Parse full `iptables -w 5 -t mangle -L -vnx` output into a `StatsSnapshot`."""
     mark_to_direction: dict[int, str] = {}
@@ -511,7 +525,32 @@ def parse_mynet_mangle_stats_output(
             if idx_str and cid_str:
                 normalized_client_map[idx_str] = cid_str
 
-    client_routes: dict[tuple[str, str], ClientRouteCounter] = {}
+    mark_to_iface: dict[int, str] = {}
+    if interface_stats_map is not None:
+        for raw_mark, raw_iface_id in interface_stats_map.items():
+            if not isinstance(raw_iface_id, str):
+                continue
+            iface_id_clean = raw_iface_id.strip()
+            if not iface_id_clean or isinstance(raw_mark, bool):
+                continue
+            parsed_mark: int | None = None
+            if isinstance(raw_mark, int):
+                parsed_mark = raw_mark
+            elif isinstance(raw_mark, str):
+                token = raw_mark.strip().lower()
+                if not token:
+                    continue
+                try:
+                    parsed_mark = int(token, 16) if token.startswith("0x") else int(token, 10)
+                except ValueError:
+                    continue
+            if parsed_mark is None:
+                continue
+            low_mark = parsed_mark & CONNMARK_LOW_MASK
+            if low_mark != 0:
+                mark_to_iface[low_mark] = iface_id_clean
+
+    client_route_interfaces: dict[tuple[str, str, str], ClientRouteCounter] = {}
     flat_stats_lines: list[str] = []
     found_tree_chains = False
 
@@ -563,23 +602,31 @@ def parse_mynet_mangle_stats_output(
 
         mark_val = int(cm_match.group(1), 16)
         mask_val = int(cm_match.group(2), 16)
-        if mask_val != CONNMARK_HIGH_MASK:
+        if mask_val == CONNMARK_FULL_MASK:
+            high_mark = mark_val & CONNMARK_HIGH_MASK
+            low_mark = mark_val & CONNMARK_LOW_MASK
+            direction_id = mark_to_direction.get(high_mark, f"mark_0x{high_mark:08x}")
+            interface_id = "" if low_mark in (0, DROP_MARK) else mark_to_iface.get(low_mark, "")
+        elif mask_val == CONNMARK_HIGH_MASK:
+            high_mark = mark_val & CONNMARK_HIGH_MASK
+            direction_id = mark_to_direction.get(high_mark, f"mark_0x{high_mark:08x}")
+            interface_id = ""
+        else:
             continue
 
         packets = int(cnt_match.group(1))
         byte_count = int(cnt_match.group(2))
-        direction_id = mark_to_direction.get(mark_val, f"mark_0x{mark_val:08x}")
         client_id, flow_dir = current_target
-        key = (client_id, direction_id)
-        prev = client_routes.get(key)
+        key_3d = (client_id, direction_id, interface_id)
+        prev = client_route_interfaces.get(key_3d)
         if flow_dir == "rx":
             if prev is None:
-                client_routes[key] = ClientRouteCounter(
+                client_route_interfaces[key_3d] = ClientRouteCounter(
                     rx_packets=packets,
                     rx_bytes=byte_count,
                 )
             else:
-                client_routes[key] = ClientRouteCounter(
+                client_route_interfaces[key_3d] = ClientRouteCounter(
                     rx_packets=prev.rx_packets + packets,
                     rx_bytes=prev.rx_bytes + byte_count,
                     tx_packets=prev.tx_packets,
@@ -587,12 +634,12 @@ def parse_mynet_mangle_stats_output(
                 )
         else:
             if prev is None:
-                client_routes[key] = ClientRouteCounter(
+                client_route_interfaces[key_3d] = ClientRouteCounter(
                     tx_packets=packets,
                     tx_bytes=byte_count,
                 )
             else:
-                client_routes[key] = ClientRouteCounter(
+                client_route_interfaces[key_3d] = ClientRouteCounter(
                     rx_packets=prev.rx_packets,
                     rx_bytes=prev.rx_bytes,
                     tx_packets=prev.tx_packets + packets,
@@ -605,8 +652,22 @@ def parse_mynet_mangle_stats_output(
                 "\n".join(flat_stats_lines),
                 direction_marks,
             )
-            return StatsSnapshot(flat_directions, client_routes={})
+            return StatsSnapshot(flat_directions, client_routes={}, client_route_interfaces={})
         return StatsSnapshot()
+
+    client_routes: dict[tuple[str, str], ClientRouteCounter] = {}
+    for (client_id, direction_id, _interface_id), cri in client_route_interfaces.items():
+        key_2d = (client_id, direction_id)
+        prev_2d = client_routes.get(key_2d)
+        if prev_2d is None:
+            client_routes[key_2d] = cri
+        else:
+            client_routes[key_2d] = ClientRouteCounter(
+                rx_packets=prev_2d.rx_packets + cri.rx_packets,
+                rx_bytes=prev_2d.rx_bytes + cri.rx_bytes,
+                tx_packets=prev_2d.tx_packets + cri.tx_packets,
+                tx_bytes=prev_2d.tx_bytes + cri.tx_bytes,
+            )
 
     directions: dict[str, TrafficCounter] = {}
     for (_client_id, direction_id), cr in client_routes.items():
@@ -622,7 +683,11 @@ def parse_mynet_mangle_stats_output(
                 bytes=prev_dir.bytes + cr.total_bytes,
             )
 
-    return StatsSnapshot(directions, client_routes=client_routes)
+    return StatsSnapshot(
+        directions,
+        client_routes=client_routes,
+        client_route_interfaces=client_route_interfaces,
+    )
 
 
 def _extract_ipv4_host(raw: Any) -> str | None:
@@ -946,7 +1011,8 @@ def build_network_plan(
     table_chain_rules: list[list[str]] = []
     route_action_rules: list[list[str]] = []
     route_match_helper_rules: list[list[str]] = []
-    active_route_entries: list[tuple[int, frozenset[str]]] = []
+    # (dir_mark, route_client_ids, is_table_action, tunnel_fwmarks)
+    active_route_entries: list[tuple[int, frozenset[str], bool, tuple[int, ...]]] = []
     route_chain_counter = 0
 
     for route in enabled_routes:
@@ -1003,7 +1069,7 @@ def build_network_plan(
         mangle_chains.append(route_chain)
 
         dir_mark = direction_marks[route_id]
-        active_route_entries.append((dir_mark, frozenset(client_ids)))
+        tunnel_fwmarks: tuple[int, ...] = ()
         route_action_rules.append(
             [
                 "-A",
@@ -1041,18 +1107,25 @@ def build_network_plan(
             table_id = str(route.get("table_id") or "").strip()
             table_obj = tables_by_id.get(table_id)
             routable_members: list[_ResolvedInterface] = []
+            table_fwmarks: list[int] = []
             if table_obj is not None:
                 raw_member_ids = table_obj.get("interface_ids")
                 if isinstance(raw_member_ids, Sequence) and not isinstance(raw_member_ids, (str, bytes)):
                     seen_member_ids: set[str] = set()
+                    seen_fwmarks: set[int] = set()
                     for member_id_raw in raw_member_ids:
                         member_id = str(member_id_raw).strip()
                         if not member_id or member_id in seen_member_ids:
                             continue
                         seen_member_ids.add(member_id)
                         iface_obj = iface_by_id.get(member_id)
-                        if iface_obj is not None and iface_obj.is_routable:
-                            routable_members.append(iface_obj)
+                        if iface_obj is not None:
+                            if iface_obj.fwmark not in seen_fwmarks:
+                                seen_fwmarks.add(iface_obj.fwmark)
+                                table_fwmarks.append(iface_obj.fwmark)
+                            if iface_obj.is_routable:
+                                routable_members.append(iface_obj)
+            tunnel_fwmarks = tuple(table_fwmarks)
 
             if not routable_members:
                 warnings.append(
@@ -1133,6 +1206,10 @@ def build_network_plan(
                         ]
                     )
                 route_action_rules.append(["-A", route_chain, "-j", tbl_chain])
+
+        active_route_entries.append(
+            (dir_mark, frozenset(client_ids), action == "table", tunnel_fwmarks)
+        )
 
         # Wire route matching into MYNET_CLASSIFY (first match wins)
         if live_client_ips is None and not ipset_ids:
@@ -1307,18 +1384,50 @@ def build_network_plan(
     )
 
     # Level 2: per-client route counters (applicable routes + direct + local), each ending in -j RETURN
-    for idx_val, cid, _client_ip in indexed_active_clients:
-        applicable_marks = [
-            mark
-            for mark, route_cids in active_route_entries
-            if not route_cids or cid in route_cids
-        ]
-        applicable_marks.extend((DIR_DIRECT_MARK, DIR_LOCAL_MARK))
-        for chain_name in (
-            f"{IPTABLES_STATS_CLIENT_OUT_PREFIX}{idx_val}",
-            f"{IPTABLES_STATS_CLIENT_IN_PREFIX}{idx_val}",
-        ):
-            for mark in applicable_marks:
+    def _append_stats_counter_rules(
+        chain_name: str,
+        entries: Sequence[tuple[int, bool, tuple[int, ...]]],
+    ) -> None:
+        for mark, is_table_action, route_tunnel_fwmarks in entries:
+            if is_table_action:
+                for fwmark in route_tunnel_fwmarks:
+                    mangle_rules.append(
+                        [
+                            "-A",
+                            chain_name,
+                            "-m",
+                            "connmark",
+                            "--mark",
+                            f"0x{(mark | fwmark):08x}/{_FULL_MASK_HEX}",
+                            "-j",
+                            "RETURN",
+                        ]
+                    )
+                mangle_rules.append(
+                    [
+                        "-A",
+                        chain_name,
+                        "-m",
+                        "connmark",
+                        "--mark",
+                        f"0x{(mark | DROP_MARK):08x}/{_FULL_MASK_HEX}",
+                        "-j",
+                        "RETURN",
+                    ]
+                )
+                mangle_rules.append(
+                    [
+                        "-A",
+                        chain_name,
+                        "-m",
+                        "connmark",
+                        "--mark",
+                        f"0x{mark:08x}/{_HIGH_MASK_HEX}",
+                        "-j",
+                        "RETURN",
+                    ]
+                )
+            else:
                 mangle_rules.append(
                     [
                         "-A",
@@ -1332,24 +1441,31 @@ def build_network_plan(
                     ]
                 )
 
-    other_marks = [
-        mark for mark, route_cids in active_route_entries if not route_cids
+    for idx_val, cid, _client_ip in indexed_active_clients:
+        applicable_entries: list[tuple[int, bool, tuple[int, ...]]] = [
+            (mark, is_table_action, route_tunnel_fwmarks)
+            for mark, route_cids, is_table_action, route_tunnel_fwmarks in active_route_entries
+            if not route_cids or cid in route_cids
+        ]
+        applicable_entries.extend(
+            ((DIR_DIRECT_MARK, False, ()), (DIR_LOCAL_MARK, False, ()))
+        )
+        for chain_name in (
+            f"{IPTABLES_STATS_CLIENT_OUT_PREFIX}{idx_val}",
+            f"{IPTABLES_STATS_CLIENT_IN_PREFIX}{idx_val}",
+        ):
+            _append_stats_counter_rules(chain_name, applicable_entries)
+
+    other_entries: list[tuple[int, bool, tuple[int, ...]]] = [
+        (mark, is_table_action, route_tunnel_fwmarks)
+        for mark, route_cids, is_table_action, route_tunnel_fwmarks in active_route_entries
+        if not route_cids
     ]
-    other_marks.extend((DIR_DIRECT_MARK, DIR_LOCAL_MARK))
+    other_entries.extend(
+        ((DIR_DIRECT_MARK, False, ()), (DIR_LOCAL_MARK, False, ()))
+    )
     for chain_name in (IPTABLES_STATS_OTHER_OUT_CHAIN, IPTABLES_STATS_OTHER_IN_CHAIN):
-        for mark in other_marks:
-            mangle_rules.append(
-                [
-                    "-A",
-                    chain_name,
-                    "-m",
-                    "connmark",
-                    "--mark",
-                    f"0x{mark:08x}/{_HIGH_MASK_HEX}",
-                    "-j",
-                    "RETURN",
-                ]
-            )
+        _append_stats_counter_rules(chain_name, other_entries)
 
     # 4.6 MYNET_MANGLE_FORWARD, MYNET_MANGLE_INPUT, MYNET_MANGLE_OUTPUT
     mangle_rules.extend(
@@ -1599,6 +1715,10 @@ def build_network_plan(
         ]
     )
 
+    interface_stats_map: dict[str, str] = {
+        f"0x{iface.fwmark:04x}": iface.id for iface in resolved_ifaces if iface.id
+    }
+
     return NetworkPlan(
         base_priority=base_priority,
         direction_marks=direction_marks,
@@ -1614,6 +1734,7 @@ def build_network_plan(
         },
         warnings=tuple(warnings),
         client_stats_map=client_stats_map,
+        interface_stats_map=interface_stats_map,
     )
 
 
@@ -1647,6 +1768,7 @@ class NetRulesExecutor:
         direction_marks: Mapping[str, int],
         *,
         client_stats_map: Mapping[str, str] | None = None,
+        interface_stats_map: Mapping[str, str] | None = None,
     ) -> StatsSnapshot:
         """Read all `mangle` counters in a single call without resetting them."""
         res = self._docker.exec_in_container(
@@ -1660,6 +1782,7 @@ class NetRulesExecutor:
             res.stdout,
             direction_marks,
             client_stats_map=client_stats_map,
+            interface_stats_map=interface_stats_map,
         )
 
     def list_ip_rules(
@@ -1787,6 +1910,7 @@ class NetRulesExecutor:
         *,
         previous_direction_marks: Mapping[str, int] | None = None,
         previous_client_stats_map: Mapping[str, str] | None = None,
+        previous_interface_stats_map: Mapping[str, str] | None = None,
         previous_base_priority: int | None = None,
         amnezia_subnet: str | None = None,
         on_before_iptables_flush: Callable[[StatsSnapshot], None] | None = None,
@@ -1794,10 +1918,15 @@ class NetRulesExecutor:
         """Snapshot stats, clean old MyNet objects, and idempotently apply `NetworkPlan`."""
         marks_for_snapshot = previous_direction_marks or plan.direction_marks
         clients_for_snapshot = previous_client_stats_map or plan.client_stats_map
+        ifaces_for_snapshot = {
+            **plan.interface_stats_map,
+            **(previous_interface_stats_map or {}),
+        }
         pre_flush_stats = self.snapshot_stats(
             container_name,
             marks_for_snapshot,
             client_stats_map=clients_for_snapshot,
+            interface_stats_map=ifaces_for_snapshot,
         )
 
         if on_before_iptables_flush is not None:

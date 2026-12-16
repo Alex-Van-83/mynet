@@ -36,6 +36,8 @@ from mynet.net_rules import (
     StatsSnapshot,
     TrafficCounter,
     allocate_direction_marks,
+    parse_mynet_iface_index,
+    tunnel_fwmark,
 )
 from mynet.store import SettingsStore
 
@@ -109,25 +111,29 @@ class FakeApplyEngine:
         *,
         direction_marks: dict[str, int] | None = None,
         client_stats_map: dict[str, str] | None = None,
+        interface_stats_map: dict[str, str] | None = None,
         fail_apply: bool = False,
         pre_flush_counters_fn: Any = None,
     ) -> None:
         self.lock = threading.RLock()
         self.direction_marks = dict(direction_marks) if direction_marks else {}
         self.client_stats_map = dict(client_stats_map) if client_stats_map else {}
+        self.interface_stats_map = dict(interface_stats_map) if interface_stats_map else {}
         self.fail_apply = fail_apply
         self.pre_flush_counters_fn = pre_flush_counters_fn
         self.calls: list[dict[str, Any]] = []
         self.full_apply_calls: list[dict[str, Any]] = []
 
     def get_last_apply_result(self) -> dict[str, Any] | None:
-        if not self.direction_marks and not self.client_stats_map:
+        if not self.direction_marks and not self.client_stats_map and not self.interface_stats_map:
             return None
         result: dict[str, Any] = {}
         if self.direction_marks:
             result["direction_marks"] = dict(self.direction_marks)
         if self.client_stats_map:
             result["client_stats_map"] = dict(self.client_stats_map)
+        if self.interface_stats_map:
+            result["interface_stats_map"] = dict(self.interface_stats_map)
         return result
 
     def apply(
@@ -225,6 +231,51 @@ def _make_mangle_tree_stats_output(
             lines.append(
                 f"{pkts:>8d} {byte_count:>10d} RETURN     all  --  *      *       0.0.0.0/0            "
                 f"0.0.0.0/0            connmark match  0x{mark:08x}/0xffff0000"
+            )
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _make_mangle_3d_stats_output(
+    direction_marks: dict[str, int],
+    client_stats_map: dict[str, str],
+    iface_fwmarks: dict[str, int],
+    cri_counters: dict[tuple[str, str, str], tuple[int, int, int, int]],
+) -> str:
+    """Build 32-bit MYNET_SCI_*/MYNET_SCO_* iptables -t mangle -L -vnx output.
+
+    Each value in ``cri_counters`` is ``(rx_pkts, rx_bytes, tx_pkts, tx_bytes)``.
+    """
+    cid_to_idx = {cid: idx for idx, cid in client_stats_map.items()}
+    chains: dict[str, list[tuple[str, str, int, int]]] = {}
+    for (cid, did, iface_id), (rx_p, rx_b, tx_p, tx_b) in cri_counters.items():
+        if cid == CLIENT_OTHER_ID:
+            in_chain = "MYNET_SCI_OTHER"
+            out_chain = "MYNET_SCO_OTHER"
+        else:
+            idx = cid_to_idx[cid]
+            in_chain = f"MYNET_SCI_{idx}"
+            out_chain = f"MYNET_SCO_{idx}"
+        chains.setdefault(in_chain, []).append((did, iface_id, rx_p, rx_b))
+        chains.setdefault(out_chain, []).append((did, iface_id, tx_p, tx_b))
+
+    lines: list[str] = []
+    for chain_name in sorted(chains):
+        lines.append(f"Chain {chain_name} (1 references)")
+        lines.append(
+            "    pkts      bytes target     prot opt in     out     source               destination"
+        )
+        for did, iface_id, pkts, byte_count in chains[chain_name]:
+            dir_mark = direction_marks[did]
+            if iface_id:
+                full_mark = dir_mark | iface_fwmarks[iface_id]
+                mask_str = "0xffffffff"
+            else:
+                full_mark = dir_mark
+                mask_str = "0xffff0000"
+            lines.append(
+                f"{pkts:>8d} {byte_count:>10d} RETURN     all  --  *      *       0.0.0.0/0            "
+                f"0.0.0.0/0            connmark match  0x{full_mark:08x}/{mask_str}"
             )
         lines.append("")
     return "\n".join(lines) + "\n"
@@ -1488,6 +1539,461 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         self.assertFalse(sync_called)
         self.assertEqual(len(self.apply_engine.calls), 0)
         self.assertEqual(updated_settings, settings)
+
+    def test_3d_client_route_interface_collection_and_2d_snapshot_match(self) -> None:
+        # Configure 2 enabled tunnels in tbl_main, 2 routes (route_main, route_ai), 2 clients
+        self.store.toggle_interface("if_us_2", True)
+        self.store.update_table(
+            "tbl_main",
+            name="Европа",
+            interface_ids=["if_eu_1", "if_us_2"],
+        )
+        route_ai, _ = self.store.create_route(
+            name="AI",
+            priority=20.0,
+            enabled=True,
+            client_ids=[],
+            ipset_ids=[],
+            action="table",
+            table_id="tbl_main",
+        )
+        self.direction_marks = allocate_direction_marks(
+            self.store.get_snapshot()["routes"],
+            existing_map=self.direction_marks,
+        )
+        self.apply_engine.direction_marks = dict(self.direction_marks)
+        self.apply_engine.client_stats_map = {"0": "cli_phone", "1": "cli_laptop"}
+        iface_fwmarks = {
+            "if_eu_1": tunnel_fwmark(parse_mynet_iface_index("mynet0")),
+            "if_us_2": tunnel_fwmark(parse_mynet_iface_index("mynet1")),
+        }
+
+        # Verify _get_existing_interface_stats_map merges settings + last_apply_result
+        self.apply_engine.interface_stats_map = {"0x0109": "if_deleted_old"}
+        iface_map = self.monitor._get_existing_interface_stats_map()
+        self.assertEqual(iface_map[f"0x{iface_fwmarks['if_eu_1']:04x}"], "if_eu_1")
+        self.assertEqual(iface_map[f"0x{iface_fwmarks['if_us_2']:04x}"], "if_us_2")
+        self.assertEqual(iface_map["0x0109"], "if_deleted_old")
+
+        # Tick 1: baseline 3D counters
+        self.mock_mangle_stdout = _make_mangle_3d_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            iface_fwmarks,
+            {
+                ("cli_phone", "route_main", "if_eu_1"): (10, 10_000, 5, 2_000),
+                ("cli_phone", "route_main", "if_us_2"): (8, 8_000, 4, 1_000),
+                ("cli_phone", route_ai["id"], "if_eu_1"): (2, 2_000, 1, 500),
+                ("cli_laptop", "route_main", "if_us_2"): (6, 6_000, 3, 1_500),
+                ("cli_phone", "direct", ""): (1, 1_000, 1, 500),
+            },
+        )
+        self.monitor.run_once()
+        self.assertEqual(
+            self.db.get_client_route_interface_totals(now_ts=int(self.clock.now)),
+            [],
+        )
+
+        # Tick 2 (+15s): traffic across both tunnels, both clients, both routes
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_mangle_stdout = _make_mangle_3d_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            iface_fwmarks,
+            {
+                ("cli_phone", "route_main", "if_eu_1"): (40, 40_000, 15, 12_000),  # +30k RX, +10k TX
+                ("cli_phone", "route_main", "if_us_2"): (28, 28_000, 9, 6_000),    # +20k RX, +5k TX
+                ("cli_phone", route_ai["id"], "if_eu_1"): (12, 17_000, 6, 4_500),  # +15k RX, +4k TX
+                ("cli_laptop", "route_main", "if_us_2"): (16, 18_000, 8, 5_500),   # +12k RX, +4k TX
+                ("cli_phone", "direct", ""): (5, 6_000, 3, 2_500),                 # +5k RX, +2k TX
+            },
+        )
+        self.monitor.run_once()
+
+        # Verify 3D totals in MetricsDB
+        totals_3d = {
+            (row["direction_id"], row["interface_id"]): row
+            for row in self.db.get_client_route_interface_totals(
+                exclude_empty_interface=True,
+                now_ts=int(self.clock.now),
+            )
+        }
+        self.assertEqual(totals_3d[("route_main", "if_eu_1")]["rx_bytes"], 30_000)
+        self.assertEqual(totals_3d[("route_main", "if_eu_1")]["tx_bytes"], 10_000)
+        self.assertEqual(totals_3d[("route_main", "if_us_2")]["rx_bytes"], 32_000)  # 20k + 12k
+        self.assertEqual(totals_3d[("route_main", "if_us_2")]["tx_bytes"], 9_000)   # 5k + 4k
+        self.assertEqual(totals_3d[(route_ai["id"], "if_eu_1")]["rx_bytes"], 15_000)
+        self.assertEqual(totals_3d[(route_ai["id"], "if_eu_1")]["tx_bytes"], 4_000)
+
+        # Verify 2D get_client_routes_snapshot aggregates across both interfaces accurately
+        phone_2d = {
+            item["direction_id"]: item
+            for item in self.monitor.get_client_routes_snapshot(client_id="cli_phone", days=30)
+        }
+        self.assertEqual(phone_2d["route_main"]["rx_bytes"], 50_000)
+        self.assertEqual(phone_2d["route_main"]["tx_bytes"], 15_000)
+        self.assertEqual(phone_2d["route_main"]["total_bytes"], 65_000)
+        expected_rx_mbps = round(
+            bytes_delta_to_mbps(30_000, 15.0) + bytes_delta_to_mbps(20_000, 15.0),
+            4,
+        )
+        expected_tx_mbps = round(
+            bytes_delta_to_mbps(10_000, 15.0) + bytes_delta_to_mbps(5_000, 15.0),
+            4,
+        )
+        self.assertEqual(phone_2d["route_main"]["rx_mbps"], expected_rx_mbps)
+        self.assertEqual(phone_2d["route_main"]["tx_mbps"], expected_tx_mbps)
+        self.assertEqual(phone_2d["direct"]["rx_bytes"], 5_000)
+        self.assertEqual(phone_2d["direct"]["tx_bytes"], 2_000)
+
+    def test_pre_flush_3d_stats_no_doubling_and_preserves_interface_attribution(self) -> None:
+        self.store.toggle_interface("if_us_2", True)
+        self.store.update_table(
+            "tbl_main",
+            name="Основной пул",
+            interface_ids=["if_eu_1", "if_us_2"],
+        )
+        self.apply_engine.client_stats_map = {"0": "cli_phone"}
+        iface_fwmarks = {
+            "if_eu_1": tunnel_fwmark(parse_mynet_iface_index("mynet0")),
+            "if_us_2": tunnel_fwmark(parse_mynet_iface_index("mynet1")),
+        }
+
+        # Tick 1: baseline
+        self.mock_mangle_stdout = _make_mangle_3d_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            iface_fwmarks,
+            {
+                ("cli_phone", "route_main", "if_eu_1"): (10, 10_000, 5, 4_000),
+                ("cli_phone", "route_main", "if_us_2"): (5, 5_000, 2, 2_000),
+            },
+        )
+        self.monitor.run_once()
+
+        # Pre-flush at t+5s with BOTH client_routes (2D) and client_route_interfaces (3D) populated
+        self.clock.advance(5)
+        pre_flush_3d = {
+            ("cli_phone", "route_main", "if_eu_1"): ClientRouteCounter(
+                rx_packets=30, rx_bytes=30_000, tx_packets=15, tx_bytes=10_000
+            ),  # +20k RX, +6k TX
+            ("cli_phone", "route_main", "if_us_2"): ClientRouteCounter(
+                rx_packets=15, rx_bytes=15_000, tx_packets=6, tx_bytes=5_000
+            ),  # +10k RX, +3k TX
+        }
+        pre_flush_2d = {
+            ("cli_phone", "route_main"): ClientRouteCounter(
+                rx_packets=45, rx_bytes=45_000, tx_packets=21, tx_bytes=15_000
+            ),
+        }
+        self.monitor.handle_pre_flush_stats(
+            StatsSnapshot(
+                {"route_main": TrafficCounter(packets=66, bytes=60_000)},
+                client_routes=pre_flush_2d,
+                client_route_interfaces=pre_flush_3d,
+            )
+        )
+
+        # Verify NO doubling in DB (must write 3D only, not 3D + 2D!)
+        mid_3d = {
+            row["interface_id"]: row
+            for row in self.db.get_client_route_interface_totals(
+                client_ids=["cli_phone"],
+                direction_ids=["route_main"],
+                now_ts=int(self.clock.now),
+            )
+        }
+        self.assertEqual(set(mid_3d.keys()), {"if_eu_1", "if_us_2"})
+        self.assertEqual(mid_3d["if_eu_1"]["rx_bytes"], 20_000)
+        self.assertEqual(mid_3d["if_eu_1"]["tx_bytes"], 6_000)
+        self.assertEqual(mid_3d["if_us_2"]["rx_bytes"], 10_000)
+        self.assertEqual(mid_3d["if_us_2"]["tx_bytes"], 3_000)
+
+        mid_2d = self.db.get_client_route_totals(
+            client_id="cli_phone",
+            now_ts=int(self.clock.now),
+        )
+        self.assertEqual(len(mid_2d), 1)
+        self.assertEqual(mid_2d[0]["rx_bytes"], 30_000)
+        self.assertEqual(mid_2d[0]["tx_bytes"], 9_000)
+
+        # Post-flush traffic arrives before Tick 2 (elapsed = 15s)
+        self.clock.advance(10)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_mangle_stdout = _make_mangle_3d_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            iface_fwmarks,
+            {
+                ("cli_phone", "route_main", "if_eu_1"): (8, 10_000, 3, 4_000),  # +10k RX, +4k TX
+                ("cli_phone", "route_main", "if_us_2"): (4, 5_000, 1, 2_000),   # +5k RX, +2k TX
+            },
+        )
+        self.monitor.run_once()
+
+        # Verify final 3D totals: pre + post without doubling
+        final_3d = {
+            row["interface_id"]: row
+            for row in self.db.get_client_route_interface_totals(
+                client_ids=["cli_phone"],
+                direction_ids=["route_main"],
+                exclude_empty_interface=True,
+                now_ts=int(self.clock.now),
+            )
+        }
+        self.assertEqual(final_3d["if_eu_1"]["rx_bytes"], 30_000)
+        self.assertEqual(final_3d["if_eu_1"]["tx_bytes"], 10_000)
+        self.assertEqual(final_3d["if_us_2"]["rx_bytes"], 15_000)
+        self.assertEqual(final_3d["if_us_2"]["tx_bytes"], 5_000)
+
+        # Verify tree live speed reflects (pre + post) / 15s
+        tree = self.monitor.get_tunnels_tree_snapshot(days=30)
+        tbl_main = {t["id"]: t for t in tree["tables"]}["tbl_main"]
+        children = {t["id"]: t for t in tbl_main["tunnels"]}
+        self.assertEqual(children["if_eu_1"]["rx_mbps"], bytes_delta_to_mbps(30_000, 15.0))
+        self.assertEqual(children["if_eu_1"]["tx_mbps"], bytes_delta_to_mbps(10_000, 15.0))
+        self.assertEqual(children["if_us_2"]["rx_mbps"], bytes_delta_to_mbps(15_000, 15.0))
+        self.assertEqual(children["if_us_2"]["tx_mbps"], bytes_delta_to_mbps(5_000, 15.0))
+
+    def test_get_tunnels_tree_snapshot_aggregates_shared_tunnel_and_unassigned(self) -> None:
+        # Setup:
+        # - if_eu_1 (mynet0): ONLINE (rtt=20.0, loss=0.0, outages=1) — shared between tbl_main and tbl_de!
+        # - if_us_2 (mynet1): enabled -> OFFLINE (loss=100.0, outages=1) — only in tbl_main
+        # - if_free (mynet2): enabled -> ONLINE, NOT in any table ("Без таблицы")
+        self.store.toggle_interface("if_us_2", True)
+        iface_free, _ = self.store.create_interface(
+            name="Свободный сервер",
+            protocol="awg1",
+            ping_target="1.1.1.1",
+            enabled=True,
+            config={
+                "address": "10.9.2.2/32",
+                "private_key": "C" * 43 + "=",
+                "public_key": "D" * 43 + "=",
+                "preshared_key": "",
+                "endpoint_host": "203.0.113.30",
+                "endpoint_port": 51820,
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": {
+                    "jc": 4,
+                    "jmin": 40,
+                    "jmax": 70,
+                    "s1": 15,
+                    "s2": 20,
+                    "s3": 0,
+                    "s4": 0,
+                    "h1": "100001",
+                    "h2": "100002",
+                    "h3": "100003",
+                    "h4": "100004",
+                    "i1": "",
+                    "i2": "",
+                    "i3": "",
+                    "i4": "",
+                    "i5": "",
+                },
+            },
+        )
+        if_free_id = iface_free["id"]
+        # Replace tables: tbl_main = [if_eu_1, if_us_2], tbl_de = [if_eu_1] (if_eu_1 is shared!)
+        self.store.update_table(
+            "tbl_main",
+            name="Нидерланды",
+            interface_ids=["if_eu_1", "if_us_2"],
+        )
+        tbl_de_rec = self.store.create_table(
+            name="Германия",
+            interface_ids=["if_eu_1"],
+        )
+        tbl_de_id = tbl_de_rec["id"]
+        # Route route_main -> tbl_main, route_ai -> tbl_de
+        route_ai_rec, _ = self.store.create_route(
+            name="AI",
+            priority=20.0,
+            enabled=True,
+            client_ids=[],
+            ipset_ids=[],
+            action="table",
+            table_id=tbl_de_id,
+        )
+        route_ai_id = route_ai_rec["id"]
+
+        now_ts = int(self.clock.now)
+        # Run once first to populate _tunnel_states cleanly, then set exact snapshots
+        self.monitor.run_once()
+        with self.monitor._state_lock:
+            self.monitor._tunnel_states["if_eu_1"].status = "ONLINE"
+            self.monitor._tunnel_states["if_eu_1"].snapshot.update(
+                {
+                    "status": "ONLINE",
+                    "rtt_ms": 20.0,
+                    "packet_loss_pct": 0.0,
+                    "handshake_age_sec": 5,
+                    "rx_mbps": 9.9,
+                    "tx_mbps": 4.4,
+                }
+            )
+            self.monitor._tunnel_states["if_us_2"].status = "OFFLINE"
+            self.monitor._tunnel_states["if_us_2"].snapshot.update(
+                {
+                    "status": "OFFLINE",
+                    "rtt_ms": None,
+                    "packet_loss_pct": 100.0,
+                    "handshake_age_sec": 300,
+                    "rx_mbps": 0.0,
+                    "tx_mbps": 0.0,
+                }
+            )
+            self.monitor._tunnel_states[if_free_id].status = "ONLINE"
+            self.monitor._tunnel_states[if_free_id].snapshot.update(
+                {
+                    "status": "ONLINE",
+                    "rtt_ms": 35.2,
+                    "packet_loss_pct": 2.0,
+                    "handshake_age_sec": 12,
+                    "rx_mbps": 1.25,
+                    "tx_mbps": 0.75,
+                }
+            )
+            # Live 3D speeds: if_eu_1 carries BOTH route_main (tbl_main) and route_ai (tbl_de)
+            self.monitor._cri_snapshot = {
+                ("cli_phone", "route_main", "if_eu_1"): {"rx_mbps": 2.0, "tx_mbps": 0.5, "updated_at": now_ts},
+                ("cli_laptop", "route_main", "if_eu_1"): {"rx_mbps": 1.0, "tx_mbps": 0.25, "updated_at": now_ts},
+                ("cli_phone", "route_main", "if_us_2"): {"rx_mbps": 0.5, "tx_mbps": 0.1, "updated_at": now_ts},
+                ("cli_phone", route_ai_id, "if_eu_1"): {"rx_mbps": 4.0, "tx_mbps": 1.0, "updated_at": now_ts},
+                ("cli_phone", "direct", ""): {"rx_mbps": 99.0, "tx_mbps": 99.0, "updated_at": now_ts},
+            }
+
+        # Seed DB incidents, physical tunnel traffic for if_free, and 3D traffic for tables
+        self.db.open_tunnel_incident("if_eu_1", started_at=now_ts - 600, reason="ping_loss")
+        self.db.close_tunnel_incident("if_eu_1", recovered_at=now_ts - 300)
+        self.db.open_tunnel_incident("if_us_2", started_at=now_ts - 120, reason="handshake_timeout")
+
+        self.db.record_tunnel_sample(
+            now_ts,
+            if_free_id,
+            status="ONLINE",
+            handshake_age_sec=12,
+            rtt_ms=35.2,
+            packet_loss_pct=2.0,
+            rx_bytes_delta=500_000,
+            tx_bytes_delta=200_000,
+            rx_mbps=1.25,
+            tx_mbps=0.75,
+        )
+        self.db.record_client_route_samples_batch(
+            [
+                (now_ts, "cli_phone", "route_main", "if_eu_1", 100_000, 20_000, 2.0, 0.5),
+                (now_ts, "cli_laptop", "route_main", "if_eu_1", 50_000, 10_000, 1.0, 0.25),
+                (now_ts, "cli_phone", "route_main", "if_us_2", 30_000, 5_000, 0.5, 0.1),
+                (now_ts, "cli_phone", route_ai_id, "if_eu_1", 400_000, 80_000, 4.0, 1.0),
+                (now_ts, "cli_phone", "direct", "", 999_999, 999_999, 99.0, 99.0),
+            ],
+            write_point=True,
+        )
+
+        # 1. Unfiltered snapshot: NO double-counting of shared tunnel if_eu_1!
+        tree_all = self.monitor.get_tunnels_tree_snapshot(days=30)
+        self.assertEqual(tree_all["days"], 30)
+        self.assertFalse(tree_all["has_filter"])
+        self.assertEqual(tree_all["client_ids"], [])
+        self.assertEqual(tree_all["direction_ids"], [])
+
+        tables_by_id = {t["id"]: t for t in tree_all["tables"]}
+        tbl_nl = tables_by_id["tbl_main"]
+        tbl_de = tables_by_id[tbl_de_id]
+
+        # tbl_main: 1 ONLINE + 1 OFFLINE, avg_rtt_ms = 20.0 (only ONLINE), packet_loss = 50.0, outages = 2
+        self.assertEqual(tbl_nl["online_count"], 1)
+        self.assertEqual(tbl_nl["offline_count"], 1)
+        self.assertEqual(tbl_nl["disabled_count"], 0)
+        self.assertEqual(tbl_nl["total_count"], 2)
+        self.assertFalse(tbl_nl["kill_switch_active"])
+        self.assertEqual(tbl_nl["avg_rtt_ms"], 20.0)
+        self.assertEqual(tbl_nl["packet_loss_pct"], 50.0)
+        self.assertEqual(tbl_nl["outages_24h"], 2)
+
+        nl_children = {t["id"]: t for t in tbl_nl["tunnels"]}
+        # if_eu_1 inside tbl_main gets ONLY route_main traffic (150k RX, 30k TX), NOT route_ai!
+        self.assertEqual(nl_children["if_eu_1"]["rx_bytes"], 150_000)
+        self.assertEqual(nl_children["if_eu_1"]["tx_bytes"], 30_000)
+        self.assertEqual(nl_children["if_eu_1"]["total_bytes"], 180_000)
+        self.assertEqual(nl_children["if_eu_1"]["rx_mbps"], 3.0)
+        self.assertEqual(nl_children["if_eu_1"]["tx_mbps"], 0.75)
+        self.assertEqual(nl_children["if_us_2"]["rx_bytes"], 30_000)
+        self.assertEqual(nl_children["if_us_2"]["tx_bytes"], 5_000)
+        # Parent tbl_main is exact sum of its children
+        self.assertEqual(tbl_nl["rx_bytes"], 180_000)
+        self.assertEqual(tbl_nl["tx_bytes"], 35_000)
+        self.assertEqual(tbl_nl["total_bytes"], 215_000)
+        self.assertEqual(tbl_nl["rx_mbps"], 3.5)
+        self.assertEqual(tbl_nl["tx_mbps"], 0.85)
+        self.assertEqual(tbl_nl["total_mbps"], 4.35)
+
+        # tbl_de: if_eu_1 gets ONLY route_ai traffic (400k RX, 80k TX)
+        self.assertEqual(tbl_de["online_count"], 1)
+        self.assertEqual(tbl_de["total_count"], 1)
+        self.assertEqual(tbl_de["rx_bytes"], 400_000)
+        self.assertEqual(tbl_de["tx_bytes"], 80_000)
+        self.assertEqual(tbl_de["total_bytes"], 480_000)
+        self.assertEqual(tbl_de["rx_mbps"], 4.0)
+        self.assertEqual(tbl_de["tx_mbps"], 1.0)
+        self.assertEqual(tbl_de["tunnels"][0]["rx_bytes"], 400_000)
+
+        # Unassigned group ("Без таблицы") shows physical traffic when unfiltered
+        unassigned = tree_all["unassigned"]
+        self.assertIsNotNone(unassigned)
+        self.assertEqual(unassigned["id"], "__unassigned__")
+        self.assertEqual(unassigned["name"], "Без таблицы")
+        self.assertEqual(unassigned["online_count"], 1)
+        self.assertEqual(unassigned["total_count"], 1)
+        self.assertEqual(unassigned["avg_rtt_ms"], 35.2)
+        self.assertEqual(unassigned["rx_bytes"], 500_000)
+        self.assertEqual(unassigned["tx_bytes"], 200_000)
+        self.assertEqual(unassigned["total_bytes"], 700_000)
+        self.assertEqual(unassigned["rx_mbps"], 1.25)
+        self.assertEqual(unassigned["tx_mbps"], 0.75)
+
+        # 2. Filtered by client_ids=["cli_phone"] and direction_ids=["route_main"]:
+        tree_filt = self.monitor.get_tunnels_tree_snapshot(
+            client_ids=["cli_phone"],
+            direction_ids=["route_main"],
+            days=30,
+        )
+        self.assertTrue(tree_filt["has_filter"])
+        self.assertEqual(tree_filt["client_ids"], ["cli_phone"])
+        self.assertEqual(tree_filt["direction_ids"], ["route_main"])
+        filt_tables = {t["id"]: t for t in tree_filt["tables"]}
+        # tbl_main gets ONLY cli_phone on route_main (100k+30k = 130k RX, 20k+5k = 25k TX)
+        self.assertEqual(filt_tables["tbl_main"]["rx_bytes"], 130_000)
+        self.assertEqual(filt_tables["tbl_main"]["tx_bytes"], 25_000)
+        self.assertEqual(filt_tables["tbl_main"]["rx_mbps"], 2.5)
+        self.assertEqual(filt_tables["tbl_main"]["tx_mbps"], 0.6)
+        # tbl_de has NO matching route in direction_ids -> all zeros
+        self.assertEqual(filt_tables[tbl_de_id]["rx_bytes"], 0)
+        self.assertEqual(filt_tables[tbl_de_id]["tx_bytes"], 0)
+        self.assertEqual(filt_tables[tbl_de_id]["rx_mbps"], 0.0)
+        self.assertEqual(filt_tables[tbl_de_id]["tx_mbps"], 0.0)
+        # Unassigned shows zeros when any filter is active
+        self.assertIsNotNone(tree_filt["unassigned"])
+        self.assertEqual(tree_filt["unassigned"]["rx_bytes"], 0)
+        self.assertEqual(tree_filt["unassigned"]["tx_bytes"], 0)
+        self.assertEqual(tree_filt["unassigned"]["total_bytes"], 0)
+        self.assertEqual(tree_filt["unassigned"]["rx_mbps"], 0.0)
+        self.assertEqual(tree_filt["unassigned"]["tx_mbps"], 0.0)
+        self.assertEqual(tree_filt["unassigned"]["tunnels"][0]["rx_bytes"], 0)
+        self.assertEqual(tree_filt["unassigned"]["tunnels"][0]["rx_mbps"], 0.0)
+
+        # 3. When all tunnels are assigned to tables, unassigned is None
+        self.store.update_table(
+            tbl_de_id,
+            name="Германия",
+            interface_ids=["if_eu_1", if_free_id],
+        )
+        tree_no_unassigned = self.monitor.get_tunnels_tree_snapshot(days=30)
+        self.assertIsNone(tree_no_unassigned["unassigned"])
 
 
 if __name__ == "__main__":

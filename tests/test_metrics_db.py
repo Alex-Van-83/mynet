@@ -1073,7 +1073,7 @@ class MetricsDBTests(unittest.TestCase):
             self.assertIn("cli_1", rem_clients)
 
     def test_get_client_route_history_group_by_and_multi_filters(self) -> None:
-        self.assertEqual(VALID_CLIENT_ROUTE_GROUP_BY, ("route", "client"))
+        self.assertEqual(VALID_CLIENT_ROUTE_GROUP_BY, ("route", "client", "interface"))
 
         with MetricsDB(":memory:") as db:
             now = utc_hour_ts(self.base_ts)
@@ -1220,6 +1220,532 @@ class MetricsDBTests(unittest.TestCase):
             self.assertEqual(d_45_by_cli["c2"]["rx_bytes"], 3_000_000)
             self.assertEqual(d_45_by_cli["c2"]["tx_bytes"], 750_000)
             self.assertAlmostEqual(d_45_by_cli["c2"]["max_rx_mbps"], 9.0)
+
+    def test_migrate_legacy_2d_db_to_3d_idempotent_without_data_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy.db"
+            hour_ts = utc_hour_ts(self.base_ts)
+            day_str = utc_day_from_ts(hour_ts)
+            ts_point = hour_ts + 120
+
+            # Manually create a Sprint 12 legacy 2D SQLite database
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE client_route_points (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts INTEGER NOT NULL,
+                        client_id TEXT NOT NULL,
+                        direction_id TEXT NOT NULL,
+                        rx_bytes_delta INTEGER NOT NULL DEFAULT 0,
+                        tx_bytes_delta INTEGER NOT NULL DEFAULT 0,
+                        rx_mbps REAL NOT NULL DEFAULT 0.0,
+                        tx_mbps REAL NOT NULL DEFAULT 0.0
+                    );
+                    CREATE INDEX idx_cr_points_client_dir_ts
+                        ON client_route_points (client_id, direction_id, ts);
+                    CREATE INDEX idx_cr_points_ts
+                        ON client_route_points (ts);
+
+                    CREATE TABLE client_route_hourly (
+                        hour_ts INTEGER NOT NULL,
+                        client_id TEXT NOT NULL,
+                        direction_id TEXT NOT NULL,
+                        rx_bytes INTEGER NOT NULL DEFAULT 0,
+                        tx_bytes INTEGER NOT NULL DEFAULT 0,
+                        total_bytes INTEGER NOT NULL DEFAULT 0,
+                        max_rx_mbps REAL NOT NULL DEFAULT 0.0,
+                        max_tx_mbps REAL NOT NULL DEFAULT 0.0,
+                        samples_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (hour_ts, client_id, direction_id)
+                    );
+                    CREATE INDEX idx_cr_hourly_client_hour
+                        ON client_route_hourly (client_id, hour_ts);
+                    CREATE INDEX idx_cr_hourly_hour
+                        ON client_route_hourly (hour_ts);
+
+                    CREATE TABLE client_route_daily (
+                        day TEXT NOT NULL,
+                        client_id TEXT NOT NULL,
+                        direction_id TEXT NOT NULL,
+                        rx_bytes INTEGER NOT NULL DEFAULT 0,
+                        tx_bytes INTEGER NOT NULL DEFAULT 0,
+                        total_bytes INTEGER NOT NULL DEFAULT 0,
+                        max_rx_mbps REAL NOT NULL DEFAULT 0.0,
+                        max_tx_mbps REAL NOT NULL DEFAULT 0.0,
+                        PRIMARY KEY (day, client_id, direction_id)
+                    );
+                    CREATE INDEX idx_cr_daily_client_day
+                        ON client_route_daily (client_id, day);
+                    CREATE INDEX idx_cr_daily_day
+                        ON client_route_daily (day);
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO client_route_points (
+                        ts, client_id, direction_id,
+                        rx_bytes_delta, tx_bytes_delta, rx_mbps, tx_mbps
+                    )
+                    VALUES (?, 'cli_1', 'route_yt', 1000, 200, 2.5, 0.5)
+                    """,
+                    (ts_point,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO client_route_hourly (
+                        hour_ts, client_id, direction_id,
+                        rx_bytes, tx_bytes, total_bytes,
+                        max_rx_mbps, max_tx_mbps, samples_count
+                    )
+                    VALUES (?, 'cli_1', 'route_yt', 5000, 1000, 6000, 12.5, 3.0, 4)
+                    """,
+                    (hour_ts,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO client_route_daily (
+                        day, client_id, direction_id,
+                        rx_bytes, tx_bytes, total_bytes,
+                        max_rx_mbps, max_tx_mbps
+                    )
+                    VALUES (?, 'cli_1', 'route_yt', 20000, 4000, 24000, 15.0, 4.0)
+                    """,
+                    (day_str,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Open with MetricsDB -> must migrate cleanly in-place
+            with MetricsDB(db_path) as db:
+                # Verify 3D schema columns, PKs, indexes, and absence of temp tables
+                tables = {
+                    row[0]
+                    for row in db._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                self.assertNotIn("client_route_hourly_v2_old", tables)
+                self.assertNotIn("client_route_daily_v2_old", tables)
+
+                pts_cols = {
+                    row["name"]
+                    for row in db._conn.execute("PRAGMA table_info(client_route_points)").fetchall()
+                }
+                self.assertIn("interface_id", pts_cols)
+
+                hourly_pk = {
+                    row["name"]
+                    for row in db._conn.execute("PRAGMA table_info(client_route_hourly)").fetchall()
+                    if row["pk"] > 0
+                }
+                self.assertEqual(hourly_pk, {"hour_ts", "client_id", "direction_id", "interface_id"})
+
+                daily_pk = {
+                    row["name"]
+                    for row in db._conn.execute("PRAGMA table_info(client_route_daily)").fetchall()
+                    if row["pk"] > 0
+                }
+                self.assertEqual(daily_pk, {"day", "client_id", "direction_id", "interface_id"})
+
+                for tbl, expected_indexes in (
+                    (
+                        "client_route_points",
+                        {"idx_cr_points_client_dir_ts", "idx_cr_points_iface_ts", "idx_cr_points_ts"},
+                    ),
+                    (
+                        "client_route_hourly",
+                        {"idx_cr_hourly_client_hour", "idx_cr_hourly_iface_hour", "idx_cr_hourly_hour"},
+                    ),
+                    (
+                        "client_route_daily",
+                        {"idx_cr_daily_client_day", "idx_cr_daily_iface_day", "idx_cr_daily_day"},
+                    ),
+                ):
+                    actual_indexes = {
+                        row["name"]
+                        for row in db._conn.execute(f"PRAGMA index_list({tbl})").fetchall()
+                    }
+                    self.assertTrue(expected_indexes.issubset(actual_indexes))
+
+                # Legacy rows preserved with interface_id == ''
+                p_row = db._conn.execute(
+                    "SELECT * FROM client_route_points WHERE ts = ?", (ts_point,)
+                ).fetchone()
+                self.assertEqual(p_row["interface_id"], "")
+                self.assertEqual(p_row["rx_bytes_delta"], 1000)
+
+                h_row = db._conn.execute(
+                    "SELECT * FROM client_route_hourly WHERE hour_ts = ?", (hour_ts,)
+                ).fetchone()
+                self.assertEqual(h_row["interface_id"], "")
+                self.assertEqual(h_row["total_bytes"], 6000)
+                self.assertEqual(h_row["samples_count"], 4)
+
+                d_row = db._conn.execute(
+                    "SELECT * FROM client_route_daily WHERE day = ?", (day_str,)
+                ).fetchone()
+                self.assertEqual(d_row["interface_id"], "")
+                self.assertEqual(d_row["total_bytes"], 24000)
+
+                # Write new 3D samples on the SAME (ts/hour_ts/day, client_id, direction_id)
+                # with different interface_ids -> must NOT overwrite each other or legacy ''
+                db.record_client_route_sample(
+                    ts_point,
+                    "cli_1",
+                    "route_yt",
+                    interface_id="if_eu_1",
+                    rx_bytes_delta=3000,
+                    tx_bytes_delta=500,
+                    rx_mbps=6.0,
+                    tx_mbps=1.0,
+                )
+                db.record_client_route_sample(
+                    ts_point,
+                    "cli_1",
+                    "route_yt",
+                    interface_id="if_us_1",
+                    rx_bytes_delta=4000,
+                    tx_bytes_delta=600,
+                    rx_mbps=8.0,
+                    tx_mbps=1.5,
+                )
+
+                self.assertEqual(
+                    db._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0],
+                    3,
+                )
+                self.assertEqual(
+                    db._conn.execute("SELECT COUNT(*) FROM client_route_hourly").fetchone()[0],
+                    3,
+                )
+                self.assertEqual(
+                    db._conn.execute("SELECT COUNT(*) FROM client_route_daily").fetchone()[0],
+                    3,
+                )
+
+                # Backward-compatible 2D totals sum all interface_ids ('', if_eu_1, if_us_1)
+                totals_2d = db.get_client_route_totals(client_id="cli_1", days=1, now_ts=ts_point)
+                self.assertEqual(len(totals_2d), 1)
+                self.assertEqual(totals_2d[0]["rx_bytes"], 27000)
+                self.assertEqual(totals_2d[0]["tx_bytes"], 5100)
+                self.assertEqual(totals_2d[0]["total_bytes"], 32100)
+
+            # Re-opening DB and calling _init_schema() again must be 100% idempotent
+            with MetricsDB(db_path) as db2:
+                db2._init_schema()
+                self.assertEqual(
+                    db2._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0],
+                    3,
+                )
+                self.assertEqual(
+                    db2._conn.execute("SELECT COUNT(*) FROM client_route_hourly").fetchone()[0],
+                    3,
+                )
+                self.assertEqual(
+                    db2._conn.execute("SELECT COUNT(*) FROM client_route_daily").fetchone()[0],
+                    3,
+                )
+                totals_after = db2.get_client_route_totals(
+                    client_id="cli_1", days=1, now_ts=ts_point
+                )
+                self.assertEqual(totals_after[0]["total_bytes"], 32100)
+
+    def test_record_client_route_samples_batch_7_and_8_tuples(self) -> None:
+        with MetricsDB(":memory:") as db:
+            ts = utc_hour_ts(self.base_ts) + 300
+
+            # Mixed batch with 7-tuples (legacy) and 8-tuples (3D with interface_id)
+            db.record_client_route_samples_batch(
+                [
+                    (ts, "c1", "direct", 1000, 200, 1.5, 0.3),
+                    (ts, "c1", "route_eu", " if_eu_1 ", 2000, 400, 4.0, 0.8),
+                    (ts, "c1", "route_eu", "if_eu_2", 3000, 600, 6.0, 1.2),
+                    (ts, "c1", "route_eu", "if_eu_1", 0, 0, 0.0, 0.0),  # skipped
+                ],
+                write_point=True,
+            )
+            # Pre-flush 8-tuple adds to hourly & daily only
+            db.record_client_route_samples_batch(
+                [
+                    (ts + 10, "c1", "route_eu", "if_eu_1", 500, 100, 9.0, 2.0),
+                ],
+                write_point=False,
+            )
+
+            # Invalid tuple length raises ValueError
+            with self.assertRaises(ValueError):
+                db.record_client_route_samples_batch(
+                    [(ts, "c1", "direct", 100, 50)]  # type: ignore[list-item]
+                )
+
+            self.assertEqual(
+                db._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0],
+                3,
+            )
+
+            totals_3d = db.get_client_route_interface_totals(days=1, now_ts=ts + 60)
+            by_pair = {(r["direction_id"], r["interface_id"]): r for r in totals_3d}
+            self.assertEqual(by_pair[("direct", "")]["total_bytes"], 1200)
+            self.assertEqual(by_pair[("route_eu", "if_eu_1")]["rx_bytes"], 2500)
+            self.assertEqual(by_pair[("route_eu", "if_eu_1")]["tx_bytes"], 500)
+            self.assertAlmostEqual(by_pair[("route_eu", "if_eu_1")]["max_rx_mbps"], 9.0)
+            self.assertEqual(by_pair[("route_eu", "if_eu_2")]["total_bytes"], 3600)
+
+            # 2D totals sum if_eu_1 + if_eu_2 under route_eu
+            totals_2d = db.get_client_route_totals(client_id="c1", days=1, now_ts=ts + 60)
+            by_dir = {r["direction_id"]: r for r in totals_2d}
+            self.assertEqual(by_dir["route_eu"]["rx_bytes"], 5500)
+            self.assertEqual(by_dir["route_eu"]["tx_bytes"], 1100)
+            self.assertEqual(by_dir["route_eu"]["total_bytes"], 6600)
+
+    def test_client_route_history_group_by_interface_and_3d_queries(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            t_raw = now - 3600  # 1h ago (raw)
+            t_5d = now - 5 * 86400  # 5d ago (hourly)
+            t_45d = now - 45 * 86400  # 45d ago (daily)
+
+            # Shared interface if_eu_1 is used by BOTH route_yt (table_a) and route_ai (table_b)
+            # plus direct traffic with interface_id=""
+            db.record_client_route_samples_batch(
+                [
+                    (t_raw, "c1", "route_yt", "if_eu_1", 400_000, 100_000, 8.0, 2.0),
+                    (t_raw, "c2", "route_yt", "if_eu_1", 200_000, 50_000, 4.0, 1.0),
+                    (t_raw, "c1", "route_yt", "if_eu_2", 300_000, 60_000, 6.0, 1.2),
+                    (t_raw, "c1", "route_ai", "if_eu_1", 150_000, 30_000, 3.0, 0.6),
+                    (t_raw, "c1", "direct", "", 500_000, 100_000, 10.0, 2.0),
+                ],
+                write_point=True,
+            )
+            db.record_client_route_samples_batch(
+                [
+                    (t_5d, "c1", "route_yt", "if_eu_1", 1_800_000, 360_000, 12.0, 3.0),
+                    (t_5d, "c2", "route_yt", "if_eu_1", 900_000, 180_000, 6.0, 1.5),
+                    (t_5d, "c1", "route_ai", "if_eu_1", 450_000, 90_000, 4.0, 1.0),
+                    (t_5d, "c1", "route_yt", "if_eu_2", 600_000, 120_000, 5.0, 1.0),
+                    (t_5d, "c1", "direct", "", 700_000, 140_000, 7.0, 1.4),
+                ],
+                write_point=False,
+            )
+            db.record_client_route_samples_batch(
+                [
+                    (t_45d, "c1", "route_yt", "if_eu_1", 8_640_000, 1_728_000, 20.0, 5.0),
+                    (t_45d, "c2", "route_yt", "if_eu_1", 4_320_000, 864_000, 10.0, 2.5),
+                    (t_45d, "c1", "route_ai", "if_eu_1", 2_160_000, 432_000, 7.0, 1.5),
+                    (t_45d, "c1", "route_yt", "if_eu_2", 3_000_000, 600_000, 8.0, 2.0),
+                    (t_45d, "c1", "direct", "", 5_000_000, 1_000_000, 15.0, 3.0),
+                ],
+                write_point=False,
+            )
+
+            # 1) get_client_route_history with group_by="interface" on RAW
+            gran_r, raw_ifaces = db.get_client_route_history(
+                group_by="interface",
+                exclude_empty_interface=True,
+                hours=24,
+                now_ts=now,
+            )
+            self.assertEqual(gran_r, "raw")
+            self.assertEqual([i["interface_id"] for i in raw_ifaces], ["if_eu_1", "if_eu_2"])
+            raw_by_if = {i["interface_id"]: i for i in raw_ifaces}
+            self.assertEqual(raw_by_if["if_eu_1"]["group_id"], "if_eu_1")
+            self.assertEqual(raw_by_if["if_eu_1"]["rx_bytes"], 750_000)
+            self.assertEqual(raw_by_if["if_eu_1"]["tx_bytes"], 180_000)
+            self.assertAlmostEqual(raw_by_if["if_eu_1"]["rx_mbps"], 15.0)
+            self.assertAlmostEqual(raw_by_if["if_eu_1"]["tx_mbps"], 3.6)
+
+            # Without exclude_empty_interface, "" is included
+            _, raw_with_empty = db.get_client_route_history(
+                group_by="interface",
+                exclude_empty_interface=False,
+                hours=24,
+                now_ts=now,
+            )
+            self.assertEqual([i["interface_id"] for i in raw_with_empty], ["", "if_eu_1", "if_eu_2"])
+
+            # Filter by interface_ids on HOURLY
+            gran_h, h_ifaces = db.get_client_route_history(
+                group_by="interface",
+                interface_ids=["if_eu_1"],
+                client_ids=["c1"],
+                exclude_empty_interface=True,
+                days=7,
+                now_ts=now,
+            )
+            self.assertEqual(gran_h, "hourly")
+            h_5d = [i for i in h_ifaces if i["ts"] == utc_hour_ts(t_5d)]
+            self.assertEqual(len(h_5d), 1)
+            self.assertEqual(h_5d[0]["interface_id"], "if_eu_1")
+            self.assertEqual(h_5d[0]["rx_bytes"], 2_250_000)  # route_yt + route_ai for c1
+            self.assertEqual(h_5d[0]["tx_bytes"], 450_000)
+            self.assertEqual(h_5d[0]["rx_mbps"], bytes_delta_to_mbps(2_250_000, 3600.0))
+
+            # Filter by interface_ids on DAILY
+            gran_d, d_ifaces = db.get_client_route_history(
+                group_by="interface",
+                interface_ids=["if_eu_1", "if_eu_2"],
+                direction_ids=["route_yt"],
+                exclude_empty_interface=True,
+                days=90,
+                now_ts=now,
+            )
+            self.assertEqual(gran_d, "daily")
+            day_45 = utc_day_from_ts(t_45d)
+            d_45_by_if = {i["interface_id"]: i for i in d_ifaces if i["day"] == day_45}
+            self.assertEqual(set(d_45_by_if.keys()), {"if_eu_1", "if_eu_2"})
+            self.assertEqual(d_45_by_if["if_eu_1"]["rx_bytes"], 12_960_000)  # c1 + c2 on route_yt
+            self.assertEqual(d_45_by_if["if_eu_2"]["rx_bytes"], 3_000_000)
+
+            # 2) get_client_route_interface_totals
+            totals_all_30 = db.get_client_route_interface_totals(
+                days=30,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            self.assertEqual(
+                [(r["direction_id"], r["interface_id"]) for r in totals_all_30],
+                [("route_ai", "if_eu_1"), ("route_yt", "if_eu_1"), ("route_yt", "if_eu_2")],
+            )
+            by_di = {(r["direction_id"], r["interface_id"]): r for r in totals_all_30}
+            self.assertEqual(by_di[("route_yt", "if_eu_1")]["rx_bytes"], 3_300_000)
+            self.assertEqual(by_di[("route_yt", "if_eu_1")]["tx_bytes"], 690_000)
+            self.assertEqual(by_di[("route_yt", "if_eu_1")]["total_bytes"], 3_990_000)
+            self.assertAlmostEqual(by_di[("route_yt", "if_eu_1")]["max_rx_mbps"], 12.0)
+            self.assertEqual(by_di[("route_ai", "if_eu_1")]["rx_bytes"], 600_000)
+
+            # Filter totals by client_ids + direction_ids + 90d window (includes t_45d)
+            totals_c2_90 = db.get_client_route_interface_totals(
+                client_ids=["c2"],
+                direction_ids=["route_yt"],
+                days=90,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            self.assertEqual(len(totals_c2_90), 1)
+            self.assertEqual(totals_c2_90[0]["direction_id"], "route_yt")
+            self.assertEqual(totals_c2_90[0]["interface_id"], "if_eu_1")
+            self.assertEqual(totals_c2_90[0]["rx_bytes"], 5_420_000)  # 200k + 900k + 4320k
+
+            # With exclude_empty_interface=False, direct ("") is returned
+            totals_inc_empty = db.get_client_route_interface_totals(
+                days=1,
+                exclude_empty_interface=False,
+                now_ts=now,
+            )
+            self.assertIn(("direct", ""), {(r["direction_id"], r["interface_id"]) for r in totals_inc_empty})
+
+            # 3) get_direction_interface_history across RAW, HOURLY, DAILY
+            with self.assertRaises(ValueError):
+                db.get_direction_interface_history(granularity="invalid", now_ts=now)
+
+            # RAW (default exclude_empty_interface=True excludes direct/'')
+            g_di_raw, di_raw = db.get_direction_interface_history(
+                hours=24,
+                now_ts=now,
+            )
+            self.assertEqual(g_di_raw, "raw")
+            self.assertEqual(
+                [(r["direction_id"], r["interface_id"]) for r in di_raw],
+                [("route_ai", "if_eu_1"), ("route_yt", "if_eu_1"), ("route_yt", "if_eu_2")],
+            )
+            raw_di_map = {(r["direction_id"], r["interface_id"]): r for r in di_raw}
+            yt_if1 = raw_di_map[("route_yt", "if_eu_1")]
+            self.assertEqual(yt_if1["ts"], t_raw)
+            self.assertEqual(yt_if1["day"], utc_day_from_ts(t_raw))
+            self.assertEqual(yt_if1["rx_bytes"], 600_000)  # c1 + c2
+            self.assertEqual(yt_if1["tx_bytes"], 150_000)
+            self.assertEqual(yt_if1["total_bytes"], 750_000)
+            self.assertAlmostEqual(yt_if1["rx_mbps"], 12.0)
+            self.assertAlmostEqual(yt_if1["tx_mbps"], 3.0)
+            self.assertAlmostEqual(yt_if1["total_mbps"], 15.0)
+            self.assertAlmostEqual(yt_if1["max_rx_mbps"], 12.0)
+            self.assertAlmostEqual(yt_if1["max_tx_mbps"], 3.0)
+            # route_ai on the same if_eu_1 stays separate (no double-counting across tables)
+            self.assertEqual(raw_di_map[("route_ai", "if_eu_1")]["rx_bytes"], 150_000)
+
+            # HOURLY with client_ids + direction_ids filter
+            g_di_h, di_h = db.get_direction_interface_history(
+                client_ids=["c1"],
+                direction_ids=["route_yt", "route_ai"],
+                days=7,
+                now_ts=now,
+            )
+            self.assertEqual(g_di_h, "hourly")
+            h_5d_map = {
+                (r["direction_id"], r["interface_id"]): r
+                for r in di_h
+                if r["ts"] == utc_hour_ts(t_5d)
+            }
+            self.assertEqual(
+                set(h_5d_map.keys()),
+                {("route_yt", "if_eu_1"), ("route_yt", "if_eu_2"), ("route_ai", "if_eu_1")},
+            )
+            self.assertEqual(h_5d_map[("route_yt", "if_eu_1")]["rx_bytes"], 1_800_000)
+            self.assertEqual(
+                h_5d_map[("route_yt", "if_eu_1")]["rx_mbps"],
+                bytes_delta_to_mbps(1_800_000, 3600.0),
+            )
+            self.assertAlmostEqual(h_5d_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 12.0)
+
+            # DAILY with interface_ids filter & exclude_empty_interface=False check
+            g_di_d, di_d = db.get_direction_interface_history(
+                interface_ids=["if_eu_1"],
+                days=90,
+                now_ts=now,
+            )
+            self.assertEqual(g_di_d, "daily")
+            d_45_map = {
+                (r["direction_id"], r["interface_id"]): r
+                for r in di_d
+                if r["day"] == day_45
+            }
+            self.assertEqual(
+                set(d_45_map.keys()),
+                {("route_yt", "if_eu_1"), ("route_ai", "if_eu_1")},
+            )
+            self.assertEqual(d_45_map[("route_yt", "if_eu_1")]["rx_bytes"], 12_960_000)
+            self.assertEqual(
+                d_45_map[("route_yt", "if_eu_1")]["rx_mbps"],
+                bytes_delta_to_mbps(12_960_000, 86400.0),
+            )
+            self.assertAlmostEqual(d_45_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 30.0)
+            self.assertEqual(d_45_map[("route_ai", "if_eu_1")]["rx_bytes"], 2_160_000)
+
+    def test_prune_old_data_client_route_3d_rows(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            old_pt = now - CLIENT_ROUTE_DETAIL_RETENTION_HOURS * 3600 - 10
+            keep_pt = now - 600
+            old_daily = now - (CLIENT_ROUTE_DAILY_RETENTION_DAYS + 3) * 86400
+
+            db.record_client_route_samples_batch(
+                [
+                    (old_pt, "c1", "r1", "if_1", 100, 50, 1.0, 0.5),
+                    (old_pt, "c1", "r1", "if_2", 200, 60, 2.0, 0.6),
+                    (keep_pt, "c1", "r1", "if_1", 300, 70, 3.0, 0.7),
+                ],
+                write_point=True,
+            )
+            db.record_client_route_samples_batch(
+                [
+                    (old_daily, "c1", "r1", "if_1", 400, 80, 4.0, 0.8),
+                    (old_daily, "c1", "r1", "if_2", 500, 90, 5.0, 0.9),
+                ],
+                write_point=False,
+            )
+
+            deleted = db.prune_old_data(now_ts=now)
+            self.assertEqual(deleted["client_route_points"], 2)
+            self.assertEqual(deleted["client_route_hourly"], 2)
+            self.assertEqual(deleted["client_route_daily"], 2)
+
+            _, rem = db.get_direction_interface_history(hours=24, now_ts=now)
+            self.assertEqual(len(rem), 1)
+            self.assertEqual(rem[0]["interface_id"], "if_1")
+            self.assertEqual(rem[0]["rx_bytes"], 300)
 
 
 if __name__ == "__main__":

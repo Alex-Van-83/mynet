@@ -1,9 +1,24 @@
 # Реестр спринтов и задач
 
-Текущий спринт: `12`
+Текущий спринт: `13`
+
+## Спринт 13: 3D-матрица «Клиент × Маршрут × Туннель» (32-битный `CONNMARK`), дерево «Таблица → Туннели» и мультифильтры (`ADR-005`)
+Статус спринта: `in_progress`
+Краткая цель: Реализовать `ADR-005` из `docs/specification.md`: 32-битные счётчики `(route_mark | tunnel.fwmark)/0xffffffff` в `MYNET_STATS` (`net_rules.py`, `apply_engine.py`), безопасную in-place миграцию `MetricsDB` на 3D-ключ `(client_id, direction_id, interface_id)`, дерево «Таблица → Туннели» (+ «Без таблицы») и группированные графики скорости/объёма по таблицам и туннелям в `HealthMonitor`/REST API и на Дашборде с мультифильтрами клиентов и маршрутов, покрыть автотестами и задеплоить на `Server1`.
+
+| ID       | Файл                   | Краткое описание                                                                                                                               | Изменяемые файлы (Scope)                                                                                                  | Depends on         | Статус        |
+| :------- | :--------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------ | :----------------- | :------------ |
+| `13_1_1` | `tasks/task-13_1_1.md` | 32-битные счётчики `(route_mark \| tunnel.fwmark)/0xffffffff` в `MYNET_STATS`, `interface_stats_map` и 3D `StatsSnapshot` + unit-тесты         | `mynet/constants.py`, `mynet/net_rules.py`, `mynet/apply_engine.py`, `tests/test_net_rules.py`, `tests/test_apply_engine.py` | нет                | `done`        |
+| `13_2_1` | `tasks/task-13_2_1.md` | Безопасная 2D→3D миграция `MetricsDB` (`interface_id`), `group_by="interface"` и 3D-выборки (`totals`/`direction_interface_history`) + тесты  | `mynet/metrics_db.py`, `tests/test_metrics_db.py`                                                                         | нет                | `done`        |
+| `13_4_1` | `tasks/task-13_4_1.md` | Web-UI ч.1: метод `api.getMetricsTunnelsTree()` в `api.js` и стили раскрываемого дерева таблиц/туннелей в `styles.css`                         | `webui/js/api.js`, `webui/css/styles.css`                                                                                 | нет                | `done`        |
+| `13_3_1` | `tasks/task-13_3_1.md` | 3D-учёт в `HealthMonitor`, `get_tunnels_tree_snapshot`, эндпоинты `/api/metrics/tunnels-tree` и `history?type=tunnels_traffic` + unit-тесты    | `mynet/healthcheck.py`, `mynet/api.py`, `tests/test_healthcheck.py`, `tests/test_api.py`                                  | `13_1_1`, `13_2_1` | `done`        |
+| `13_4_2` | `tasks/task-13_4_2.md` | Web-UI ч.2: дерево «Таблица → Туннели», мультифильтры и график «По таблицам / По туннелям» (Скорость/Объём/RTT/Потери) на Дашборде + тесты     | `webui/js/views/dashboard.js`, `tests/test_webui.py`                                                                      | `13_3_1`, `13_4_1` | `done`        |
+| `13_5_1` | `tasks/task-13_5_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push`, обновление `Server1` и проверка 32-битных `MYNET_SC_*` и миграции БД       | Git / `Server1`                                                                                                           | `13_4_2`           | `in_progress` |
+
+---
 
 ## Спринт 12: Матрица трафика «Клиент × Маршрут» (`↓ RX / ↑ TX`, 90 дней) и автосинхронизация клиентов (`ADR-004`)
-Статус спринта: `in_progress`
+Статус спринта: `done`
 Краткая цель: Реализовать `ADR-004` из `docs/specification.md`: двухуровневое дерево счётчиков `MYNET_STATS` (`IN`/`OUT` → `MYNET_SCI_*`/`MYNET_SCO_*` + `OTHER`) без дублирования `ipset`/`MYNET_CLASSIFY`, 3-уровневое хранение в SQLite (`48ч` raw / `90д` hourly+daily), полную фоновую автосинхронизацию новых/удалённых/переименованных клиентов в `HealthMonitor`, расширение REST API, графики скорости и объёма на Дашборде и в «Клиентах», колонку трафика в «Маршрутах», автотесты и выкатку на `Server1` с пересборкой `iptables`.
 
 | ID       | Файл                   | Краткое описание                                                                                                                      | Изменяемые файлы (Scope)                                                                                                  | Depends on       | Статус        |
@@ -18,7 +33,7 @@
 | `12_7_1` | `tasks/task-12_7_1.md` | Деплой `12_6_1` (отменён пользователем, объединён с `12_9_1`)                                                                         | Git / `Server1`                                                                                                           | `12_6_1`         | `skipped`     |
 | `12_8_1` | `tasks/task-12_8_1.md` | Группировка (`route`/`client`) и множественные фильтры клиентов и маршрутов в `MetricsDB` и REST API (`api.py`) + unit-тесты          | `mynet/metrics_db.py`, `mynet/api.py`, `tests/test_metrics_db.py`, `tests/test_api.py`                                    | нет              | `done`        |
 | `12_8_2` | `tasks/task-12_8_2.md` | Переключатель «По маршрутам / По клиентам» и мультивыбор клиентов и маршрутов на Дашборде + стили и автотесты `test_webui.py`         | `webui/js/views/dashboard.js`, `webui/css/styles.css`, `tests/test_webui.py`                                              | `12_8_1`         | `done`        |
-| `12_9_1` | `tasks/task-12_9_1.md` | Финальная проверка, аудит безопасности, `git commit`/`push` (`12_6_1`+`12_8_1`+`12_8_2`) и обновление `Server1`                       | Git / `Server1`                                                                                                           | `12_8_2`         | `in_progress` |
+| `12_9_1` | `tasks/task-12_9_1.md` | Финальная проверка, аудит безопасности, `git commit`/`push` (`12_6_1`+`12_8_1`+`12_8_2`) и обновление `Server1`                       | Git / `Server1`                                                                                                           | `12_8_2`         | `done`        |
 
 ---
 

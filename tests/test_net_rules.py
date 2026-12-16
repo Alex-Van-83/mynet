@@ -9,6 +9,7 @@ import unittest
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
     CLIENT_OTHER_ID,
+    CONNMARK_FULL_MASK,
     CONNMARK_HIGH_MASK,
     CONNMARK_LOW_MASK,
     DIR_DIRECT_MARK,
@@ -428,17 +429,25 @@ class BuildNetworkPlanTests(unittest.TestCase):
             ],
         )
 
-        # Client 0 (cli_1) gets both r_high_prio and r_low_prio + direct + local
+        # Client 0 (cli_1) gets both r_high_prio (action=table -> 32-bit tunnel + DROP + fallback)
+        # and r_low_prio (action=direct -> /0xffff0000) + direct + local
         self.assertEqual(plan.client_stats_map, {"0": "cli_1", "1": "cli_2"})
+        self.assertEqual(
+            plan.interface_stats_map,
+            {"0x0100": "if_0", "0x0101": "if_1", "0x0102": "if_2"},
+        )
         c0_out_marks = [
             r[r.index("--mark") + 1]
             for r in plan.iptables_mangle
             if r[:2] == ["-A", f"{IPTABLES_STATS_CLIENT_OUT_PREFIX}0"]
         ]
+        r_high_mark = plan.direction_marks["r_high_prio"]
         self.assertEqual(
             c0_out_marks,
             [
-                f"0x{plan.direction_marks['r_high_prio']:08x}/0xffff0000",
+                f"0x{(r_high_mark | 0x0100):08x}/0xffffffff",
+                f"0x{(r_high_mark | DROP_MARK):08x}/0xffffffff",
+                f"0x{r_high_mark:08x}/0xffff0000",
                 f"0x{plan.direction_marks['r_low_prio']:08x}/0xffff0000",
                 "0x00020000/0xffff0000",
                 "0x00010000/0xffff0000",
@@ -1126,20 +1135,26 @@ class BuildNetworkPlanTests(unittest.TestCase):
             ],
         )
 
-        # Every leaf counter rule MUST end with -j RETURN and include only applicable routes
-        m_global = f"0x{plan.direction_marks['r_global']:08x}/0xffff0000"
+        # Every leaf counter rule MUST end with -j RETURN and include only applicable routes.
+        # r_global has action="table" (tbl_1 -> if_0=0x0100), so it expands to tunnel + DROP + fallback.
+        r_global_mark = plan.direction_marks["r_global"]
+        m_global_block = [
+            f"0x{(r_global_mark | 0x0100):08x}/0xffffffff",
+            f"0x{(r_global_mark | DROP_MARK):08x}/0xffffffff",
+            f"0x{r_global_mark:08x}/0xffff0000",
+        ]
         m_c1 = f"0x{plan.direction_marks['r_cli1_only']:08x}/0xffff0000"
         m_c2 = f"0x{plan.direction_marks['r_cli2_only']:08x}/0xffff0000"
         m_direct = "0x00020000/0xffff0000"
         m_local = "0x00010000/0xffff0000"
 
         for chain_name, expected_marks in (
-            ("MYNET_SCO_0", [m_global, m_c1, m_direct, m_local]),
-            ("MYNET_SCI_0", [m_global, m_c1, m_direct, m_local]),
-            ("MYNET_SCO_1", [m_global, m_c2, m_direct, m_local]),
-            ("MYNET_SCI_1", [m_global, m_c2, m_direct, m_local]),
-            (IPTABLES_STATS_OTHER_OUT_CHAIN, [m_global, m_direct, m_local]),
-            (IPTABLES_STATS_OTHER_IN_CHAIN, [m_global, m_direct, m_local]),
+            ("MYNET_SCO_0", [*m_global_block, m_c1, m_direct, m_local]),
+            ("MYNET_SCI_0", [*m_global_block, m_c1, m_direct, m_local]),
+            ("MYNET_SCO_1", [*m_global_block, m_c2, m_direct, m_local]),
+            ("MYNET_SCI_1", [*m_global_block, m_c2, m_direct, m_local]),
+            (IPTABLES_STATS_OTHER_OUT_CHAIN, [*m_global_block, m_direct, m_local]),
+            (IPTABLES_STATS_OTHER_IN_CHAIN, [*m_global_block, m_direct, m_local]),
         ):
             rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", chain_name]]
             self.assertEqual(
@@ -1207,6 +1222,97 @@ class BuildNetworkPlanTests(unittest.TestCase):
                 ["-A", IPTABLES_STATS_OUT_CHAIN, "-g", IPTABLES_STATS_OTHER_OUT_CHAIN],
             ],
         )
+
+    def test_32bit_stats_rules_for_table_routes_including_offline_and_disabled(self) -> None:
+        self.assertEqual(CONNMARK_FULL_MASK, 0xFFFFFFFF)
+        settings = _sample_settings(
+            interfaces=[
+                {"id": "if_nl1", "name": "NL-1", "linux_iface": "mynet0", "enabled": True},
+                {"id": "if_nl2", "name": "NL-2", "linux_iface": "mynet1", "enabled": True},
+                {"id": "if_de1", "name": "DE-1", "linux_iface": "mynet2", "enabled": False},
+            ],
+            tables=[
+                {
+                    "id": "tbl_mix",
+                    "name": "Mix Pool",
+                    "interface_ids": ["if_nl1", "if_nl2", "if_de1", "if_nl1"],
+                }
+            ],
+            routes=[
+                {
+                    "id": "r_tbl",
+                    "name": "Table Route",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_mix",
+                },
+                {
+                    "id": "r_dir",
+                    "name": "Direct Route",
+                    "priority": 20,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_b"],
+                    "action": "direct",
+                    "table_id": None,
+                },
+                {
+                    "id": "r_drp",
+                    "name": "Drop Route",
+                    "priority": 30,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": [],
+                    "action": "drop",
+                    "table_id": None,
+                },
+            ],
+        )
+        # if_nl1 ONLINE, if_nl2 OFFLINE, if_de1 disabled -> ALL 3 must still get 32-bit stats rules
+        plan = build_network_plan(
+            settings,
+            tunnel_online_map={"if_nl1": True, "if_nl2": False},
+            active_linux_ifaces={"mynet0", "mynet1"},
+        )
+
+        self.assertEqual(
+            plan.interface_stats_map,
+            {"0x0100": "if_nl1", "0x0101": "if_nl2", "0x0102": "if_de1"},
+        )
+        # Only if_nl1 is routable -> MYNET_CLASSIFY/MYNET_R_0 routes directly to 0x0100 without MYNET_TBL_0
+        self.assertFalse(any(c.startswith("MYNET_TBL_") for c in plan.custom_chains["mangle"]))
+
+        r_tbl_mark = plan.direction_marks["r_tbl"]
+        r_dir_mark = plan.direction_marks["r_dir"]
+        r_drp_mark = plan.direction_marks["r_drp"]
+        expected_marks = [
+            f"0x{(r_tbl_mark | 0x0100):08x}/0xffffffff",
+            f"0x{(r_tbl_mark | 0x0101):08x}/0xffffffff",
+            f"0x{(r_tbl_mark | 0x0102):08x}/0xffffffff",
+            f"0x{(r_tbl_mark | DROP_MARK):08x}/0xffffffff",
+            f"0x{r_tbl_mark:08x}/0xffff0000",
+            f"0x{r_dir_mark:08x}/0xffff0000",
+            f"0x{r_drp_mark:08x}/0xffff0000",
+            "0x00020000/0xffff0000",
+            "0x00010000/0xffff0000",
+        ]
+        for chain_name in (
+            "MYNET_SCO_0",
+            "MYNET_SCI_0",
+            IPTABLES_STATS_OTHER_OUT_CHAIN,
+            IPTABLES_STATS_OTHER_IN_CHAIN,
+        ):
+            rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", chain_name]]
+            self.assertEqual(
+                rules,
+                [
+                    ["-A", chain_name, "-m", "connmark", "--mark", mark, "-j", "RETURN"]
+                    for mark in expected_marks
+                ],
+            )
 
 
 class ParseMynetStatsTests(unittest.TestCase):
@@ -1340,8 +1446,124 @@ class ParseMynetStatsTests(unittest.TestCase):
         )
         self.assertIsInstance(snapshot, StatsSnapshot)
         self.assertEqual(snapshot.client_routes, {})
+        self.assertEqual(snapshot.client_route_interfaces, {})
         self.assertEqual(snapshot["r_legacy"], TrafficCounter(packets=100, bytes=50000))
         self.assertEqual(snapshot["local"], TrafficCounter(packets=20, bytes=1000))
+
+    def test_parse_mynet_mangle_stats_output_32bit_mixed_masks_and_snapshot_compat(self) -> None:
+        raw = "\n".join(
+            [
+                "Chain MYNET_STATS (3 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      80      40000 MYNET_SC_OUT  all  --  awg0   *       0.0.0.0/0            0.0.0.0/0",
+                "     200     800000 MYNET_SC_IN   all  --  *      awg0    0.0.0.0/0            0.0.0.0/0",
+                "",
+                "Chain MYNET_SCI_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     100     500000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340100/0xffffffff",
+                "      60     240000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340101/0xffffffff",
+                "       5       1500 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340200/0xffffffff",
+                "       7       2100 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340199/0xffffffff",
+                "       8       2400 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340000/0xffff0000",
+                "      20      10000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "       9       9000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x100/0xffff",
+                "",
+                "Chain MYNET_SCO_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      40      20000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340100/0xffffffff",
+                "      30      15000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340101/0xffffffff",
+                "       2        600 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340200/0xffffffff",
+                "       3        900 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340000/0xffff0000",
+                "       5       2500 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "",
+                "Chain MYNET_SCI_OTHER (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      11      11000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340102/0xffffffff",
+            ]
+        )
+        direction_marks = {
+            "local": DIR_LOCAL_MARK,
+            "direct": DIR_DIRECT_MARK,
+            "route_eu": 0x12340000,
+        }
+        client_stats_map = {"0": "cli_1"}
+        # Mix canonical 4-digit hex, short hex, and decimal string keys
+        interface_stats_map = {
+            "0x0100": "if_nl1",
+            "0x101": "if_nl2",
+            "258": "if_de1",
+        }
+
+        snapshot = parse_mynet_mangle_stats_output(
+            raw,
+            direction_marks,
+            client_stats_map=client_stats_map,
+            interface_stats_map=interface_stats_map,
+        )
+
+        # 3D matrix entries
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "route_eu", "if_nl1")],
+            ClientRouteCounter(rx_packets=100, rx_bytes=500000, tx_packets=40, tx_bytes=20000),
+        )
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "route_eu", "if_nl2")],
+            ClientRouteCounter(rx_packets=60, rx_bytes=240000, tx_packets=30, tx_bytes=15000),
+        )
+        # DROP_MARK (5/1500 RX, 2/600 TX) + unknown 0x0199 (7/2100 RX) + fallback 0xffff0000 (8/2400 RX, 3/900 TX)
+        # all land in interface_id == ""
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "route_eu", "")],
+            ClientRouteCounter(rx_packets=20, rx_bytes=6000, tx_packets=5, tx_bytes=1500),
+        )
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "direct", "")],
+            ClientRouteCounter(rx_packets=20, rx_bytes=10000, tx_packets=5, tx_bytes=2500),
+        )
+        self.assertEqual(
+            snapshot.client_route_interfaces[(CLIENT_OTHER_ID, "route_eu", "if_de1")],
+            ClientRouteCounter(rx_packets=11, rx_bytes=11000, tx_packets=0, tx_bytes=0),
+        )
+
+        # 2D client_routes is exact sum across all interface_id
+        self.assertEqual(
+            snapshot.client_routes[("cli_1", "route_eu")],
+            ClientRouteCounter(rx_packets=180, rx_bytes=746000, tx_packets=75, tx_bytes=36500),
+        )
+        self.assertEqual(
+            snapshot.client_routes[(CLIENT_OTHER_ID, "route_eu")],
+            ClientRouteCounter(rx_packets=11, rx_bytes=11000, tx_packets=0, tx_bytes=0),
+        )
+        self.assertEqual(
+            snapshot.client_routes[("cli_1", "direct")],
+            ClientRouteCounter(rx_packets=20, rx_bytes=10000, tx_packets=5, tx_bytes=2500),
+        )
+
+        # 1D directions is exact sum across all clients and interfaces (and ignores 0xffff mask row)
+        self.assertEqual(
+            snapshot["route_eu"],
+            TrafficCounter(packets=180 + 75 + 11, bytes=746000 + 36500 + 11000),
+        )
+        self.assertEqual(snapshot["direct"], TrafficCounter(packets=25, bytes=12500))
+        self.assertNotIn("mark_0x00000100", snapshot)
+
+        # Backward compatibility: constructing StatsSnapshot with only client_routes auto-populates 3D fallback
+        legacy_snap = StatsSnapshot(
+            {"route_eu": TrafficCounter(packets=10, bytes=1000)},
+            client_routes={
+                ("cli_1", "route_eu"): ClientRouteCounter(
+                    rx_packets=6, rx_bytes=600, tx_packets=4, tx_bytes=400
+                )
+            },
+        )
+        self.assertEqual(
+            legacy_snap.client_route_interfaces,
+            {
+                ("cli_1", "route_eu", ""): ClientRouteCounter(
+                    rx_packets=6, rx_bytes=600, tx_packets=4, tx_bytes=400
+                )
+            },
+        )
 
 
 class NetRulesExecutorTests(unittest.TestCase):
@@ -1643,6 +1865,64 @@ class NetRulesExecutorTests(unittest.TestCase):
         self.assertTrue(iptables_calls)
         for call in iptables_calls:
             self.assertEqual(call[:3], ["iptables", "-w", "5"])
+
+    def test_apply_plan_merges_previous_interface_stats_map_for_pre_flush(self) -> None:
+        settings = _sample_settings(
+            interfaces=[{"id": "if_new", "name": "New", "linux_iface": "mynet0", "enabled": True}],
+            tables=[{"id": "tbl_1", "name": "Single", "interface_ids": ["if_new"]}],
+            routes=[
+                {
+                    "id": "r_test",
+                    "name": "Test",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": [],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                }
+            ],
+        )
+        plan = build_network_plan(settings)
+        route_mark = plan.direction_marks["r_test"]
+        # Old iptables had 0x0100 -> if_old (reassigned) and 0x0101 -> if_removed (deleted)
+        stats_stdout = "\n".join(
+            [
+                "Chain MYNET_SCI_0 (1 references)",
+                " pkts bytes target prot opt in out source destination",
+                f" 50 50000 RETURN all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x{(route_mark | 0x0100):08x}/0xffffffff",
+                f" 20 20000 RETURN all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x{(route_mark | 0x0101):08x}/0xffffffff",
+            ]
+        )
+        recorded: list[list[str]] = []
+        responses = {
+            ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"): CommandResult(0, stats_stdout, ""),
+            ("iptables", "-w", "5", "-t", "mangle", "-S"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "filter", "-S"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "nat", "-S"): CommandResult(0, "", ""),
+            ("ip", "-4", "rule", "show"): CommandResult(0, "0:\tfrom all lookup local\n", ""),
+            ("ip", "-4", "route", "show", "table", "all"): CommandResult(0, "", ""),
+        }
+        docker = AmneziaDockerClient(runner=self._make_fake_runner(responses, recorded))
+        executor = NetRulesExecutor(docker)
+
+        returned = executor.apply_plan(
+            "amnezia-awg2",
+            plan,
+            previous_interface_stats_map={"0x0100": "if_old", "0x0101": "if_removed"},
+        )
+        self.assertEqual(
+            returned.client_route_interfaces[("cli_1", "r_test", "if_old")],
+            ClientRouteCounter(rx_packets=50, rx_bytes=50000),
+        )
+        self.assertEqual(
+            returned.client_route_interfaces[("cli_1", "r_test", "if_removed")],
+            ClientRouteCounter(rx_packets=20, rx_bytes=20000),
+        )
+        self.assertEqual(
+            returned.client_routes[("cli_1", "r_test")],
+            ClientRouteCounter(rx_packets=70, rx_bytes=70000),
+        )
 
 
 if __name__ == "__main__":

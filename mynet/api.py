@@ -41,6 +41,7 @@ from mynet.metrics_db import (
     VALID_CLIENT_ROUTE_GROUP_BY,
     VALID_ENTITY_TYPES,
     MetricsDB,
+    bytes_delta_to_mbps,
 )
 from mynet.store import SettingsStore
 
@@ -59,6 +60,7 @@ __all__ = [
 
 _VALID_HISTORY_TYPES: tuple[str, ...] = (
     "tunnels",
+    "tunnels_traffic",
     "clients",
     "routes",
     "client_routes",
@@ -66,6 +68,7 @@ _VALID_HISTORY_TYPES: tuple[str, ...] = (
     "daily",
     "incidents",
 )
+_VALID_TUNNELS_TRAFFIC_GROUP_BY: tuple[str, ...] = ("tunnel", "table")
 
 _METHODS_WITH_JSON_BODY: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 _PARAM_PLACEHOLDER_RE: re.Pattern[str] = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
@@ -258,6 +261,11 @@ class MyNetAPIService:
         # Monitoring & metrics endpoints
         self._register_route("GET", "/api/dashboard", self._handle_dashboard)
         self._register_route("GET", "/api/metrics/tunnels", self._handle_metrics_tunnels)
+        self._register_route(
+            "GET",
+            "/api/metrics/tunnels-tree",
+            self._handle_metrics_tunnels_tree,
+        )
         self._register_route("GET", "/api/metrics/clients", self._handle_metrics_clients)
         self._register_route("GET", "/api/metrics/routes", self._handle_metrics_routes)
         self._register_route(
@@ -711,6 +719,23 @@ class MyNetAPIService:
             body={"tunnels": self.health_monitor.get_tunnels_snapshot()},
         )
 
+    def _handle_metrics_tunnels_tree(self, ctx: RequestContext) -> APIResponse:
+        client_ids = self._parse_str_list_query(ctx.query, "client_id", "client_ids")
+        direction_ids = self._parse_str_list_query(ctx.query, "direction_id", "direction_ids")
+        days = self._parse_int_query(
+            ctx.query,
+            "days",
+            30,
+            min_value=1,
+            max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+        )
+        snapshot = self.health_monitor.get_tunnels_tree_snapshot(
+            client_ids=client_ids or None,
+            direction_ids=direction_ids or None,
+            days=days,
+        )
+        return APIResponse(status=200, body=snapshot)
+
     def _handle_metrics_clients(self, ctx: RequestContext) -> APIResponse:
         days = self._parse_int_query(
             ctx.query,
@@ -854,6 +879,7 @@ class MyNetAPIService:
             if not client_ids and entity_id is not None:
                 client_ids = [entity_id]
             direction_ids = self._parse_str_list_query(ctx.query, "direction_id", "direction_ids")
+            interface_ids = self._parse_str_list_query(ctx.query, "interface_id", "interface_ids")
             group_by = self._parse_optional_str_query(ctx.query, "group_by") or "route"
             if group_by not in VALID_CLIENT_ROUTE_GROUP_BY:
                 raise BadRequestError(
@@ -901,6 +927,7 @@ class MyNetAPIService:
             effective_granularity, items = self.metrics_db.get_client_route_history(
                 client_ids=client_ids or None,
                 direction_ids=direction_ids or None,
+                interface_ids=interface_ids or None,
                 group_by=group_by,
                 hours=hours_opt,
                 days=days_opt,
@@ -914,6 +941,159 @@ class MyNetAPIService:
                     "client_id": client_ids[0] if len(client_ids) == 1 else None,
                     "client_ids": client_ids,
                     "direction_id": direction_ids[0] if len(direction_ids) == 1 else None,
+                    "direction_ids": direction_ids,
+                    "interface_ids": interface_ids,
+                    "hours": hours_opt,
+                    "days": days_opt,
+                    "granularity": effective_granularity,
+                    "items": items,
+                },
+            )
+
+        if history_type == "tunnels_traffic":
+            client_ids = self._parse_str_list_query(ctx.query, "client_id", "client_ids")
+            direction_ids = self._parse_str_list_query(ctx.query, "direction_id", "direction_ids")
+            group_by = self._parse_optional_str_query(ctx.query, "group_by") or "tunnel"
+            if group_by not in _VALID_TUNNELS_TRAFFIC_GROUP_BY:
+                raise BadRequestError(
+                    f"Неподдерживаемый параметр group_by: {group_by!r}.",
+                    code="INVALID_QUERY_PARAM",
+                    details={
+                        "param": "group_by",
+                        "value": group_by,
+                        "allowed": list(_VALID_TUNNELS_TRAFFIC_GROUP_BY),
+                    },
+                )
+
+            granularity = self._parse_optional_str_query(ctx.query, "granularity") or "auto"
+            if granularity not in VALID_CLIENT_ROUTE_GRANULARITIES:
+                raise BadRequestError(
+                    f"Неподдерживаемый параметр granularity: {granularity!r}.",
+                    code="INVALID_QUERY_PARAM",
+                    details={
+                        "param": "granularity",
+                        "value": granularity,
+                        "allowed": list(VALID_CLIENT_ROUTE_GRANULARITIES),
+                    },
+                )
+
+            hours_opt = None
+            if self._parse_optional_str_query(ctx.query, "hours") is not None:
+                hours_opt = self._parse_int_query(
+                    ctx.query,
+                    "hours",
+                    24,
+                    min_value=1,
+                    max_value=CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24,
+                )
+
+            days_opt = None
+            if self._parse_optional_str_query(ctx.query, "days") is not None:
+                days_opt = self._parse_int_query(
+                    ctx.query,
+                    "days",
+                    30,
+                    min_value=1,
+                    max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+                )
+
+            if group_by == "tunnel":
+                effective_granularity, items = self.metrics_db.get_client_route_history(
+                    client_ids=client_ids or None,
+                    direction_ids=direction_ids or None,
+                    group_by="interface",
+                    exclude_empty_interface=True,
+                    hours=hours_opt,
+                    days=days_opt,
+                    granularity=granularity,
+                )
+            else:
+                route_to_table: dict[str, str] = {}
+                for route in self.store.list_routes():
+                    if not isinstance(route, Mapping):
+                        continue
+                    if str(route.get("action") or "").strip() != "table":
+                        continue
+                    rid = str(route.get("id") or "").strip()
+                    tid = str(route.get("table_id") or "").strip()
+                    if rid and tid:
+                        route_to_table[rid] = tid
+
+                effective_granularity, raw_items = self.metrics_db.get_direction_interface_history(
+                    client_ids=client_ids or None,
+                    direction_ids=direction_ids or None,
+                    hours=hours_opt,
+                    days=days_opt,
+                    granularity=granularity,
+                    exclude_empty_interface=True,
+                )
+
+                buckets: dict[tuple[int, str], dict[str, Any]] = {}
+                for row in raw_items:
+                    did = str(row.get("direction_id") or "")
+                    table_id = route_to_table.get(did)
+                    if not table_id:
+                        continue
+                    ts_val = int(row["ts"])
+                    bucket_key = (ts_val, table_id)
+                    acc = buckets.get(bucket_key)
+                    if acc is None:
+                        acc = {
+                            "ts": ts_val,
+                            "day": str(row.get("day") or ""),
+                            "group_id": table_id,
+                            "table_id": table_id,
+                            "rx_bytes": 0,
+                            "tx_bytes": 0,
+                            "total_bytes": 0,
+                            "rx_mbps": 0.0,
+                            "tx_mbps": 0.0,
+                            "max_rx_mbps": 0.0,
+                            "max_tx_mbps": 0.0,
+                        }
+                        buckets[bucket_key] = acc
+                    acc["rx_bytes"] += int(row.get("rx_bytes", 0))
+                    acc["tx_bytes"] += int(row.get("tx_bytes", 0))
+                    acc["total_bytes"] += int(row.get("total_bytes", 0))
+                    acc["rx_mbps"] += float(row.get("rx_mbps", 0.0))
+                    acc["tx_mbps"] += float(row.get("tx_mbps", 0.0))
+                    acc["max_rx_mbps"] += float(row.get("max_rx_mbps", 0.0))
+                    acc["max_tx_mbps"] += float(row.get("max_tx_mbps", 0.0))
+
+                items = []
+                for (_ts_val, _table_id), acc in sorted(buckets.items(), key=lambda pair: pair[0]):
+                    if effective_granularity == "hourly":
+                        rx_mbps = bytes_delta_to_mbps(acc["rx_bytes"], 3600.0)
+                        tx_mbps = bytes_delta_to_mbps(acc["tx_bytes"], 3600.0)
+                    elif effective_granularity == "daily":
+                        rx_mbps = bytes_delta_to_mbps(acc["rx_bytes"], 86400.0)
+                        tx_mbps = bytes_delta_to_mbps(acc["tx_bytes"], 86400.0)
+                    else:
+                        rx_mbps = round(acc["rx_mbps"], 4)
+                        tx_mbps = round(acc["tx_mbps"], 4)
+                    items.append(
+                        {
+                            "ts": acc["ts"],
+                            "day": acc["day"],
+                            "group_id": acc["group_id"],
+                            "table_id": acc["table_id"],
+                            "rx_bytes": acc["rx_bytes"],
+                            "tx_bytes": acc["tx_bytes"],
+                            "total_bytes": acc["total_bytes"],
+                            "rx_mbps": rx_mbps,
+                            "tx_mbps": tx_mbps,
+                            "total_mbps": round(rx_mbps + tx_mbps, 4),
+                            "max_rx_mbps": round(acc["max_rx_mbps"], 4),
+                            "max_tx_mbps": round(acc["max_tx_mbps"], 4),
+                        }
+                    )
+
+            return APIResponse(
+                status=200,
+                body={
+                    "type": "tunnels_traffic",
+                    "group_by": group_by,
+                    "client_ids": client_ids,
                     "direction_ids": direction_ids,
                     "hours": hours_opt,
                     "days": days_opt,

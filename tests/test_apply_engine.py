@@ -22,6 +22,7 @@ from mynet.constants import (
     DIR_LOCAL_MARK,
     DNSMASQ_CONF_PATH,
     DNSMASQ_PID_PATH,
+    DROP_MARK,
     IPTABLES_STATS_CHAIN,
     MyNetError,
 )
@@ -850,6 +851,10 @@ class TestApplyEngineIntegration(unittest.TestCase):
         self.assertEqual(result.client_stats_map, {"0": "cli_live"})
         self.assertEqual(result.to_dict()["client_stats_map"], {"0": "cli_live"})
         self.assertEqual(saved_state["client_stats_map"], {"0": "cli_live"})
+        expected_iface_map = {"0x0100": self.iface0["id"], "0x0101": self.iface1["id"]}
+        self.assertEqual(result.interface_stats_map, expected_iface_map)
+        self.assertEqual(result.to_dict()["interface_stats_map"], expected_iface_map)
+        self.assertEqual(saved_state["interface_stats_map"], expected_iface_map)
         self.assertEqual(saved_state["last_apply_result"], result.to_dict())
         self.assertEqual(self.engine.get_last_apply_result(), result.to_dict())
 
@@ -1388,6 +1393,119 @@ class TestApplyEngineIntegration(unittest.TestCase):
         # Missing or non-mapping client_stats_map gracefully defaults to empty dict
         self.assertEqual(RuntimeState.from_dict({}).client_stats_map, {})
         self.assertEqual(RuntimeState.from_dict({"client_stats_map": ["bad"]}).client_stats_map, {})
+
+    def test_runtime_state_interface_stats_map_serialization_and_validation(self) -> None:
+        state = RuntimeState(
+            direction_marks={"local": DIR_LOCAL_MARK},
+            interface_stats_map={"0x0100": "if_nl1", "0x0101": "if_de1"},
+            ip_rule_base_priority=10000,
+        )
+        as_dict = state.to_dict()
+        self.assertEqual(
+            as_dict["interface_stats_map"],
+            {"0x0100": "if_nl1", "0x0101": "if_de1"},
+        )
+
+        raw_payload: dict[str, Any] = {
+            "direction_marks": {"local": DIR_LOCAL_MARK},
+            "interface_stats_map": {
+                " 0x0100 ": " if_nl1 ",
+                "0x0101": "if_de1",
+                "": "empty_key",
+                "0x0102": "   ",
+                "0x0103": 12345,
+                260: "non_str_key",
+            },
+        }
+        restored = RuntimeState.from_dict(raw_payload)
+        self.assertEqual(
+            restored.interface_stats_map,
+            {"0x0100": "if_nl1", "0x0101": "if_de1"},
+        )
+
+        self.assertEqual(RuntimeState.from_dict({}).interface_stats_map, {})
+        self.assertEqual(
+            RuntimeState.from_dict({"interface_stats_map": ["bad"]}).interface_stats_map,
+            {},
+        )
+
+    def test_interface_stats_map_persistence_and_3d_pre_flush_snapshot(self) -> None:
+        first = self.engine.apply()
+        self.assertTrue(first.ok)
+        expected_iface_map = {"0x0100": self.iface0["id"], "0x0101": self.iface1["id"]}
+        self.assertEqual(first.interface_stats_map, expected_iface_map)
+        route_mark = first.direction_marks[self.route_table["id"]]
+
+        # Populate 32-bit per-tunnel counters + DROP_MARK + fallback in MYNET_SCI_0 / MYNET_SCO_0
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_0", route_mark | 0x0100, 100, 500000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_0", route_mark | 0x0100, 20, 10000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_0", route_mark | 0x0101, 50, 250000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_0", route_mark | 0x0101, 10, 5000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_0", route_mark | DROP_MARK, 3, 900)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_0", route_mark, 2, 600)
+
+        # Remove iface1 from table & delete it before re-apply to prove pre-flush uses saved interface_stats_map
+        self.store.update_table(
+            self.table["id"],
+            name=self.table["name"],
+            interface_ids=[self.iface0["id"]],
+        )
+        self.store.delete_interface(self.iface1["id"])
+
+        reloaded_engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+
+        captured: list[StatsSnapshot] = []
+        second = reloaded_engine.apply(on_before_iptables_flush=lambda snap: captured.append(snap))
+        self.assertTrue(second.ok)
+        self.assertEqual(second.interface_stats_map, {"0x0100": self.iface0["id"]})
+        self.assertEqual(len(captured), 1)
+
+        snap = captured[0]
+        self.assertIsInstance(snap, StatsSnapshot)
+        self.assertEqual(
+            snap.client_route_interfaces[("cli_live", self.route_table["id"], self.iface0["id"])],
+            ClientRouteCounter(rx_packets=100, rx_bytes=500000, tx_packets=20, tx_bytes=10000),
+        )
+        self.assertEqual(
+            snap.client_route_interfaces[("cli_live", self.route_table["id"], self.iface1["id"])],
+            ClientRouteCounter(rx_packets=50, rx_bytes=250000, tx_packets=10, tx_bytes=5000),
+        )
+        self.assertEqual(
+            snap.client_route_interfaces[("cli_live", self.route_table["id"], "")],
+            ClientRouteCounter(rx_packets=3, rx_bytes=900, tx_packets=2, tx_bytes=600),
+        )
+        self.assertEqual(
+            snap.client_routes[("cli_live", self.route_table["id"])],
+            ClientRouteCounter(rx_packets=153, rx_bytes=750900, tx_packets=32, tx_bytes=15600),
+        )
+        self.assertEqual(snap[self.route_table["id"]], TrafficCounter(185, 766500))
+
+        # Verify uninstall passes interface_stats_map to snapshot_stats and delivers 3D StatsSnapshot
+        self.fake_env.chain_stats_counters.clear()
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_0", route_mark | 0x0100, 40, 80000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_0", route_mark | 0x0100, 10, 5000)
+
+        uninstall_captured: list[StatsSnapshot] = []
+        unres = reloaded_engine.uninstall(
+            on_before_iptables_flush=lambda snap: uninstall_captured.append(snap)
+        )
+        self.assertTrue(unres.ok)
+        self.assertEqual(len(uninstall_captured), 1)
+        un_snap = uninstall_captured[0]
+        self.assertEqual(
+            un_snap.client_route_interfaces[("cli_live", self.route_table["id"], self.iface0["id"])],
+            ClientRouteCounter(rx_packets=40, rx_bytes=80000, tx_packets=10, tx_bytes=5000),
+        )
+        self.assertEqual(un_snap[self.route_table["id"]], TrafficCounter(50, 85000))
+        saved_after_uninstall = json.loads(self.runtime_state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_after_uninstall["interface_stats_map"], {"0x0100": self.iface0["id"]})
 
     def test_client_stats_map_persistence_and_stats_snapshot_pre_flush(self) -> None:
         first = self.engine.apply()

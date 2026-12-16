@@ -56,11 +56,19 @@ const ROUTE_CHART_DIRS = [
   { id: 'tx', label: '↑ Отдано' },
 ];
 
+const TUNNEL_GROUP_BY = [
+  { id: 'table', label: 'По таблицам' },
+  { id: 'tunnel', label: 'По туннелям' },
+];
+
 const TUNNEL_METRICS = [
   { id: 'speed', label: 'Скорость (Мбит/с)' },
+  { id: 'volume', label: 'Объём' },
   { id: 'rtt', label: 'Задержка RTT (мс)' },
   { id: 'loss', label: 'Потери (%)' },
 ];
+
+const MULTISELECT_KINDS = ['clients', 'routes', 'tunnel-clients', 'tunnel-routes'];
 
 const SYSTEM_MODES = [
   { id: 'resources', label: 'RAM и Conntrack (%)' },
@@ -688,6 +696,213 @@ function renderKpiCardsHtml(dashboard) {
   `;
 }
 
+function renderTunnelsTreeHtml(tunnelsTree, dashboard, collapsedTableIds, periodText) {
+  const dashTunnels = Array.isArray(dashboard?.tunnels) ? dashboard.tunnels : [];
+  if (!tunnelsTree || typeof tunnelsTree !== 'object') {
+    return renderTunnelsTableHtml(dashboard);
+  }
+
+  const tables = Array.isArray(tunnelsTree.tables) ? tunnelsTree.tables : [];
+  const unassignedNode =
+    tunnelsTree.unassigned &&
+    typeof tunnelsTree.unassigned === 'object' &&
+    Array.isArray(tunnelsTree.unassigned.tunnels) &&
+    tunnelsTree.unassigned.tunnels.length > 0
+      ? tunnelsTree.unassigned
+      : null;
+
+  if (!tables.length && !unassignedNode) {
+    if (dashTunnels.length > 0) {
+      return renderTunnelsTableHtml(dashboard);
+    }
+    return `
+      <div class="panel-body">
+        ${renderEmptyState({
+          iconName: 'tunnel',
+          title: 'Upstream-туннели ещё не настроены',
+          description:
+            'Добавьте хотя бы один AmneziaWG-туннель в разделе «Туннели», чтобы маршрутизировать трафик и отслеживать его состояние.',
+          actionHtml: `<button type="button" class="btn btn-primary btn-sm" data-nav-tunnels>${icon('plus')}<span>Перейти в «Туннели»</span></button>`,
+        })}
+      </div>
+    `;
+  }
+
+  const collapsedSet = collapsedTableIds instanceof Set ? collapsedTableIds : new Set();
+  const chevronSvg =
+    '<svg class="tree-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+
+  const groups = [...tables];
+  if (unassignedNode) {
+    groups.push(unassignedNode);
+  }
+
+  const rowsParts = [];
+
+  for (const group of groups) {
+    const groupId = String(group?.id || '').trim() || '__unassigned__';
+    const isUnassigned = groupId === '__unassigned__';
+    const groupName = String(group?.name || (isUnassigned ? 'Без таблицы' : groupId));
+    const childTunnels = Array.isArray(group?.tunnels) ? group.tunnels : [];
+    const totalCount = toNonNegNumber(
+      group?.total_count !== undefined ? group.total_count : childTunnels.length
+    );
+    const onlineCount = toNonNegNumber(group?.online_count);
+    const killSwitchActive = Boolean(group?.kill_switch_active) && !isUnassigned;
+    const isCollapsed = collapsedSet.has(groupId);
+
+    const statusBadgeCls =
+      totalCount === 0
+        ? 'badge-neutral'
+        : onlineCount === totalCount
+          ? 'badge-online'
+          : onlineCount === 0
+            ? 'badge-danger'
+            : 'badge-warning';
+
+    const parentLossNum = toFiniteNumber(group?.packet_loss_pct);
+    const parentLossCls =
+      parentLossNum === null
+        ? 'text-muted'
+        : parentLossNum >= 20
+          ? 'text-danger'
+          : parentLossNum > 0
+            ? 'text-warning'
+            : 'text-secondary';
+
+    const parentOutages = toNonNegNumber(group?.outages_24h);
+    const parentOutagesCls = parentOutages > 0 ? 'text-danger' : 'text-muted';
+    const parentRxBytes = toNonNegNumber(group?.rx_bytes);
+    const parentTxBytes = toNonNegNumber(group?.tx_bytes);
+
+    const parentRowCls = [
+      'tree-row-parent',
+      isCollapsed ? 'is-collapsed' : '',
+      isUnassigned ? 'is-unassigned' : '',
+      killSwitchActive ? 'is-kill-switch' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const killSwitchHtml = killSwitchActive
+      ? '<span class="badge badge-danger"><span class="status-dot"></span>Kill-Switch</span>'
+      : '';
+
+    rowsParts.push(`
+      <tr class="${parentRowCls}" data-tree-toggle="${escapeHtml(groupId)}">
+        <td>
+          <div class="tree-parent-cell">
+            <button
+              type="button"
+              class="tree-toggle-btn${isCollapsed ? ' is-collapsed' : ''}"
+              data-tree-toggle="${escapeHtml(groupId)}"
+              aria-expanded="${isCollapsed ? 'false' : 'true'}"
+              aria-label="${isCollapsed ? 'Развернуть' : 'Свернуть'} ${escapeHtml(groupName)}"
+            >${chevronSvg}</button>
+            <span class="tree-parent-name">${escapeHtml(groupName)}</span>
+            <span class="tree-parent-meta">${totalCount} тунн.</span>
+            ${killSwitchHtml}
+          </div>
+        </td>
+        <td>
+          <span class="badge ${statusBadgeCls}"><span class="status-dot"></span>${onlineCount}/${totalCount} ONLINE</span>
+        </td>
+        <td class="mono">${escapeHtml(formatRtt(group?.avg_rtt_ms))}</td>
+        <td class="mono ${parentLossCls}">${escapeHtml(formatPercent(group?.packet_loss_pct))}</td>
+        <td class="mono">
+          <div>↓ ${escapeHtml(formatMbps(group?.rx_mbps))}</div>
+          <div class="cell-sub">↑ ${escapeHtml(formatMbps(group?.tx_mbps))}</div>
+        </td>
+        <td class="mono">
+          <div>↓ ${escapeHtml(formatBytes(parentRxBytes))}</div>
+          <div class="cell-sub">↑ ${escapeHtml(formatBytes(parentTxBytes))}</div>
+        </td>
+        <td class="text-muted">—</td>
+        <td class="mono text-right ${parentOutagesCls}">${parentOutages}</td>
+      </tr>
+    `);
+
+    for (let idx = 0; idx < childTunnels.length; idx += 1) {
+      const tunnel = childTunnels[idx];
+      const id = String(tunnel?.id || '');
+      const name = String(tunnel?.name || id || 'Туннель');
+      const linuxIface = String(tunnel?.linux_iface || '—');
+      const status = String(tunnel?.status || 'DISABLED').toUpperCase();
+      const isDisabled = status === 'DISABLED';
+      const isLastChild = idx === childTunnels.length - 1;
+
+      const lossNum = toFiniteNumber(tunnel?.packet_loss_pct);
+      const lossCls =
+        lossNum === null
+          ? 'text-muted'
+          : lossNum >= 20
+            ? 'text-danger'
+            : lossNum > 0
+              ? 'text-warning'
+              : 'text-secondary';
+
+      const outages = toNonNegNumber(tunnel?.outages_24h);
+      const outagesCls = outages > 0 ? 'text-danger' : 'text-muted';
+      const rxBytes = toNonNegNumber(tunnel?.rx_bytes);
+      const txBytes = toNonNegNumber(tunnel?.tx_bytes);
+      const handshakeText = isDisabled
+        ? '—'
+        : formatHandshakeAge(tunnel?.handshake_age_sec);
+
+      const childRowCls = [
+        'tree-row-child',
+        isCollapsed ? 'is-collapsed' : '',
+        isDisabled ? 'row-disabled' : '',
+        isLastChild ? 'is-last-child' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      rowsParts.push(`
+        <tr class="${childRowCls}" data-tree-parent="${escapeHtml(groupId)}">
+          <td class="tree-child-cell">
+            <div class="cell-primary">${escapeHtml(name)}</div>
+            <div class="cell-sub mono">${escapeHtml(linuxIface)}</div>
+          </td>
+          <td>${statusBadge(status)}</td>
+          <td class="mono">${escapeHtml(formatRtt(tunnel?.rtt_ms))}</td>
+          <td class="mono ${lossCls}">${escapeHtml(formatPercent(tunnel?.packet_loss_pct))}</td>
+          <td class="mono">
+            <div>↓ ${escapeHtml(formatMbps(tunnel?.rx_mbps))}</div>
+            <div class="cell-sub">↑ ${escapeHtml(formatMbps(tunnel?.tx_mbps))}</div>
+          </td>
+          <td class="mono">
+            <div>↓ ${escapeHtml(formatBytes(rxBytes))}</div>
+            <div class="cell-sub">↑ ${escapeHtml(formatBytes(txBytes))}</div>
+          </td>
+          <td class="text-secondary">${escapeHtml(handshakeText)}</td>
+          <td class="mono text-right ${outagesCls}">${outages}</td>
+        </tr>
+      `);
+    }
+  }
+
+  return `
+    <div class="table-wrap">
+      <table class="data-table tunnels-tree-table">
+        <thead>
+          <tr>
+            <th>Таблица / Туннель</th>
+            <th>Статус</th>
+            <th>Пинг</th>
+            <th>Потери</th>
+            <th>Скорость</th>
+            <th>Трафик (${escapeHtml(periodText)})</th>
+            <th>Handshake</th>
+            <th class="text-right">Падения 24ч</th>
+          </tr>
+        </thead>
+        <tbody>${rowsParts.join('')}</tbody>
+      </table>
+    </div>
+  `;
+}
+
 function renderTunnelsTableHtml(dashboard) {
   const tunnels = Array.isArray(dashboard?.tunnels) ? dashboard.tunnels : [];
   const outagesMap =
@@ -989,6 +1204,148 @@ function buildTunnelChartConfig(tunnelHistory, dashboard, metric, hours) {
   };
 }
 
+function buildTunnelsTrafficChartSeries(
+  historyItems,
+  tunnelsTree,
+  dashboard,
+  groupBy,
+  metric,
+  dir,
+  hours,
+  granularity
+) {
+  const isTableMode = groupBy === 'table';
+  const nameById = new Map();
+  const orderedIds = [];
+
+  const register = (id, name) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    if (!orderedIds.includes(cleanId)) {
+      orderedIds.push(cleanId);
+    }
+    if (!nameById.has(cleanId) || nameById.get(cleanId) === cleanId) {
+      nameById.set(cleanId, String(name || cleanId));
+    }
+  };
+
+  if (isTableMode) {
+    const tables = Array.isArray(tunnelsTree?.tables) ? tunnelsTree.tables : [];
+    for (const tbl of tables) {
+      if (tbl && tbl.id) {
+        register(tbl.id, tbl.name || tbl.id);
+      }
+    }
+  } else {
+    const dashTunnels = Array.isArray(dashboard?.tunnels) ? dashboard.tunnels : [];
+    for (const t of dashTunnels) {
+      if (t && t.id) {
+        register(t.id, t.name || t.id);
+      }
+    }
+    const tables = Array.isArray(tunnelsTree?.tables) ? tunnelsTree.tables : [];
+    for (const tbl of tables) {
+      const children = Array.isArray(tbl?.tunnels) ? tbl.tunnels : [];
+      for (const t of children) {
+        if (t && t.id) {
+          register(t.id, t.name || t.id);
+        }
+      }
+    }
+    const unassignedTunnels = Array.isArray(tunnelsTree?.unassigned?.tunnels)
+      ? tunnelsTree.unassigned.tunnels
+      : [];
+    for (const t of unassignedTunnels) {
+      if (t && t.id) {
+        register(t.id, t.name || t.id);
+      }
+    }
+  }
+
+  const pointsByGroup = new Map();
+  const rawItems = Array.isArray(historyItems) ? historyItems : [];
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const key = isTableMode
+      ? String(item.table_id || item.group_id || '').trim()
+      : String(item.interface_id || item.group_id || '').trim();
+    if (!key) continue;
+    if (!pointsByGroup.has(key)) {
+      pointsByGroup.set(key, []);
+    }
+    pointsByGroup.get(key).push(item);
+  }
+
+  const seriesIds = [];
+  for (const id of orderedIds) {
+    if (pointsByGroup.has(id)) {
+      seriesIds.push(id);
+    }
+  }
+  for (const id of Array.from(pointsByGroup.keys()).sort()) {
+    if (!seriesIds.includes(id)) {
+      seriesIds.push(id);
+    }
+  }
+
+  const volumeBucketSec =
+    metric === 'volume' ? getVolumeBucketSec(hours, granularity) : 0;
+
+  return seriesIds.map((id, idx) => {
+    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+    const name = nameById.get(id) || id;
+    const pts = pointsByGroup.get(id) || [];
+
+    if (metric === 'volume') {
+      const points =
+        volumeBucketSec > 0
+          ? bucketVolumePoints(pts, volumeBucketSec, dir)
+          : pts.map((p) => {
+              const rxBytes = toNonNegNumber(p.rx_bytes);
+              const txBytes = toNonNegNumber(p.tx_bytes);
+              const totalBytes =
+                p.total_bytes !== null && p.total_bytes !== undefined
+                  ? toNonNegNumber(p.total_bytes)
+                  : rxBytes + txBytes;
+              const value =
+                dir === 'rx' ? rxBytes : dir === 'tx' ? txBytes : totalBytes;
+              return {
+                ts: p.ts,
+                value,
+                detail: formatBytesPair(rxBytes, txBytes),
+              };
+            });
+      return {
+        name,
+        color,
+        points,
+      };
+    }
+
+    return {
+      name,
+      color,
+      points: pts.map((p) => {
+        const rx = toFiniteNumber(p.rx_mbps);
+        const tx = toFiniteNumber(p.tx_mbps);
+        const totalRaw = toFiniteNumber(p.total_mbps);
+        const total =
+          totalRaw !== null
+            ? totalRaw
+            : rx === null && tx === null
+              ? null
+              : (rx || 0) + (tx || 0);
+        const value = dir === 'rx' ? rx : dir === 'tx' ? tx : total;
+        return {
+          ts: p.ts,
+          value,
+          detail: formatSpeedPair(rx, tx),
+        };
+      }),
+    };
+  });
+}
+
 /**
  * Монтирует экран «Дашборд и мониторинг» в контейнер.
  * @param {HTMLElement} container
@@ -1005,7 +1362,14 @@ export function mountDashboard(container, ctx = {}) {
 
   const state = {
     hours: 24,
+    tunnelGroupBy: 'tunnel',
     tunnelMetric: 'speed',
+    tunnelChartDir: 'total',
+    tunnelSelectedClientIds: [],
+    tunnelSelectedDirectionIds: [],
+    tunnelClientSearch: '',
+    tunnelRouteSearch: '',
+    collapsedTableIds: new Set(),
     systemMode: 'resources',
     routeGroupBy: 'route',
     selectedClientIds: [],
@@ -1016,7 +1380,11 @@ export function mountDashboard(container, ctx = {}) {
     routeChartMetric: 'speed',
     routeChartDir: 'total',
     dashboard: null,
+    tunnelsTree: null,
     tunnelHistory: [],
+    tunnelsTrafficHistory: [],
+    tunnelsTrafficGroupBy: 'tunnel',
+    tunnelsTrafficGranularity: 'raw',
     systemHistory: [],
     clientsList: [],
     clientRoutesSummary: [],
@@ -1029,6 +1397,7 @@ export function mountDashboard(container, ctx = {}) {
     unmounted: false,
     requestSeq: 0,
     clientRoutesReqSeq: 0,
+    tunnelsReqSeq: 0,
   };
 
   let tunnelsChartHandle = null;
@@ -1039,6 +1408,8 @@ export function mountDashboard(container, ctx = {}) {
   const lastRenderedListHtml = {
     clients: '',
     routes: '',
+    'tunnel-clients': '',
+    'tunnel-routes': '',
   };
 
   function destroyCharts() {
@@ -1128,12 +1499,38 @@ export function mountDashboard(container, ctx = {}) {
   }
 
   function syncMetricTabs() {
+    const isPhysicalTunnelMetric =
+      state.tunnelMetric === 'rtt' || state.tunnelMetric === 'loss';
+
+    container.querySelectorAll('[data-tunnel-group-by]').forEach((btn) => {
+      btn.classList.toggle(
+        'active',
+        btn.getAttribute('data-tunnel-group-by') === state.tunnelGroupBy
+      );
+    });
+    const tunnelGroupWrap = container.querySelector('[data-tunnel-group-by-wrap]');
+    if (tunnelGroupWrap) {
+      tunnelGroupWrap.classList.toggle('hidden', isPhysicalTunnelMetric);
+    }
+
     container.querySelectorAll('[data-tunnel-metric]').forEach((btn) => {
       btn.classList.toggle(
         'active',
         btn.getAttribute('data-tunnel-metric') === state.tunnelMetric
       );
     });
+
+    container.querySelectorAll('[data-tunnel-dir]').forEach((btn) => {
+      btn.classList.toggle(
+        'active',
+        btn.getAttribute('data-tunnel-dir') === state.tunnelChartDir
+      );
+    });
+    const tunnelDirWrap = container.querySelector('[data-tunnel-dir-wrap]');
+    if (tunnelDirWrap) {
+      tunnelDirWrap.classList.toggle('hidden', isPhysicalTunnelMetric);
+    }
+
     container.querySelectorAll('[data-system-mode]').forEach((btn) => {
       btn.classList.toggle(
         'active',
@@ -1184,7 +1581,9 @@ export function mountDashboard(container, ctx = {}) {
     const clientHistory =
       state.clientRouteHistoryGroupBy === 'client' ? state.clientRouteHistory : [];
     const includeOther =
-      state.hasOtherClientData || state.selectedClientIds.includes('__other__');
+      state.hasOtherClientData ||
+      state.selectedClientIds.includes('__other__') ||
+      state.tunnelSelectedClientIds.includes('__other__');
     return buildClientDirectory(
       state.clientsList,
       state.clientRoutesSummary,
@@ -1203,10 +1602,10 @@ export function mountDashboard(container, ctx = {}) {
     );
   }
 
-  function getClientOptions() {
+  function getClientOptions(selectedIds = state.selectedClientIds) {
     const dir = getClientDirectory();
     const ids = [...dir.orderedIds];
-    for (const selectedId of state.selectedClientIds) {
+    for (const selectedId of selectedIds) {
       if (selectedId && !ids.includes(selectedId)) {
         ids.push(selectedId);
       }
@@ -1229,7 +1628,7 @@ export function mountDashboard(container, ctx = {}) {
     });
   }
 
-  function getRouteOptions() {
+  function getRouteOptions(selectedIds = state.selectedDirectionIds) {
     const dir = getRouteDirectory();
     const ids = [...dir.orderedIds];
     if (!ids.includes('direct')) {
@@ -1238,7 +1637,7 @@ export function mountDashboard(container, ctx = {}) {
     if (!ids.includes('local')) {
       ids.push('local');
     }
-    for (const selectedId of state.selectedDirectionIds) {
+    for (const selectedId of selectedIds) {
       if (selectedId && !ids.includes(selectedId)) {
         ids.push(selectedId);
       }
@@ -1265,8 +1664,37 @@ export function mountDashboard(container, ctx = {}) {
     });
   }
 
+  function getMultiSelectStateInfo(kind) {
+    if (kind === 'clients') {
+      return {
+        isClients: true,
+        selectedIds: state.selectedClientIds,
+        searchQuery: state.clientSearch,
+      };
+    }
+    if (kind === 'routes') {
+      return {
+        isClients: false,
+        selectedIds: state.selectedDirectionIds,
+        searchQuery: state.routeSearch,
+      };
+    }
+    if (kind === 'tunnel-clients') {
+      return {
+        isClients: true,
+        selectedIds: state.tunnelSelectedClientIds,
+        searchQuery: state.tunnelClientSearch,
+      };
+    }
+    return {
+      isClients: false,
+      selectedIds: state.tunnelSelectedDirectionIds,
+      searchQuery: state.tunnelRouteSearch,
+    };
+  }
+
   function syncDropdownOpenState() {
-    for (const kind of ['clients', 'routes']) {
+    for (const kind of MULTISELECT_KINDS) {
       const rootEl = container.querySelector(`[data-multiselect="${kind}"]`);
       const triggerEl = container.querySelector(`[data-multiselect-trigger="${kind}"]`);
       const dropdownEl = container.querySelector(`[data-multiselect-dropdown="${kind}"]`);
@@ -1284,8 +1712,7 @@ export function mountDashboard(container, ctx = {}) {
   }
 
   function syncMultiSelectTrigger(kind) {
-    const isClients = kind === 'clients';
-    const selectedIds = isClients ? state.selectedClientIds : state.selectedDirectionIds;
+    const { isClients, selectedIds } = getMultiSelectStateInfo(kind);
     const labelText = isClients
       ? formatSelectedClientsLabel(selectedIds, getClientDirectory())
       : formatSelectedRoutesLabel(selectedIds, getRouteDirectory());
@@ -1325,12 +1752,13 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
 
-    const isClients = kind === 'clients';
-    const options = isClients ? getClientOptions() : getRouteOptions();
-    const selectedSet = new Set(
-      isClients ? state.selectedClientIds : state.selectedDirectionIds
-    );
-    const searchQuery = String(isClients ? state.clientSearch : state.routeSearch)
+    const { isClients, selectedIds, searchQuery: rawSearch } =
+      getMultiSelectStateInfo(kind);
+    const options = isClients
+      ? getClientOptions(selectedIds)
+      : getRouteOptions(selectedIds);
+    const selectedSet = new Set(selectedIds);
+    const searchQuery = String(rawSearch || '')
       .trim()
       .toLowerCase();
 
@@ -1411,10 +1839,10 @@ export function mountDashboard(container, ctx = {}) {
   }
 
   function syncMultiSelects() {
-    syncMultiSelectTrigger('clients');
-    syncMultiSelectTrigger('routes');
-    renderMultiSelectList('clients');
-    renderMultiSelectList('routes');
+    for (const kind of MULTISELECT_KINDS) {
+      syncMultiSelectTrigger(kind);
+      renderMultiSelectList(kind);
+    }
     syncDropdownOpenState();
   }
 
@@ -1425,10 +1853,22 @@ export function mountDashboard(container, ctx = {}) {
 
     lastRenderedListHtml.clients = '';
     lastRenderedListHtml.routes = '';
+    lastRenderedListHtml['tunnel-clients'] = '';
+    lastRenderedListHtml['tunnel-routes'] = '';
+
+    const tunnelGroupByTabsHtml = TUNNEL_GROUP_BY.map(
+      (g) =>
+        `<button type="button" class="${g.id === state.tunnelGroupBy ? 'active' : ''}" data-tunnel-group-by="${g.id}">${escapeHtml(g.label)}</button>`
+    ).join('');
 
     const tunnelMetricTabsHtml = TUNNEL_METRICS.map(
       (m) =>
         `<button type="button" class="${m.id === state.tunnelMetric ? 'active' : ''}" data-tunnel-metric="${m.id}">${escapeHtml(m.label)}</button>`
+    ).join('');
+
+    const tunnelDirTabsHtml = ROUTE_CHART_DIRS.map(
+      (d) =>
+        `<button type="button" class="${d.id === state.tunnelChartDir ? 'active' : ''}" data-tunnel-dir="${d.id}">${escapeHtml(d.label)}</button>`
     ).join('');
 
     const systemModeTabsHtml = SYSTEM_MODES.map(
@@ -1457,12 +1897,63 @@ export function mountDashboard(container, ctx = {}) {
     bodyEl.innerHTML = `
       <section class="kpi-grid" data-kpi-grid aria-label="Ключевые показатели"></section>
 
-      <section class="panel-card mb-4" aria-label="Состояние upstream-туннелей">
+      <section class="panel-card panel-card-overflow mb-4" aria-label="Состояние upstream-туннелей">
         <div class="panel-header">
-          <h3 class="panel-title">${icon('tunnel')}<span>Состояние upstream-туннелей</span></h3>
-          <button type="button" class="btn btn-ghost btn-sm" data-nav-tunnels>
-            <span>Управлять туннелями →</span>
-          </button>
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="panel-title">${icon('tunnel')}<span>Состояние upstream-туннелей</span></h3>
+            <span class="badge badge-neutral" data-tunnels-period-badge>За 24ч</span>
+          </div>
+          <div class="chart-controls">
+            <div class="multi-select" data-multiselect="tunnel-clients">
+              <button
+                type="button"
+                class="multi-select-trigger"
+                data-multiselect-trigger="tunnel-clients"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-label="Фильтр туннелей по клиентам"
+              >
+                <span class="multi-select-trigger-label" data-multiselect-label="tunnel-clients">Все клиенты</span>
+                ${chevronSvg}
+              </button>
+              <div class="multi-select-dropdown hidden" data-multiselect-dropdown="tunnel-clients" role="listbox" aria-multiselectable="true">
+                <div class="multi-select-header">
+                  <span class="multi-select-count" data-multiselect-count="tunnel-clients">Все клиенты</span>
+                  <button type="button" class="multi-select-reset" data-multiselect-reset="tunnel-clients" disabled>Сбросить (все)</button>
+                </div>
+                <div class="multi-select-search hidden" data-multiselect-search-wrap="tunnel-clients">
+                  <input type="text" placeholder="Поиск клиента…" data-multiselect-search="tunnel-clients" autocomplete="off" />
+                </div>
+                <div class="multi-select-list" data-multiselect-list="tunnel-clients"></div>
+              </div>
+            </div>
+            <div class="multi-select" data-multiselect="tunnel-routes">
+              <button
+                type="button"
+                class="multi-select-trigger"
+                data-multiselect-trigger="tunnel-routes"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-label="Фильтр туннелей по маршрутам"
+              >
+                <span class="multi-select-trigger-label" data-multiselect-label="tunnel-routes">Все маршруты</span>
+                ${chevronSvg}
+              </button>
+              <div class="multi-select-dropdown hidden" data-multiselect-dropdown="tunnel-routes" role="listbox" aria-multiselectable="true">
+                <div class="multi-select-header">
+                  <span class="multi-select-count" data-multiselect-count="tunnel-routes">Все маршруты</span>
+                  <button type="button" class="multi-select-reset" data-multiselect-reset="tunnel-routes" disabled>Сбросить (все)</button>
+                </div>
+                <div class="multi-select-search hidden" data-multiselect-search-wrap="tunnel-routes">
+                  <input type="text" placeholder="Поиск маршрута…" data-multiselect-search="tunnel-routes" autocomplete="off" />
+                </div>
+                <div class="multi-select-list" data-multiselect-list="tunnel-routes"></div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-nav-tunnels>
+              <span>Управлять туннелями →</span>
+            </button>
+          </div>
         </div>
         <div data-tunnels-section></div>
       </section>
@@ -1471,11 +1962,20 @@ export function mountDashboard(container, ctx = {}) {
         <div class="panel-card">
           <div class="panel-header">
             <h3 class="panel-title">${icon('activity')}<span>Скорость и качество туннелей</span></h3>
-            <div class="time-range-tabs" role="group" aria-label="Метрика туннелей">
-              ${tunnelMetricTabsHtml}
+            <div class="chart-controls">
+              <div class="time-range-tabs" role="group" aria-label="Группировка графика туннелей" data-tunnel-group-by-wrap>
+                ${tunnelGroupByTabsHtml}
+              </div>
+              <div class="time-range-tabs" role="group" aria-label="Метрика туннелей">
+                ${tunnelMetricTabsHtml}
+              </div>
+              <div class="time-range-tabs" role="group" aria-label="Направление трафика туннелей" data-tunnel-dir-wrap>
+                ${tunnelDirTabsHtml}
+              </div>
             </div>
           </div>
           <div class="panel-body">
+            <div class="chart-filter-hint hidden" data-tunnels-chart-hint></div>
             <div class="chart-box" data-chart-tunnels></div>
           </div>
         </div>
@@ -1588,19 +2088,137 @@ export function mountDashboard(container, ctx = {}) {
     state.hasLayout = true;
   }
 
+  function renderTunnelsSection() {
+    if (!bodyEl) {
+      return;
+    }
+    const rangeCfg = getTimeRangeConfig(state.hours);
+    const activeDays = rangeCfg.days;
+    const badgePeriodText = activeDays === 1 ? 'За 24ч' : `За ${activeDays}д`;
+    const colPeriodText = activeDays === 1 ? '24ч' : `${activeDays}д`;
+
+    const periodBadgeEl = bodyEl.querySelector('[data-tunnels-period-badge]');
+    if (periodBadgeEl) {
+      periodBadgeEl.textContent = badgePeriodText;
+    }
+
+    const tunnelsEl = bodyEl.querySelector('[data-tunnels-section]');
+    if (tunnelsEl) {
+      tunnelsEl.innerHTML = renderTunnelsTreeHtml(
+        state.tunnelsTree,
+        state.dashboard,
+        state.collapsedTableIds,
+        colPeriodText
+      );
+    }
+  }
+
   function renderTunnelChart() {
     const chartEl = container.querySelector('[data-chart-tunnels]');
     if (!chartEl) {
       return;
     }
+
+    const isPhysicalMetric =
+      state.tunnelMetric === 'rtt' || state.tunnelMetric === 'loss';
+    const hasTunnelFilters =
+      state.tunnelSelectedClientIds.length > 0 ||
+      state.tunnelSelectedDirectionIds.length > 0;
+
+    const hintEl = container.querySelector('[data-tunnels-chart-hint]');
+    if (hintEl) {
+      if (isPhysicalMetric && hasTunnelFilters) {
+        hintEl.innerHTML = `${icon('info')}<span>Фильтры клиентов и маршрутов не влияют на RTT и потери — показаны физические метрики каналов</span>`;
+        hintEl.classList.remove('hidden');
+      } else {
+        hintEl.textContent = '';
+        hintEl.classList.add('hidden');
+      }
+    }
+
     const detailHours = Math.min(state.hours, DETAIL_RETENTION_HOURS);
-    const cfg = buildTunnelChartConfig(
-      state.tunnelHistory,
+
+    if (isPhysicalMetric) {
+      const cfg = buildTunnelChartConfig(
+        state.tunnelHistory,
+        state.dashboard,
+        state.tunnelMetric,
+        detailHours
+      );
+      tunnelsChartHandle = renderLineChart(chartEl, cfg);
+      return;
+    }
+
+    const matchedTrafficHistory =
+      state.tunnelsTrafficGroupBy === state.tunnelGroupBy
+        ? state.tunnelsTrafficHistory
+        : [];
+    const usePhysicalSpeedFallback =
+      state.tunnelMetric === 'speed' &&
+      state.tunnelGroupBy === 'tunnel' &&
+      !hasTunnelFilters &&
+      matchedTrafficHistory.length === 0 &&
+      state.tunnelHistory.length > 0;
+
+    const effectiveItems = usePhysicalSpeedFallback
+      ? state.tunnelHistory
+      : matchedTrafficHistory;
+    const effectiveGranularity = usePhysicalSpeedFallback
+      ? 'raw'
+      : state.tunnelsTrafficGranularity;
+    const effectiveHours = usePhysicalSpeedFallback ? detailHours : state.hours;
+
+    const series = buildTunnelsTrafficChartSeries(
+      effectiveItems,
+      state.tunnelsTree,
       state.dashboard,
+      state.tunnelGroupBy,
       state.tunnelMetric,
-      detailHours
+      state.tunnelChartDir,
+      effectiveHours,
+      effectiveGranularity
     );
-    tunnelsChartHandle = renderLineChart(chartEl, cfg);
+
+    const timeFormat =
+      effectiveGranularity === 'daily'
+        ? 'date'
+        : effectiveHours <= 24
+          ? 'time'
+          : 'datetime';
+    const isTableMode = state.tunnelGroupBy === 'table';
+
+    if (state.tunnelMetric === 'volume') {
+      tunnelsChartHandle = renderStackedAreaChart(chartEl, {
+        series,
+        height: 230,
+        timeFormat,
+        emptyText: isTableMode
+          ? hasTunnelFilters
+            ? 'Нет данных об объёме трафика по таблицам для выбранных фильтров'
+            : 'Нет данных об объёме трафика по таблицам за выбранный период'
+          : hasTunnelFilters
+            ? 'Нет данных об объёме трафика по туннелям для выбранных фильтров'
+            : 'Нет данных об объёме трафика по туннелям за выбранный период',
+      });
+      return;
+    }
+
+    tunnelsChartHandle = renderLineChart(chartEl, {
+      series,
+      height: 230,
+      yUnit: 'Мбит/с',
+      yMin: 0,
+      yMax: null,
+      decimals: 2,
+      timeFormat,
+      emptyText: isTableMode
+        ? hasTunnelFilters
+          ? 'Нет данных о скорости по таблицам для выбранных фильтров'
+          : 'Нет данных о скорости по таблицам за выбранный период'
+        : hasTunnelFilters
+          ? 'Нет данных о скорости туннелей для выбранных фильтров'
+          : 'Нет данных о скорости туннелей за выбранный период',
+    });
   }
 
   function renderSystemChart() {
@@ -1890,10 +2508,7 @@ export function mountDashboard(container, ctx = {}) {
       kpiEl.innerHTML = renderKpiCardsHtml(state.dashboard);
     }
 
-    const tunnelsEl = bodyEl.querySelector('[data-tunnels-section]');
-    if (tunnelsEl) {
-      tunnelsEl.innerHTML = renderTunnelsTableHtml(state.dashboard);
-    }
+    renderTunnelsSection();
 
     const incidentsEl = bodyEl.querySelector('[data-incidents-section]');
     if (incidentsEl) {
@@ -1988,6 +2603,73 @@ export function mountDashboard(container, ctx = {}) {
     }
   }
 
+  function buildTunnelsRequestParams(requestedHours, activeDays) {
+    const clientIdsParam = state.tunnelSelectedClientIds.length
+      ? state.tunnelSelectedClientIds
+      : undefined;
+    const directionIdsParam = state.tunnelSelectedDirectionIds.length
+      ? state.tunnelSelectedDirectionIds
+      : undefined;
+
+    return {
+      treeParams: {
+        client_id: clientIdsParam,
+        direction_id: directionIdsParam,
+        days: activeDays,
+      },
+      historyParams: {
+        type: 'tunnels_traffic',
+        group_by: state.tunnelGroupBy,
+        client_id: clientIdsParam,
+        direction_id: directionIdsParam,
+        ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
+      },
+    };
+  }
+
+  async function refreshTunnelsOnly() {
+    if (state.unmounted) {
+      return;
+    }
+    const tSeq = ++state.tunnelsReqSeq;
+    const requestedHours = state.hours;
+    const requestedGroupBy = state.tunnelGroupBy;
+    const rangeCfg = getTimeRangeConfig(requestedHours);
+    const activeDays = rangeCfg.days;
+    const { treeParams, historyParams } = buildTunnelsRequestParams(
+      requestedHours,
+      activeDays
+    );
+
+    try {
+      const [treeRes, histRes] = await Promise.all([
+        api.getMetricsTunnelsTree(treeParams).catch(() => null),
+        api
+          .getMetricsHistory(historyParams)
+          .catch(() => ({ items: [], granularity: 'raw', group_by: requestedGroupBy })),
+      ]);
+
+      if (state.unmounted || tSeq !== state.tunnelsReqSeq) {
+        return;
+      }
+
+      if (treeRes && typeof treeRes === 'object') {
+        state.tunnelsTree = treeRes;
+      }
+      state.tunnelsTrafficHistory = Array.isArray(histRes?.items) ? histRes.items : [];
+      state.tunnelsTrafficGroupBy = String(histRes?.group_by || requestedGroupBy);
+      state.tunnelsTrafficGranularity = String(histRes?.granularity || 'raw');
+
+      if (state.hasLayout) {
+        syncMultiSelects();
+        renderTunnelsSection();
+        renderTunnelChart();
+      }
+    } catch (_err) {
+      // Ошибки перехватываются индивидуальными .catch выше
+    }
+  }
+
   async function refresh(silent = false) {
     if (state.unmounted) {
       return;
@@ -1995,8 +2677,10 @@ export function mountDashboard(container, ctx = {}) {
 
     const reqId = ++state.requestSeq;
     const crSeq = ++state.clientRoutesReqSeq;
+    const tSeq = ++state.tunnelsReqSeq;
     const requestedHours = state.hours;
     const requestedGroupBy = state.routeGroupBy;
+    const requestedTunnelGroupBy = state.tunnelGroupBy;
     const rangeCfg = getTimeRangeConfig(requestedHours);
     const activeDays = rangeCfg.days;
     const detailHours = Math.min(requestedHours, DETAIL_RETENTION_HOURS);
@@ -2004,6 +2688,8 @@ export function mountDashboard(container, ctx = {}) {
       requestedHours,
       activeDays
     );
+    const { treeParams, historyParams: tunnelsTrafficHistoryParams } =
+      buildTunnelsRequestParams(requestedHours, activeDays);
 
     if (!silent) {
       setRefreshButtonLoading(true);
@@ -2022,6 +2708,8 @@ export function mountDashboard(container, ctx = {}) {
         clientsRes,
         clientRoutesSummaryRes,
         clientRouteHistRes,
+        tunnelsTreeRes,
+        tunnelsTrafficHistRes,
       ] = await Promise.all([
         api.getDashboard(),
         api.getMetricsHistory({ type: 'tunnels', hours: detailHours }),
@@ -2033,6 +2721,14 @@ export function mountDashboard(container, ctx = {}) {
         api
           .getMetricsHistory(historyParams)
           .catch(() => ({ items: [], granularity: 'raw', group_by: requestedGroupBy })),
+        api.getMetricsTunnelsTree(treeParams).catch(() => null),
+        api
+          .getMetricsHistory(tunnelsTrafficHistoryParams)
+          .catch(() => ({
+            items: [],
+            granularity: 'raw',
+            group_by: requestedTunnelGroupBy,
+          })),
       ]);
 
       if (state.unmounted || reqId !== state.requestSeq) {
@@ -2055,6 +2751,20 @@ export function mountDashboard(container, ctx = {}) {
         );
         state.clientRouteGranularity = String(clientRouteHistRes?.granularity || 'raw');
         trackOtherClientPresence(state.clientRoutesSummary, state.clientRouteHistory);
+      }
+      if (tSeq === state.tunnelsReqSeq) {
+        if (tunnelsTreeRes && typeof tunnelsTreeRes === 'object') {
+          state.tunnelsTree = tunnelsTreeRes;
+        }
+        state.tunnelsTrafficHistory = Array.isArray(tunnelsTrafficHistRes?.items)
+          ? tunnelsTrafficHistRes.items
+          : [];
+        state.tunnelsTrafficGroupBy = String(
+          tunnelsTrafficHistRes?.group_by || requestedTunnelGroupBy
+        );
+        state.tunnelsTrafficGranularity = String(
+          tunnelsTrafficHistRes?.granularity || 'raw'
+        );
       }
       state.hasLoaded = true;
 
@@ -2104,15 +2814,14 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
     const kind = target.getAttribute('data-multiselect-checkbox');
-    if (!kind || !container.contains(target)) {
+    if (!kind || !MULTISELECT_KINDS.includes(kind) || !container.contains(target)) {
       return;
     }
     const itemId = target.value;
     if (!itemId) {
       return;
     }
-    const currentList =
-      kind === 'clients' ? state.selectedClientIds : state.selectedDirectionIds;
+    const { selectedIds: currentList } = getMultiSelectStateInfo(kind);
     const nextList = target.checked
       ? currentList.includes(itemId)
         ? currentList
@@ -2121,15 +2830,27 @@ export function mountDashboard(container, ctx = {}) {
 
     if (kind === 'clients') {
       state.selectedClientIds = nextList;
+      syncMultiSelectTrigger(kind);
+      renderMultiSelectList(kind);
+      refreshClientRoutesOnly();
     } else if (kind === 'routes') {
       state.selectedDirectionIds = nextList;
-    } else {
-      return;
+      syncMultiSelectTrigger(kind);
+      renderMultiSelectList(kind);
+      refreshClientRoutesOnly();
+    } else if (kind === 'tunnel-clients') {
+      state.tunnelSelectedClientIds = nextList;
+      syncMultiSelectTrigger(kind);
+      renderMultiSelectList(kind);
+      renderTunnelChart();
+      refreshTunnelsOnly();
+    } else if (kind === 'tunnel-routes') {
+      state.tunnelSelectedDirectionIds = nextList;
+      syncMultiSelectTrigger(kind);
+      renderMultiSelectList(kind);
+      renderTunnelChart();
+      refreshTunnelsOnly();
     }
-
-    syncMultiSelectTrigger(kind);
-    renderMultiSelectList(kind);
-    refreshClientRoutesOnly();
   }
 
   function handleInput(event) {
@@ -2138,7 +2859,7 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
     const kind = target.getAttribute('data-multiselect-search');
-    if (!kind || !container.contains(target)) {
+    if (!kind || !MULTISELECT_KINDS.includes(kind) || !container.contains(target)) {
       return;
     }
     if (kind === 'clients') {
@@ -2147,6 +2868,12 @@ export function mountDashboard(container, ctx = {}) {
     } else if (kind === 'routes') {
       state.routeSearch = target.value || '';
       renderMultiSelectList('routes');
+    } else if (kind === 'tunnel-clients') {
+      state.tunnelClientSearch = target.value || '';
+      renderMultiSelectList('tunnel-clients');
+    } else if (kind === 'tunnel-routes') {
+      state.tunnelRouteSearch = target.value || '';
+      renderMultiSelectList('tunnel-routes');
     }
   }
 
@@ -2181,7 +2908,7 @@ export function mountDashboard(container, ctx = {}) {
     const triggerBtn = target.closest('[data-multiselect-trigger]');
     if (triggerBtn && container.contains(triggerBtn)) {
       const kind = triggerBtn.getAttribute('data-multiselect-trigger');
-      if (kind === 'clients' || kind === 'routes') {
+      if (kind && MULTISELECT_KINDS.includes(kind)) {
         state.openDropdown = state.openDropdown === kind ? null : kind;
         syncMultiSelects();
       }
@@ -2199,6 +2926,36 @@ export function mountDashboard(container, ctx = {}) {
         state.selectedDirectionIds = [];
         syncMultiSelects();
         refreshClientRoutesOnly();
+      } else if (
+        kind === 'tunnel-clients' &&
+        state.tunnelSelectedClientIds.length > 0
+      ) {
+        state.tunnelSelectedClientIds = [];
+        syncMultiSelects();
+        renderTunnelChart();
+        refreshTunnelsOnly();
+      } else if (
+        kind === 'tunnel-routes' &&
+        state.tunnelSelectedDirectionIds.length > 0
+      ) {
+        state.tunnelSelectedDirectionIds = [];
+        syncMultiSelects();
+        renderTunnelChart();
+        refreshTunnelsOnly();
+      }
+      return;
+    }
+
+    const treeToggleEl = target.closest('[data-tree-toggle]');
+    if (treeToggleEl && container.contains(treeToggleEl)) {
+      const groupId = treeToggleEl.getAttribute('data-tree-toggle');
+      if (groupId) {
+        if (state.collapsedTableIds.has(groupId)) {
+          state.collapsedTableIds.delete(groupId);
+        } else {
+          state.collapsedTableIds.add(groupId);
+        }
+        renderTunnelsSection();
       }
       return;
     }
@@ -2220,11 +2977,36 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
 
+    const tunnelGroupBtn = target.closest('[data-tunnel-group-by]');
+    if (tunnelGroupBtn && container.contains(tunnelGroupBtn)) {
+      const nextGroupBy = tunnelGroupBtn.getAttribute('data-tunnel-group-by');
+      if (
+        (nextGroupBy === 'table' || nextGroupBy === 'tunnel') &&
+        nextGroupBy !== state.tunnelGroupBy
+      ) {
+        state.tunnelGroupBy = nextGroupBy;
+        syncMetricTabs();
+        refreshTunnelsOnly();
+      }
+      return;
+    }
+
     const tunnelMetricBtn = target.closest('[data-tunnel-metric]');
     if (tunnelMetricBtn && container.contains(tunnelMetricBtn)) {
       const nextMetric = tunnelMetricBtn.getAttribute('data-tunnel-metric');
       if (nextMetric && nextMetric !== state.tunnelMetric) {
         state.tunnelMetric = nextMetric;
+        syncMetricTabs();
+        renderTunnelChart();
+      }
+      return;
+    }
+
+    const tunnelDirBtn = target.closest('[data-tunnel-dir]');
+    if (tunnelDirBtn && container.contains(tunnelDirBtn)) {
+      const nextDir = tunnelDirBtn.getAttribute('data-tunnel-dir');
+      if (nextDir && nextDir !== state.tunnelChartDir) {
+        state.tunnelChartDir = nextDir;
         syncMetricTabs();
         renderTunnelChart();
       }
@@ -2308,6 +3090,7 @@ export function mountDashboard(container, ctx = {}) {
       state.unmounted = true;
       state.requestSeq += 1;
       state.clientRoutesReqSeq += 1;
+      state.tunnelsReqSeq += 1;
       container.removeEventListener('click', handleClick);
       container.removeEventListener('change', handleChange);
       container.removeEventListener('input', handleInput);

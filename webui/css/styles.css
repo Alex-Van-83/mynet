@@ -1766,6 +1766,246 @@ table.data-table tbody tr.row-system-default td {
   font-size: 12.5px;
 }
 
+/* ============================================================================
+ * Дерево «Таблица → Туннели» и подсказки фильтров графика (ADR-005)
+ * ============================================================================ */
+
+.tunnels-tree-table,
+.tree-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent,
+table.data-table.tree-table tbody tr.tree-row-parent,
+.tree-row-parent {
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+  transition: background-color var(--transition);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent:hover,
+table.data-table.tree-table tbody tr.tree-row-parent:hover,
+.tree-row-parent:hover {
+  background: var(--bg-elevated);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent:not(:first-child) td,
+table.data-table.tree-table tbody tr.tree-row-parent:not(:first-child) td {
+  border-top: 1px solid var(--border-strong);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-unassigned,
+table.data-table.tree-table tbody tr.tree-row-parent.is-unassigned,
+.tree-row-parent.is-unassigned {
+  background: rgba(148, 163, 184, 0.028);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-unassigned:hover,
+table.data-table.tree-table tbody tr.tree-row-parent.is-unassigned:hover,
+.tree-row-parent.is-unassigned:hover {
+  background: rgba(148, 163, 184, 0.07);
+}
+
+.tree-row-parent.is-unassigned .tree-parent-name {
+  color: var(--text-secondary);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-kill-switch,
+table.data-table.tree-table tbody tr.tree-row-parent.is-kill-switch,
+.tree-row-parent.is-kill-switch {
+  background: rgba(239, 68, 68, 0.06);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-kill-switch:hover,
+table.data-table.tree-table tbody tr.tree-row-parent.is-kill-switch:hover,
+.tree-row-parent.is-kill-switch:hover {
+  background: rgba(239, 68, 68, 0.11);
+}
+
+.tree-row-parent.is-kill-switch td:first-child {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.tree-parent-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tree-parent-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.tree-parent-meta {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tree-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  transition: background-color var(--transition), color var(--transition), border-color var(--transition);
+}
+
+.tree-toggle-btn:hover,
+.tree-row-parent:hover .tree-toggle-btn {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.tree-chevron {
+  width: 18px;
+  height: 18px;
+  display: inline-block;
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+
+.tree-row-parent.is-collapsed .tree-chevron,
+.tree-toggle-btn.is-collapsed .tree-chevron,
+.tree-toggle-btn[aria-expanded="false"] .tree-chevron {
+  transform: rotate(-90deg);
+}
+
+.tree-meta-pill,
+.tree-group-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.tree-meta-pill.is-online,
+.tree-group-badge.is-online {
+  background: var(--success-soft);
+  border-color: rgba(16, 185, 129, 0.25);
+  color: var(--success);
+}
+
+.tree-meta-pill.is-warning,
+.tree-group-badge.is-warning {
+  background: var(--warning-soft);
+  border-color: rgba(245, 158, 11, 0.28);
+  color: var(--warning);
+}
+
+.tree-meta-pill.is-danger,
+.tree-group-badge.is-danger {
+  background: var(--danger-soft);
+  border-color: rgba(239, 68, 68, 0.3);
+  color: var(--danger);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-child,
+table.data-table.tree-table tbody tr.tree-row-child,
+.tree-row-child {
+  background: transparent;
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-child:hover,
+table.data-table.tree-table tbody tr.tree-row-child:hover,
+.tree-row-child:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.tree-row-child.is-collapsed {
+  display: none;
+}
+
+table.data-table.tunnels-tree-table td.tree-child-cell,
+table.data-table.tree-table td.tree-child-cell,
+.tree-child-cell {
+  position: relative;
+  padding-left: 38px;
+}
+
+.tree-child-cell::before {
+  content: "";
+  position: absolute;
+  left: 22px;
+  top: 0;
+  bottom: 50%;
+  width: 10px;
+  border-left: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-bottom-left-radius: 3px;
+  pointer-events: none;
+}
+
+.tree-row-child:not(.is-last-child) .tree-child-cell::after {
+  content: "";
+  position: absolute;
+  left: 22px;
+  top: 50%;
+  bottom: 0;
+  border-left: 1px solid var(--border);
+  pointer-events: none;
+}
+
+.tree-child-cell:has(.tree-branch)::before,
+.tree-child-cell:has(.tree-branch)::after {
+  display: none;
+}
+
+.tree-branch {
+  display: inline-block;
+  width: 12px;
+  height: 14px;
+  margin-right: 6px;
+  border-left: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-bottom-left-radius: 3px;
+  transform: translateY(-4px);
+  flex-shrink: 0;
+}
+
+.chart-filter-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  padding: 6px 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+}
+
+.chart-filter-hint .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
 .breakdown-list {
   display: flex;
   flex-direction: column;
@@ -2549,5 +2789,45 @@ table.data-table tbody tr.row-system-default td {
     right: auto;
     min-width: 220px;
     max-width: calc(100vw - 44px);
+  }
+
+  .panel-header {
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .panel-header .chart-controls {
+    width: 100%;
+  }
+
+  table.data-table.tunnels-tree-table th,
+  table.data-table.tunnels-tree-table td,
+  table.data-table.tree-table th,
+  table.data-table.tree-table td {
+    padding: 10px 12px;
+  }
+
+  table.data-table.tunnels-tree-table td.tree-child-cell,
+  table.data-table.tree-table td.tree-child-cell,
+  .tree-child-cell {
+    padding-left: 28px;
+  }
+
+  .tree-child-cell::before {
+    left: 14px;
+    width: 8px;
+  }
+
+  .tree-row-child:not(.is-last-child) .tree-child-cell::after {
+    left: 14px;
+  }
+
+  .tree-parent-cell {
+    gap: 6px;
+  }
+
+  .chart-filter-hint {
+    padding: 6px 10px;
+    font-size: 11.5px;
   }
 }

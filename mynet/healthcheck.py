@@ -17,13 +17,20 @@ from mynet.apply_engine import ApplyEngine
 from mynet.constants import CLIENT_OTHER_ID, DEFAULT_AMNEZIA_INTERFACE, MyNetError
 from mynet.docker_amnezia import AmneziaDockerClient, _extract_first_ipv4
 from mynet.env import EnvConfig
-from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps, compute_counter_delta
+from mynet.metrics_db import (
+    CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+    MetricsDB,
+    bytes_delta_to_mbps,
+    compute_counter_delta,
+)
 from mynet.net_rules import (
     ClientRouteCounter,
     NetRulesExecutor,
     StatsSnapshot,
     TrafficCounter,
     allocate_direction_marks,
+    parse_mynet_iface_index,
+    tunnel_fwmark,
 )
 from mynet.store import SettingsStore
 
@@ -345,6 +352,10 @@ class HealthMonitor:
         self._pending_cr_pre_flush_deltas: dict[tuple[str, str], tuple[int, int]] = {}
         self._client_route_stats_flushed: bool = False
         self._client_routes_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+        self._prev_cr_iface_counters: dict[tuple[str, str, str], ClientRouteCounter] = {}
+        self._pending_cri_pre_flush_deltas: dict[tuple[str, str, str], tuple[int, int]] = {}
+        self._cri_stats_flushed: bool = False
+        self._cri_snapshot: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._last_client_name_sync_ts: float | None = None
 
         self._system_snapshot: dict[str, Any] = {}
@@ -486,8 +497,71 @@ class HealthMonitor:
                 )
             self._route_stats_flushed = True
 
+            cri_map = getattr(counters, "client_route_interfaces", None)
             cr_map = getattr(counters, "client_routes", None)
-            if isinstance(cr_map, Mapping):
+            has_valid_cri = isinstance(cri_map, Mapping) and any(
+                isinstance(k, tuple) and len(k) == 3 for k in cri_map.keys()
+            )
+            if has_valid_cri:
+                assert isinstance(cri_map, Mapping)
+                all_cri_keys: set[tuple[str, str, str]] = set(self._prev_cr_iface_counters.keys())
+                cri_batch: list[tuple[int, str, str, str, int, int, float, float]] = []
+                for key, cri_counter in cri_map.items():
+                    if not (isinstance(key, tuple) and len(key) == 3):
+                        continue
+                    norm_key = (str(key[0]), str(key[1]), str(key[2] or "").strip())
+                    all_cri_keys.add(norm_key)
+                    prev_cri = self._prev_cr_iface_counters.get(norm_key)
+                    rx_delta = compute_counter_delta(
+                        prev_cri.rx_bytes if prev_cri is not None else None,
+                        cri_counter.rx_bytes,
+                        first_as_delta=True,
+                    )
+                    tx_delta = compute_counter_delta(
+                        prev_cri.tx_bytes if prev_cri is not None else None,
+                        cri_counter.tx_bytes,
+                        first_as_delta=True,
+                    )
+                    if rx_delta > 0 or tx_delta > 0:
+                        client_id, direction_id, interface_id = norm_key
+                        cri_batch.append(
+                            (
+                                now_ts,
+                                client_id,
+                                direction_id,
+                                interface_id,
+                                rx_delta,
+                                tx_delta,
+                                0.0,
+                                0.0,
+                            )
+                        )
+                        pend_rx, pend_tx = self._pending_cri_pre_flush_deltas.get(
+                            norm_key,
+                            (0, 0),
+                        )
+                        self._pending_cri_pre_flush_deltas[norm_key] = (
+                            pend_rx + rx_delta,
+                            pend_tx + tx_delta,
+                        )
+                if cri_batch:
+                    self._metrics_db.record_client_route_samples_batch(
+                        cri_batch,
+                        write_point=False,
+                    )
+                for norm_key in all_cri_keys:
+                    self._prev_cr_iface_counters[norm_key] = ClientRouteCounter(0, 0, 0, 0)
+                self._cri_stats_flushed = True
+
+                # Reset 2D baselines without double-writing to MetricsDB
+                all_cr_keys = set(self._prev_client_route_counters.keys())
+                if isinstance(cr_map, Mapping):
+                    all_cr_keys |= set(cr_map.keys())
+                for key in all_cr_keys:
+                    if isinstance(key, tuple) and len(key) == 2:
+                        self._prev_client_route_counters[key] = ClientRouteCounter(0, 0, 0, 0)
+                self._client_route_stats_flushed = True
+            elif isinstance(cr_map, Mapping):
                 all_cr_keys = set(self._prev_client_route_counters.keys()) | set(cr_map.keys())
                 cr_batch: list[tuple[int, str, str, int, int, float, float]] = []
                 for key, cr_counter in cr_map.items():
@@ -523,6 +597,10 @@ class HealthMonitor:
                     if isinstance(key, tuple) and len(key) == 2:
                         self._prev_client_route_counters[key] = ClientRouteCounter(0, 0, 0, 0)
                 self._client_route_stats_flushed = True
+                if isinstance(cri_map, Mapping):
+                    for norm_key in list(self._prev_cr_iface_counters.keys()):
+                        self._prev_cr_iface_counters[norm_key] = ClientRouteCounter(0, 0, 0, 0)
+                    self._cri_stats_flushed = True
 
     def _resolve_target_container(
         self,
@@ -565,6 +643,55 @@ class HealthMonitor:
         if isinstance(raw_state_map, Mapping) and raw_state_map:
             return raw_state_map
         return None
+
+    def _get_existing_interface_stats_map(
+        self,
+        settings: Mapping[str, Any] | None = None,
+    ) -> dict[str, str]:
+        result: dict[str, str] = {}
+        effective_settings = settings if settings is not None else self._store.get_snapshot()
+        raw_interfaces = (
+            effective_settings.get("interfaces")
+            if isinstance(effective_settings, Mapping)
+            else None
+        )
+        if isinstance(raw_interfaces, Sequence) and not isinstance(
+            raw_interfaces, (str, bytes, bytearray)
+        ):
+            for iface in raw_interfaces:
+                if not isinstance(iface, Mapping):
+                    continue
+                iface_id = str(iface.get("id") or "").strip()
+                linux_iface = str(iface.get("linux_iface") or "").strip()
+                if not iface_id or not linux_iface:
+                    continue
+                try:
+                    idx = parse_mynet_iface_index(linux_iface)
+                    mark_hex = f"0x{tunnel_fwmark(idx):04x}"
+                except ValueError:
+                    continue
+                result[mark_hex] = iface_id
+
+        runtime_state = getattr(self._apply_engine, "_state", None)
+        raw_state_map = getattr(runtime_state, "interface_stats_map", None)
+        if isinstance(raw_state_map, Mapping):
+            for raw_mark, raw_iface_id in raw_state_map.items():
+                mark_str = str(raw_mark).strip()
+                iface_str = str(raw_iface_id).strip()
+                if mark_str and iface_str:
+                    result[mark_str] = iface_str
+
+        last_apply = self._apply_engine.get_last_apply_result()
+        if isinstance(last_apply, Mapping):
+            raw_last_map = last_apply.get("interface_stats_map")
+            if isinstance(raw_last_map, Mapping):
+                for raw_mark, raw_iface_id in raw_last_map.items():
+                    mark_str = str(raw_mark).strip()
+                    iface_str = str(raw_iface_id).strip()
+                    if mark_str and iface_str:
+                        result[mark_str] = iface_str
+
+        return result
 
     def _ping_tunnel(self, container_name: str, linux_iface: str, target: str) -> PingResult:
         cmd = [
@@ -766,6 +893,7 @@ class HealthMonitor:
             with self._apply_engine.lock:
                 existing_marks = self._get_existing_direction_marks()
                 existing_client_stats_map = self._get_existing_client_stats_map()
+                existing_interface_stats_map = self._get_existing_interface_stats_map(settings)
                 direction_marks = allocate_direction_marks(
                     routes_seq,
                     existing_map=existing_marks,
@@ -774,6 +902,7 @@ class HealthMonitor:
                     target_container,
                     direction_marks,
                     client_stats_map=existing_client_stats_map,
+                    interface_stats_map=existing_interface_stats_map,
                 )
         except MyNetError as exc:
             logger.warning(
@@ -786,7 +915,10 @@ class HealthMonitor:
         # Process deltas under _state_lock (never holding _state_lock while taking apply_engine.lock)
         snapshot_entries: list[dict[str, Any]] = []
         samples_to_record: list[tuple[str, int, int, float]] = []
-        cr_samples_to_record: list[tuple[int, str, str, int, int, float, float]] = []
+        cr_samples_to_record: list[
+            tuple[int, str, str, int, int, float, float]
+            | tuple[int, str, str, str, int, int, float, float]
+        ] = []
 
         with self._state_lock:
             first_as_delta = self._route_stats_flushed
@@ -863,15 +995,128 @@ class HealthMonitor:
                 )
             self._routes_snapshot = copy.deepcopy(snapshot_entries)
 
+            raw_cri = getattr(raw_counters, "client_route_interfaces", None)
             raw_cr = getattr(raw_counters, "client_routes", None)
-            if isinstance(raw_cr, Mapping):
+            normalized_raw_cri: dict[tuple[str, str, str], ClientRouteCounter] = {}
+            if isinstance(raw_cri, Mapping):
+                for key, cri_counter in raw_cri.items():
+                    if isinstance(key, tuple) and len(key) == 3:
+                        norm_key = (str(key[0]), str(key[1]), str(key[2] or "").strip())
+                        normalized_raw_cri[norm_key] = cri_counter
+
+            if normalized_raw_cri or self._pending_cri_pre_flush_deltas:
+                cri_first_as_delta = self._cri_stats_flushed
+                all_cri_keys = sorted(
+                    set(normalized_raw_cri.keys())
+                    | set(self._pending_cri_pre_flush_deltas.keys())
+                )
+                new_cri_snapshot: dict[tuple[str, str, str], dict[str, Any]] = {}
+                new_cr_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+
+                for key in all_cri_keys:
+                    client_id, direction_id, interface_id = key
+                    cri_counter = normalized_raw_cri.get(key)
+                    prev_cri = self._prev_cr_iface_counters.get(key)
+                    if cri_counter is not None:
+                        rx_delta = compute_counter_delta(
+                            prev_cri.rx_bytes if prev_cri is not None else None,
+                            cri_counter.rx_bytes,
+                            first_as_delta=cri_first_as_delta,
+                        )
+                        tx_delta = compute_counter_delta(
+                            prev_cri.tx_bytes if prev_cri is not None else None,
+                            cri_counter.tx_bytes,
+                            first_as_delta=cri_first_as_delta,
+                        )
+                        self._prev_cr_iface_counters[key] = cri_counter
+                        cur_rx_pkts = cri_counter.rx_packets
+                        cur_rx_bytes = cri_counter.rx_bytes
+                        cur_tx_pkts = cri_counter.tx_packets
+                        cur_tx_bytes = cri_counter.tx_bytes
+                    else:
+                        rx_delta = 0
+                        tx_delta = 0
+                        cur_rx_pkts = 0
+                        cur_rx_bytes = 0
+                        cur_tx_pkts = 0
+                        cur_tx_bytes = 0
+
+                    pending_rx, pending_tx = self._pending_cri_pre_flush_deltas.pop(
+                        key,
+                        (0, 0),
+                    )
+                    interval_rx = rx_delta + pending_rx
+                    interval_tx = tx_delta + pending_tx
+                    rx_mbps = bytes_delta_to_mbps(interval_rx, elapsed)
+                    tx_mbps = bytes_delta_to_mbps(interval_tx, elapsed)
+
+                    if rx_delta > 0 or tx_delta > 0 or rx_mbps > 0.0 or tx_mbps > 0.0:
+                        cr_samples_to_record.append(
+                            (
+                                now_ts,
+                                client_id,
+                                direction_id,
+                                interface_id,
+                                rx_delta,
+                                tx_delta,
+                                rx_mbps,
+                                tx_mbps,
+                            )
+                        )
+
+                    new_cri_snapshot[key] = {
+                        "rx_mbps": rx_mbps,
+                        "tx_mbps": tx_mbps,
+                        "updated_at": now_ts,
+                    }
+
+                    key_2d = (client_id, direction_id)
+                    agg_2d = new_cr_snapshot.get(key_2d)
+                    if agg_2d is None:
+                        new_cr_snapshot[key_2d] = {
+                            "client_id": client_id,
+                            "direction_id": direction_id,
+                            "rx_packets": cur_rx_pkts,
+                            "rx_bytes": cur_rx_bytes,
+                            "tx_packets": cur_tx_pkts,
+                            "tx_bytes": cur_tx_bytes,
+                            "rx_bytes_delta": interval_rx,
+                            "tx_bytes_delta": interval_tx,
+                            "rx_mbps": rx_mbps,
+                            "tx_mbps": tx_mbps,
+                            "total_mbps": round(rx_mbps + tx_mbps, 4),
+                            "updated_at": now_ts,
+                        }
+                    else:
+                        agg_2d["rx_packets"] += cur_rx_pkts
+                        agg_2d["rx_bytes"] += cur_rx_bytes
+                        agg_2d["tx_packets"] += cur_tx_pkts
+                        agg_2d["tx_bytes"] += cur_tx_bytes
+                        agg_2d["rx_bytes_delta"] += interval_rx
+                        agg_2d["tx_bytes_delta"] += interval_tx
+                        agg_2d["rx_mbps"] = round(agg_2d["rx_mbps"] + rx_mbps, 4)
+                        agg_2d["tx_mbps"] = round(agg_2d["tx_mbps"] + tx_mbps, 4)
+                        agg_2d["total_mbps"] = round(agg_2d["rx_mbps"] + agg_2d["tx_mbps"], 4)
+
+                stale_cri_keys = [
+                    k for k in self._prev_cr_iface_counters if k not in normalized_raw_cri
+                ]
+                for stale_k in stale_cri_keys:
+                    del self._prev_cr_iface_counters[stale_k]
+
+                self._cri_snapshot = new_cri_snapshot
+                self._client_routes_snapshot = new_cr_snapshot
+                self._cri_stats_flushed = False
+                self._client_route_stats_flushed = False
+                self._pending_cr_pre_flush_deltas.clear()
+            elif isinstance(raw_cr, Mapping):
                 cr_first_as_delta = self._client_route_stats_flushed
                 all_cr_keys = sorted(
                     k
                     for k in (set(raw_cr.keys()) | set(self._pending_cr_pre_flush_deltas.keys()))
                     if isinstance(k, tuple) and len(k) == 2
                 )
-                new_cr_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+                new_cr_snapshot = {}
                 for key in all_cr_keys:
                     client_id, direction_id = str(key[0]), str(key[1])
                     cr_counter = raw_cr.get(key)
@@ -943,6 +1188,9 @@ class HealthMonitor:
                 for stale_k in stale_cr_keys:
                     del self._prev_client_route_counters[stale_k]
 
+                self._cri_snapshot = {}
+                self._prev_cr_iface_counters.clear()
+                self._cri_stats_flushed = False
                 self._client_routes_snapshot = new_cr_snapshot
                 self._client_route_stats_flushed = False
 
@@ -1704,6 +1952,358 @@ class HealthMonitor:
                 item["total_bytes"] = int(totals.get("total_bytes", 0))
                 result.append(item)
             return result
+
+    @staticmethod
+    def _normalize_id_sequence(values: Sequence[str] | None) -> list[str]:
+        if values is None:
+            return []
+        if isinstance(values, str):
+            cleaned = values.strip()
+            return [cleaned] if cleaned else []
+        if isinstance(values, (bytes, bytearray)):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
+    def get_tunnels_tree_snapshot(
+        self,
+        *,
+        client_ids: Sequence[str] | None = None,
+        direction_ids: Sequence[str] | None = None,
+        days: int = 30,
+    ) -> dict[str, Any]:
+        """Return hierarchical Table -> Tunnels (+ Unassigned) snapshot with 3D traffic filtering."""
+        settings = self._store.get_snapshot()
+        now_ts = int(self._time_fn())
+        clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
+
+        filter_clients = self._normalize_id_sequence(client_ids)
+        filter_dirs = self._normalize_id_sequence(direction_ids)
+        filter_clients_set = set(filter_clients)
+        filter_dirs_set = set(filter_dirs)
+        has_filter = bool(filter_clients or filter_dirs)
+
+        tunnels_list = self.get_tunnels_snapshot()
+        outages_24h_map = self._metrics_db.get_tunnel_outage_counts_24h(now_ts=now_ts)
+        physical_totals = self._metrics_db.get_totals_by_entity(
+            "tunnel",
+            days=clamped_days,
+            now_ts=now_ts,
+        )
+
+        tunnels_by_id: dict[str, dict[str, Any]] = {}
+        for item in tunnels_list:
+            if not isinstance(item, Mapping):
+                continue
+            tid = str(item.get("id") or "").strip()
+            if tid:
+                tunnels_by_id[tid] = dict(item)
+
+        ordered_all_iface_ids: list[str] = []
+        seen_all_iface_ids: set[str] = set()
+        for iface in settings.get("interfaces") or ():
+            if not isinstance(iface, Mapping):
+                continue
+            iface_id = str(iface.get("id") or "").strip()
+            if not iface_id:
+                continue
+            if iface_id not in seen_all_iface_ids:
+                seen_all_iface_ids.add(iface_id)
+                ordered_all_iface_ids.append(iface_id)
+
+            enabled = bool(iface.get("enabled", False))
+            existing = tunnels_by_id.get(iface_id)
+            if existing is None:
+                tunnels_by_id[iface_id] = {
+                    "id": iface_id,
+                    "name": str(iface.get("name") or iface_id),
+                    "linux_iface": str(iface.get("linux_iface") or ""),
+                    "enabled": enabled,
+                    "status": "DISABLED" if not enabled else "OFFLINE",
+                    "rtt_ms": None,
+                    "packet_loss_pct": None,
+                    "handshake_age_sec": None,
+                    "rx_mbps": 0.0,
+                    "tx_mbps": 0.0,
+                    "rx_bytes": 0,
+                    "tx_bytes": 0,
+                    "outages_24h": int(outages_24h_map.get(iface_id, 0)),
+                }
+            else:
+                existing.setdefault("name", str(iface.get("name") or iface_id))
+                existing.setdefault("linux_iface", str(iface.get("linux_iface") or ""))
+                existing.setdefault("enabled", enabled)
+                existing.setdefault("status", "DISABLED" if not enabled else "OFFLINE")
+                existing.setdefault("rtt_ms", None)
+                existing.setdefault("packet_loss_pct", None)
+                existing.setdefault("handshake_age_sec", None)
+                existing.setdefault("rx_mbps", 0.0)
+                existing.setdefault("tx_mbps", 0.0)
+                existing.setdefault("outages_24h", int(outages_24h_map.get(iface_id, 0)))
+
+        for tid in tunnels_by_id:
+            if tid not in seen_all_iface_ids:
+                seen_all_iface_ids.add(tid)
+                ordered_all_iface_ids.append(tid)
+
+        routes_by_table: dict[str, set[str]] = {}
+        for route in settings.get("routes") or ():
+            if not isinstance(route, Mapping):
+                continue
+            if str(route.get("action") or "").strip() != "table":
+                continue
+            rid = str(route.get("id") or "").strip()
+            tbl_id = str(route.get("table_id") or "").strip()
+            if rid and tbl_id:
+                routes_by_table.setdefault(tbl_id, set()).add(rid)
+
+        db_3d = self._metrics_db.get_client_route_interface_totals(
+            client_ids=filter_clients or None,
+            direction_ids=filter_dirs or None,
+            days=clamped_days,
+            exclude_empty_interface=True,
+            now_ts=now_ts,
+        )
+        db_by_dir_iface: dict[tuple[str, str], dict[str, int]] = {
+            (str(row["direction_id"]), str(row["interface_id"])): {
+                "rx_bytes": int(row["rx_bytes"]),
+                "tx_bytes": int(row["tx_bytes"]),
+                "total_bytes": int(row["total_bytes"]),
+            }
+            for row in db_3d
+        }
+
+        live_by_dir_iface: dict[tuple[str, str], dict[str, float]] = {}
+        with self._state_lock:
+            cri_items = list(self._cri_snapshot.items())
+        for (cid, did, iface_id), cell in cri_items:
+            if not iface_id:
+                continue
+            if filter_clients_set and cid not in filter_clients_set:
+                continue
+            if filter_dirs_set and did not in filter_dirs_set:
+                continue
+            bucket = live_by_dir_iface.setdefault(
+                (did, iface_id),
+                {"rx_mbps": 0.0, "tx_mbps": 0.0},
+            )
+            bucket["rx_mbps"] += float(cell.get("rx_mbps", 0.0))
+            bucket["tx_mbps"] += float(cell.get("tx_mbps", 0.0))
+
+        def _build_tunnel_child(
+            iface_id: str,
+            *,
+            rx_mbps: float,
+            tx_mbps: float,
+            rx_bytes: int,
+            tx_bytes: int,
+            total_bytes: int,
+        ) -> dict[str, Any]:
+            phys = tunnels_by_id.get(iface_id) or {}
+            enabled = bool(phys.get("enabled", False))
+            status = str(phys.get("status") or ("OFFLINE" if enabled else "DISABLED"))
+            r_mbps = round(float(rx_mbps), 4)
+            t_mbps = round(float(tx_mbps), 4)
+            return {
+                "id": iface_id,
+                "name": str(phys.get("name") or iface_id),
+                "linux_iface": str(phys.get("linux_iface") or ""),
+                "enabled": enabled,
+                "status": status,
+                "rtt_ms": phys.get("rtt_ms"),
+                "packet_loss_pct": phys.get("packet_loss_pct"),
+                "handshake_age_sec": phys.get("handshake_age_sec"),
+                "outages_24h": int(phys.get("outages_24h", outages_24h_map.get(iface_id, 0))),
+                "rx_mbps": r_mbps,
+                "tx_mbps": t_mbps,
+                "total_mbps": round(r_mbps + t_mbps, 4),
+                "rx_bytes": int(rx_bytes),
+                "tx_bytes": int(tx_bytes),
+                "total_bytes": int(total_bytes),
+            }
+
+        def _aggregate_group(
+            group_id: str,
+            group_name: str,
+            child_tunnels: list[dict[str, Any]],
+            *,
+            compute_kill_switch: bool,
+        ) -> dict[str, Any]:
+            online_count = sum(1 for t in child_tunnels if t["status"] == "ONLINE")
+            offline_count = sum(1 for t in child_tunnels if t["status"] == "OFFLINE")
+            disabled_count = sum(1 for t in child_tunnels if t["status"] == "DISABLED")
+            total_count = len(child_tunnels)
+            online_rtts = [
+                float(t["rtt_ms"])
+                for t in child_tunnels
+                if t["status"] == "ONLINE" and t["rtt_ms"] is not None
+            ]
+            avg_rtt_ms = (
+                round(sum(online_rtts) / len(online_rtts), 1)
+                if online_rtts
+                else None
+            )
+            enabled_losses = [
+                float(t["packet_loss_pct"])
+                for t in child_tunnels
+                if t["status"] != "DISABLED" and t["packet_loss_pct"] is not None
+            ]
+            packet_loss_pct = (
+                round(sum(enabled_losses) / len(enabled_losses), 1)
+                if enabled_losses
+                else None
+            )
+            outages_sum = sum(int(t["outages_24h"]) for t in child_tunnels)
+            sum_rx_mbps = round(sum(float(t["rx_mbps"]) for t in child_tunnels), 4)
+            sum_tx_mbps = round(sum(float(t["tx_mbps"]) for t in child_tunnels), 4)
+            sum_rx_bytes = sum(int(t["rx_bytes"]) for t in child_tunnels)
+            sum_tx_bytes = sum(int(t["tx_bytes"]) for t in child_tunnels)
+            sum_total_bytes = sum(int(t["total_bytes"]) for t in child_tunnels)
+            return {
+                "id": group_id,
+                "name": group_name,
+                "online_count": online_count,
+                "offline_count": offline_count,
+                "disabled_count": disabled_count,
+                "total_count": total_count,
+                "kill_switch_active": (
+                    (total_count > 0 and online_count == 0)
+                    if compute_kill_switch
+                    else False
+                ),
+                "avg_rtt_ms": avg_rtt_ms,
+                "packet_loss_pct": packet_loss_pct,
+                "outages_24h": outages_sum,
+                "rx_mbps": sum_rx_mbps,
+                "tx_mbps": sum_tx_mbps,
+                "total_mbps": round(sum_rx_mbps + sum_tx_mbps, 4),
+                "rx_bytes": sum_rx_bytes,
+                "tx_bytes": sum_tx_bytes,
+                "total_bytes": sum_total_bytes,
+                "tunnels": child_tunnels,
+            }
+
+        table_nodes: list[dict[str, Any]] = []
+        assigned_iface_ids: set[str] = set()
+
+        for tbl in settings.get("tables") or ():
+            if not isinstance(tbl, Mapping):
+                continue
+            tbl_id = str(tbl.get("id") or "").strip()
+            if not tbl_id:
+                continue
+            tbl_name = str(tbl.get("name") or tbl_id)
+            raw_members = tbl.get("interface_ids")
+            member_ids: list[str] = []
+            seen_members: set[str] = set()
+            if isinstance(raw_members, Sequence) and not isinstance(
+                raw_members, (str, bytes, bytearray)
+            ):
+                for raw_iid in raw_members:
+                    iid = str(raw_iid or "").strip()
+                    if iid and iid not in seen_members:
+                        seen_members.add(iid)
+                        member_ids.append(iid)
+
+            assigned_iface_ids.update(member_ids)
+            tbl_routes = routes_by_table.get(tbl_id, set())
+            effective_dirs = (
+                tbl_routes & filter_dirs_set if filter_dirs_set else tbl_routes
+            )
+
+            child_tunnels: list[dict[str, Any]] = []
+            for iface_id in member_ids:
+                t_rx_mbps = 0.0
+                t_tx_mbps = 0.0
+                t_rx_bytes = 0
+                t_tx_bytes = 0
+                t_total_bytes = 0
+                for did in effective_dirs:
+                    live_cell = live_by_dir_iface.get((did, iface_id))
+                    if live_cell is not None:
+                        t_rx_mbps += live_cell["rx_mbps"]
+                        t_tx_mbps += live_cell["tx_mbps"]
+                    db_cell = db_by_dir_iface.get((did, iface_id))
+                    if db_cell is not None:
+                        t_rx_bytes += db_cell["rx_bytes"]
+                        t_tx_bytes += db_cell["tx_bytes"]
+                        t_total_bytes += db_cell["total_bytes"]
+                child_tunnels.append(
+                    _build_tunnel_child(
+                        iface_id,
+                        rx_mbps=t_rx_mbps,
+                        tx_mbps=t_tx_mbps,
+                        rx_bytes=t_rx_bytes,
+                        tx_bytes=t_tx_bytes,
+                        total_bytes=t_total_bytes,
+                    )
+                )
+
+            table_nodes.append(
+                _aggregate_group(
+                    tbl_id,
+                    tbl_name,
+                    child_tunnels,
+                    compute_kill_switch=True,
+                )
+            )
+
+        unassigned_tunnels: list[dict[str, Any]] = []
+        for iface_id in ordered_all_iface_ids:
+            if iface_id in assigned_iface_ids:
+                continue
+            phys = tunnels_by_id.get(iface_id) or {}
+            if not has_filter:
+                ptot = physical_totals.get(iface_id) or {}
+                u_rx_bytes = int(ptot.get("rx_bytes", 0))
+                u_tx_bytes = int(ptot.get("tx_bytes", 0))
+                u_total_bytes = int(ptot.get("total_bytes", u_rx_bytes + u_tx_bytes))
+                u_rx_mbps = float(phys.get("rx_mbps", 0.0))
+                u_tx_mbps = float(phys.get("tx_mbps", 0.0))
+            else:
+                u_rx_bytes = 0
+                u_tx_bytes = 0
+                u_total_bytes = 0
+                u_rx_mbps = 0.0
+                u_tx_mbps = 0.0
+            unassigned_tunnels.append(
+                _build_tunnel_child(
+                    iface_id,
+                    rx_mbps=u_rx_mbps,
+                    tx_mbps=u_tx_mbps,
+                    rx_bytes=u_rx_bytes,
+                    tx_bytes=u_tx_bytes,
+                    total_bytes=u_total_bytes,
+                )
+            )
+
+        unassigned_node = (
+            _aggregate_group(
+                "__unassigned__",
+                "Без таблицы",
+                unassigned_tunnels,
+                compute_kill_switch=False,
+            )
+            if unassigned_tunnels
+            else None
+        )
+
+        return {
+            "days": clamped_days,
+            "client_ids": filter_clients,
+            "direction_ids": filter_dirs,
+            "has_filter": has_filter,
+            "tables": table_nodes,
+            "unassigned": unassigned_node,
+        }
 
     def get_clients_snapshot(self, *, days: int = 30) -> list[dict[str, Any]]:
         """Return runtime snapshots for client devices enriched with N-day traffic totals."""

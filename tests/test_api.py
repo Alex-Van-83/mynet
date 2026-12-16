@@ -34,7 +34,7 @@ from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.healthcheck import HealthMonitor
 from mynet.ipset_manager import IPSetManager
-from mynet.metrics_db import MetricsDB
+from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps
 from mynet.store import SettingsStore
 
 
@@ -2728,6 +2728,286 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertIn("iptables lock timeout", body4["apply_warning"])
         ips_r4 = {c["public_key"]: c["ip"] for c in body4["clients"]}
         self.assertEqual(ips_r4[self.runner.client3_pubkey], "10.8.1.44")
+
+    def test_metrics_tunnels_tree_endpoint_filters_and_unassigned(self) -> None:
+        _, cookie = self._login()
+
+        # Setup:
+        # - self.iface_online (if_shared) is in BOTH tbl_nl and tbl_de
+        # - iface_nl2 is only in tbl_nl
+        # - self.iface_disabled is NOT in any table ("Без таблицы")
+        iface_nl2, _ = self.store.create_interface(
+            name="NL Tunnel 2",
+            protocol="awg1",
+            config=_sample_interface_config(
+                address="10.9.2.2/32",
+                endpoint_host="198.51.100.30",
+                key_seed="C",
+            ),
+            enabled=True,
+        )
+        if_shared_id = self.iface_online["id"]
+        if_nl2_id = iface_nl2["id"]
+        if_unassigned_id = self.iface_disabled["id"]
+
+        tbl_nl = self.store.create_table(
+            name="Нидерланды",
+            interface_ids=[if_shared_id, if_nl2_id],
+        )
+        tbl_de = self.store.create_table(
+            name="Германия",
+            interface_ids=[if_shared_id],
+        )
+        r_yt, _ = self.store.create_route(
+            name="YouTube",
+            priority=10.0,
+            action="table",
+            table_id=tbl_nl["id"],
+        )
+        r_ai, _ = self.store.create_route(
+            name="AI",
+            priority=20.0,
+            action="table",
+            table_id=tbl_de["id"],
+        )
+
+        self.health_monitor.run_once()
+        ts_recent = self.now_ts - 120
+        self.metrics_db.record_tunnel_sample(
+            ts_recent,
+            if_unassigned_id,
+            status="DISABLED",
+            handshake_age_sec=None,
+            rtt_ms=None,
+            packet_loss_pct=None,
+            rx_bytes_delta=45_000,
+            tx_bytes_delta=15_000,
+        )
+        self.metrics_db.record_client_route_samples_batch(
+            [
+                (ts_recent, "c1", r_yt["id"], if_shared_id, 100_000, 20_000, 1.5, 0.3),
+                (ts_recent, "c1", r_yt["id"], if_nl2_id, 50_000, 10_000, 0.7, 0.1),
+                (ts_recent, "c2", r_yt["id"], if_shared_id, 80_000, 15_000, 1.0, 0.2),
+                (ts_recent, "c1", r_ai["id"], if_shared_id, 200_000, 40_000, 2.5, 0.5),
+            ],
+            write_point=True,
+        )
+
+        # 1. Unfiltered GET /api/metrics/tunnels-tree?days=7
+        r_all = self._request("GET", "/api/metrics/tunnels-tree?days=7", cookie=cookie)
+        self.assertEqual(r_all.status, 200)
+        body_all = r_all.json()
+        self.assertEqual(body_all["days"], 7)
+        self.assertFalse(body_all["has_filter"])
+        self.assertEqual(body_all["client_ids"], [])
+        self.assertEqual(body_all["direction_ids"], [])
+        tables_all = {t["id"]: t for t in body_all["tables"]}
+        self.assertEqual(tables_all[tbl_nl["id"]]["rx_bytes"], 230_000)
+        self.assertEqual(tables_all[tbl_nl["id"]]["tx_bytes"], 45_000)
+        self.assertEqual(tables_all[tbl_de["id"]]["rx_bytes"], 200_000)
+        self.assertEqual(tables_all[tbl_de["id"]]["tx_bytes"], 40_000)
+        self.assertIsNotNone(body_all["unassigned"])
+        self.assertEqual(body_all["unassigned"]["id"], "__unassigned__")
+        self.assertEqual(body_all["unassigned"]["rx_bytes"], 45_000)
+        self.assertEqual(body_all["unassigned"]["tx_bytes"], 15_000)
+
+        # 2. Filtered GET /api/metrics/tunnels-tree?client_id=c1&direction_id=r_yt&days=7
+        r_filt = self._request(
+            "GET",
+            f"/api/metrics/tunnels-tree?client_id=c1&direction_id={r_yt['id']}&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(r_filt.status, 200)
+        body_filt = r_filt.json()
+        self.assertTrue(body_filt["has_filter"])
+        self.assertEqual(body_filt["client_ids"], ["c1"])
+        self.assertEqual(body_filt["direction_ids"], [r_yt["id"]])
+        tables_filt = {t["id"]: t for t in body_filt["tables"]}
+        self.assertEqual(tables_filt[tbl_nl["id"]]["rx_bytes"], 150_000)
+        self.assertEqual(tables_filt[tbl_nl["id"]]["tx_bytes"], 30_000)
+        self.assertEqual(tables_filt[tbl_de["id"]]["rx_bytes"], 0)
+        self.assertEqual(tables_filt[tbl_de["id"]]["tx_bytes"], 0)
+        self.assertIsNotNone(body_filt["unassigned"])
+        self.assertEqual(body_filt["unassigned"]["rx_bytes"], 0)
+        self.assertEqual(body_filt["unassigned"]["tx_bytes"], 0)
+
+        # 3. Invalid days -> 400 INVALID_QUERY_PARAM
+        r_bad_days = self._request("GET", "/api/metrics/tunnels-tree?days=bad", cookie=cookie)
+        self.assertEqual(r_bad_days.status, 400)
+        self.assertEqual(r_bad_days.json()["code"], "INVALID_QUERY_PARAM")
+
+    def test_metrics_history_tunnels_traffic_tunnel_table_and_validation(self) -> None:
+        _, cookie = self._login()
+
+        iface_nl2, _ = self.store.create_interface(
+            name="NL Tunnel 2",
+            protocol="awg1",
+            config=_sample_interface_config(
+                address="10.9.3.2/32",
+                endpoint_host="198.51.100.31",
+                key_seed="D",
+            ),
+            enabled=True,
+        )
+        if_shared_id = self.iface_online["id"]
+        if_nl2_id = iface_nl2["id"]
+
+        tbl_nl = self.store.create_table(
+            name="NL Pool",
+            interface_ids=[if_shared_id, if_nl2_id],
+        )
+        tbl_de = self.store.create_table(
+            name="DE Pool",
+            interface_ids=[if_shared_id],
+        )
+        r_yt, _ = self.store.create_route(
+            name="YouTube",
+            priority=10.0,
+            action="table",
+            table_id=tbl_nl["id"],
+        )
+        r_ai, _ = self.store.create_route(
+            name="AI",
+            priority=20.0,
+            action="table",
+            table_id=tbl_de["id"],
+        )
+
+        ts_recent = self.now_ts - 300
+        ts_4d = self.now_ts - 4 * 86400
+        ts_40d = self.now_ts - 40 * 86400
+
+        self.metrics_db.record_client_route_samples_batch(
+            [
+                # Recent bucket (raw)
+                (ts_recent, "c1", r_yt["id"], if_shared_id, 100_000, 20_000, 2.0, 0.4),
+                (ts_recent, "c1", r_yt["id"], if_nl2_id, 60_000, 10_000, 1.2, 0.2),
+                (ts_recent, "c2", r_yt["id"], if_shared_id, 40_000, 5_000, 0.8, 0.1),
+                (ts_recent, "c1", r_ai["id"], if_shared_id, 300_000, 50_000, 6.0, 1.0),
+                (ts_recent, "c1", "direct", "", 999_000, 999_000, 20.0, 20.0),
+                # 4 days ago (hourly when days=7)
+                (ts_4d, "c1", r_yt["id"], if_shared_id, 900_000, 180_000, 3.0, 0.6),
+                (ts_4d, "c1", r_ai["id"], if_shared_id, 450_000, 90_000, 1.5, 0.3),
+                # 40 days ago (daily when days=90)
+                (ts_40d, "c1", r_yt["id"], if_shared_id, 8_640_000, 1_080_000, 5.0, 1.0),
+            ],
+            write_point=True,
+        )
+
+        # 1. group_by=tunnel (raw): aggregates if_shared across r_yt + r_ai and excludes interface_id=""
+        r_tun = self._request(
+            "GET",
+            "/api/metrics/history?type=tunnels_traffic&group_by=tunnel&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(r_tun.status, 200)
+        body_tun = r_tun.json()
+        self.assertEqual(body_tun["type"], "tunnels_traffic")
+        self.assertEqual(body_tun["group_by"], "tunnel")
+        self.assertEqual(body_tun["granularity"], "raw")
+        by_tun = {item["interface_id"]: item for item in body_tun["items"]}
+        self.assertEqual(set(by_tun.keys()), {if_shared_id, if_nl2_id})
+        self.assertEqual(by_tun[if_shared_id]["rx_bytes"], 440_000)  # 100k + 40k + 300k
+        self.assertEqual(by_tun[if_shared_id]["tx_bytes"], 75_000)   # 20k + 5k + 50k
+        self.assertEqual(by_tun[if_nl2_id]["rx_bytes"], 60_000)
+        self.assertEqual(by_tun[if_nl2_id]["tx_bytes"], 10_000)
+
+        # 2. group_by=table (raw): NO double-counting of shared tunnel if_shared across tbl_nl and tbl_de!
+        r_tbl = self._request(
+            "GET",
+            "/api/metrics/history?type=tunnels_traffic&group_by=table&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl.status, 200)
+        body_tbl = r_tbl.json()
+        self.assertEqual(body_tbl["type"], "tunnels_traffic")
+        self.assertEqual(body_tbl["group_by"], "table")
+        self.assertEqual(body_tbl["granularity"], "raw")
+        by_tbl = {item["table_id"]: item for item in body_tbl["items"]}
+        self.assertEqual(set(by_tbl.keys()), {tbl_nl["id"], tbl_de["id"]})
+        # tbl_nl gets ONLY r_yt traffic: 100k + 60k + 40k = 200k RX, 20k + 10k + 5k = 35k TX
+        self.assertEqual(by_tbl[tbl_nl["id"]]["group_id"], tbl_nl["id"])
+        self.assertEqual(by_tbl[tbl_nl["id"]]["rx_bytes"], 200_000)
+        self.assertEqual(by_tbl[tbl_nl["id"]]["tx_bytes"], 35_000)
+        self.assertEqual(by_tbl[tbl_nl["id"]]["total_bytes"], 235_000)
+        self.assertEqual(by_tbl[tbl_nl["id"]]["rx_mbps"], 4.0)
+        self.assertEqual(by_tbl[tbl_nl["id"]]["tx_mbps"], 0.7)
+        self.assertEqual(by_tbl[tbl_nl["id"]]["total_mbps"], 4.7)
+        # tbl_de gets ONLY r_ai traffic: 300k RX, 50k TX
+        self.assertEqual(by_tbl[tbl_de["id"]]["rx_bytes"], 300_000)
+        self.assertEqual(by_tbl[tbl_de["id"]]["tx_bytes"], 50_000)
+        self.assertEqual(by_tbl[tbl_de["id"]]["total_bytes"], 350_000)
+        self.assertEqual(by_tbl[tbl_de["id"]]["rx_mbps"], 6.0)
+        self.assertEqual(by_tbl[tbl_de["id"]]["tx_mbps"], 1.0)
+
+        # 3. group_by=table with hourly granularity (days=7) and multi-filter client_ids + direction_ids
+        r_tbl_hr = self._request(
+            "GET",
+            f"/api/metrics/history?type=tunnels_traffic&group_by=table"
+            f"&client_id=c1,c2&direction_ids={r_yt['id']}&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl_hr.status, 200)
+        body_hr = r_tbl_hr.json()
+        self.assertEqual(body_hr["granularity"], "hourly")
+        self.assertEqual(body_hr["client_ids"], ["c1", "c2"])
+        self.assertEqual(body_hr["direction_ids"], [r_yt["id"]])
+        self.assertTrue(all(item["table_id"] == tbl_nl["id"] for item in body_hr["items"]))
+        self.assertEqual(len(body_hr["items"]), 2)
+        # Check hourly speed recalculation from rx_bytes over 3600s
+        older_hr = body_hr["items"][0]
+        self.assertEqual(older_hr["rx_bytes"], 900_000)
+        self.assertEqual(older_hr["rx_mbps"], bytes_delta_to_mbps(900_000, 3600.0))
+        self.assertEqual(older_hr["tx_mbps"], bytes_delta_to_mbps(180_000, 3600.0))
+
+        # 4. group_by=table with daily granularity (days=90)
+        r_tbl_day = self._request(
+            "GET",
+            f"/api/metrics/history?type=tunnels_traffic&group_by=table"
+            f"&client_id=c1&direction_id={r_yt['id']}&days=90",
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl_day.status, 200)
+        body_day = r_tbl_day.json()
+        self.assertEqual(body_day["granularity"], "daily")
+        oldest_day = body_day["items"][0]
+        self.assertEqual(oldest_day["rx_bytes"], 8_640_000)
+        self.assertEqual(oldest_day["rx_mbps"], bytes_delta_to_mbps(8_640_000, 86400.0))
+
+        # 5. client_routes history with optional interface_id & group_by=interface
+        r_cr_iface = self._request(
+            "GET",
+            f"/api/metrics/history?type=client_routes&group_by=interface"
+            f"&interface_id={if_nl2_id}&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(r_cr_iface.status, 200)
+        body_cr_iface = r_cr_iface.json()
+        self.assertEqual(body_cr_iface["group_by"], "interface")
+        self.assertEqual(body_cr_iface["interface_ids"], [if_nl2_id])
+        self.assertEqual(len(body_cr_iface["items"]), 1)
+        self.assertEqual(body_cr_iface["items"][0]["interface_id"], if_nl2_id)
+        self.assertEqual(body_cr_iface["items"][0]["rx_bytes"], 60_000)
+
+        # 6. Invalid group_by -> 400 INVALID_QUERY_PARAM
+        r_bad_gb = self._request(
+            "GET",
+            "/api/metrics/history?type=tunnels_traffic&group_by=bad",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad_gb.status, 400)
+        bad_gb_body = r_bad_gb.json()
+        self.assertEqual(bad_gb_body["code"], "INVALID_QUERY_PARAM")
+        self.assertEqual(bad_gb_body["details"]["param"], "group_by")
+
+        # 7. Invalid granularity -> 400 INVALID_QUERY_PARAM
+        r_bad_gran = self._request(
+            "GET",
+            "/api/metrics/history?type=tunnels_traffic&granularity=bad",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad_gran.status, 400)
+        self.assertEqual(r_bad_gran.json()["code"], "INVALID_QUERY_PARAM")
 
 
 if __name__ == "__main__":
