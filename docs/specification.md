@@ -1031,3 +1031,6 @@ IP-список (`ipset`) — именованная коллекция IPv4-а�
   3. **Фоновая детекция дрейфа (`drift detection`) в `HealthMonitor.run_once()`**:
      - В каждом тике `HealthMonitor` при доступном контейнере Amnezia проверяется фактический `(interface, gateway_ip, subnet)` через `probe_live_gateway_and_subnet()`.
      - Если реальный `gateway_ip` или `subnet` (или имя локального интерфейса) отличается от сохранённых в `configs/settings.json`, под `apply_engine.lock` автоматически выполняются `sync_with_amnezia()`, `update_amnezia_and_clients()` и полный `apply_engine.apply()` — старые правила прошлой подсети удаляются через `effective_cleanup_subnet`, а новые правила (включая `MYNET_CLASSIFY`, `ip rule` и DNAT Web-UI) пересоздаются под актуальную подсеть.
+  4. **Устойчивый запуск `dnsmasq` при пересоздании `awg0` (`bind-dynamic`)**:
+     - В `/tmp/mynet-dnsmasq.conf` вместо `bind-interfaces` + жёсткого `listen-address=<amnezia.gateway_ip>` используется `bind-dynamic` с `listen-address=127.0.0.1` и `interface=<amnezia.interface>` (например, `interface=awg0`).
+     - Это исключает падение `dnsmasq` с `Address not available`, если на момент `apply` интерфейс `awg0` ещё не поднялся или сменил IP: `dnsmasq` сразу слушает `127.0.0.1:5353` и автоматически биндится на актуальный IP `awg0` через netlink в момент его появления, не затрагивая `eth0`/`eth1`/`mynet*`.

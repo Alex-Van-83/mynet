@@ -5,15 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import ipaddress
+import re
 import shlex
 from typing import Any
 
 from mynet.constants import (
+    DEFAULT_AMNEZIA_INTERFACE,
     DEFAULT_DNS_LISTEN_PORT,
     DEFAULT_DNS_UPSTREAM_SERVERS,
     DNSMASQ_CONF_PATH,
     DNSMASQ_PID_PATH,
     DOH_CANARY_DOMAINS,
+    INTERFACE_PREFIX,
     IPSET_PREFIX,
     MAX_DNS_LISTEN_PORT,
     MIN_DNS_LISTEN_PORT,
@@ -30,6 +33,7 @@ __all__ = [
 
 _IPSET_DOMAINS_PER_LINE: int = 20
 _DNSMASQ_CACHE_SIZE: int = 4096
+_INTERFACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def _normalize_ipv4(raw_ip: Any) -> str | None:
@@ -56,15 +60,28 @@ def _resolve_listen_port(dns_cfg: Mapping[str, Any]) -> int:
     return DEFAULT_DNS_LISTEN_PORT
 
 
-def _extract_listen_ips(settings: Mapping[str, Any]) -> list[str]:
-    """Build listen IPv4 list always including `127.0.0.1` and `amnezia.gateway_ip`."""
-    ips: list[str] = ["127.0.0.1"]
+def _normalize_interface_name(raw_iface: Any) -> str | None:
+    """Return validated safe Linux interface name (excluding `mynet*`) or ``None``."""
+    if not isinstance(raw_iface, str):
+        return None
+    cleaned = raw_iface.strip()
+    if not cleaned:
+        return None
+    if not _INTERFACE_NAME_RE.match(cleaned):
+        return None
+    if cleaned.startswith(INTERFACE_PREFIX):
+        return None
+    return cleaned
+
+
+def _extract_listen_interfaces(settings: Mapping[str, Any]) -> list[str]:
+    """Extract validated `amnezia.interface` (falling back to `DEFAULT_AMNEZIA_INTERFACE`)."""
     amnezia = settings.get("amnezia")
     if isinstance(amnezia, Mapping):
-        gw = _normalize_ipv4(amnezia.get("gateway_ip"))
-        if gw is not None and gw not in ips:
-            ips.append(gw)
-    return ips
+        iface = _normalize_interface_name(amnezia.get("interface"))
+        if iface is not None:
+            return [iface]
+    return [DEFAULT_AMNEZIA_INTERFACE]
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +112,8 @@ class DnsRuntimeStatus:
 def render_dnsmasq_config(
     dns_cfg: Mapping[str, Any],
     *,
-    listen_ips: Sequence[str],
+    listen_ips: Sequence[str] = (),
+    listen_interfaces: Sequence[str] = (),
     ipsets: Sequence[Mapping[str, Any]],
     domains_by_group: Mapping[str, Sequence[str]],
 ) -> tuple[str, int, int]:
@@ -104,11 +122,21 @@ def render_dnsmasq_config(
 
     resolved_listen_ips: list[str] = ["127.0.0.1"]
     seen_listen: set[str] = {"127.0.0.1"}
-    for raw_ip in listen_ips:
-        normalized = _normalize_ipv4(raw_ip)
-        if normalized is not None and normalized not in seen_listen:
-            seen_listen.add(normalized)
-            resolved_listen_ips.append(normalized)
+    if not isinstance(listen_ips, (str, bytes, bytearray)):
+        for raw_ip in listen_ips:
+            normalized = _normalize_ipv4(raw_ip)
+            if normalized is not None and normalized not in seen_listen:
+                seen_listen.add(normalized)
+                resolved_listen_ips.append(normalized)
+
+    resolved_listen_interfaces: list[str] = []
+    seen_interfaces: set[str] = set()
+    if not isinstance(listen_interfaces, (str, bytes, bytearray)):
+        for raw_iface in listen_interfaces:
+            normalized_iface = _normalize_interface_name(raw_iface)
+            if normalized_iface is not None and normalized_iface not in seen_interfaces:
+                seen_interfaces.add(normalized_iface)
+                resolved_listen_interfaces.append(normalized_iface)
 
     raw_upstreams = dns_cfg.get("upstream_servers")
     upstream_ips: list[str] = []
@@ -129,10 +157,12 @@ def render_dnsmasq_config(
     ]
     for ip_str in resolved_listen_ips:
         lines.append(f"listen-address={ip_str}")
+    for iface in resolved_listen_interfaces:
+        lines.append(f"interface={iface}")
 
     lines.extend(
         [
-            "bind-interfaces",
+            "bind-dynamic",
             "no-resolv",
             "no-hosts",
             f"cache-size={_DNSMASQ_CACHE_SIZE}",
@@ -284,13 +314,14 @@ class DnsManager:
             and not isinstance(raw_ipsets, (str, bytes, bytearray))
             else ()
         )
-        listen_ips = _extract_listen_ips(settings)
+        listen_interfaces = _extract_listen_interfaces(settings)
         listen_port = _resolve_listen_port(dns_cfg)
         enabled = bool(dns_cfg.get("enabled", False))
 
         config_text, bound_domains_count, dynamic_ipsets_count = render_dnsmasq_config(
             dns_cfg,
-            listen_ips=listen_ips,
+            listen_ips=("127.0.0.1",),
+            listen_interfaces=listen_interfaces,
             ipsets=ipsets,
             domains_by_group=domains_by_group,
         )
@@ -386,13 +417,14 @@ class DnsManager:
             and not isinstance(raw_ipsets, (str, bytes, bytearray))
             else ()
         )
-        listen_ips = _extract_listen_ips(settings)
+        listen_interfaces = _extract_listen_interfaces(settings)
         listen_port = _resolve_listen_port(dns_cfg)
         enabled = bool(dns_cfg.get("enabled", False))
 
         _, bound_domains_count, dynamic_ipsets_count = render_dnsmasq_config(
             dns_cfg,
-            listen_ips=listen_ips,
+            listen_ips=("127.0.0.1",),
+            listen_interfaces=listen_interfaces,
             ipsets=ipsets,
             domains_by_group=domains_by_group,
         )

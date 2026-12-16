@@ -86,7 +86,8 @@ class TestRenderDnsmasqConfig(unittest.TestCase):
         self.assertIn("listen-address=127.0.0.1", lines)
         self.assertIn("listen-address=10.8.1.1", lines)
         self.assertEqual(lines.count("listen-address=10.8.1.1"), 1)
-        self.assertIn("bind-interfaces", lines)
+        self.assertIn("bind-dynamic", lines)
+        self.assertNotIn("bind-interfaces", lines)
         self.assertIn("no-resolv", lines)
         self.assertIn("no-hosts", lines)
         self.assertIn("cache-size=4096", lines)
@@ -145,6 +146,45 @@ class TestRenderDnsmasqConfig(unittest.TestCase):
             reconstructed.extend(parts)
 
         self.assertEqual(reconstructed, sorted(domains))
+
+    def test_listen_interfaces_uses_bind_dynamic_without_gateway_ip(self) -> None:
+        config_text, _, _ = render_dnsmasq_config(
+            {"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353},
+            listen_interfaces=["awg0"],
+            ipsets=[],
+            domains_by_group={},
+        )
+        lines = config_text.splitlines()
+        self.assertIn("listen-address=127.0.0.1", lines)
+        self.assertIn("interface=awg0", lines)
+        self.assertIn("bind-dynamic", lines)
+        self.assertNotIn("bind-interfaces", lines)
+        listen_addr_lines = [line for line in lines if line.startswith("listen-address=")]
+        self.assertEqual(listen_addr_lines, ["listen-address=127.0.0.1"])
+
+    def test_listen_interfaces_deduplicates_and_filters_invalid_names(self) -> None:
+        config_text, _, _ = render_dnsmasq_config(
+            {"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353},
+            listen_interfaces=[
+                "awg0",
+                " awg0 ",
+                "wg0",
+                "",
+                "   ",
+                "bad iface",
+                "awg0\nport=53",
+                "mynet0",
+                "mynet12",
+                "eth0;rm -rf /",
+            ],
+            ipsets=[],
+            domains_by_group={},
+        )
+        lines = config_text.splitlines()
+        iface_lines = [line for line in lines if line.startswith("interface=")]
+        self.assertEqual(iface_lines, ["interface=awg0", "interface=wg0"])
+        self.assertIn("bind-dynamic", lines)
+        self.assertNotIn("bind-interfaces", lines)
 
 
 class TestDnsManager(unittest.TestCase):
@@ -218,13 +258,81 @@ class TestDnsManager(unittest.TestCase):
         self.assertIsNone(status.last_error)
 
         self.assertEqual(len(written_configs), 1)
-        self.assertIn("listen-address=127.0.0.1", written_configs[0])
-        self.assertIn("listen-address=10.8.1.1", written_configs[0])
-        self.assertIn("ipset=/googlevideo.com/youtube.com/mynet_yt_dyn", written_configs[0])
+        written_lines = written_configs[0].splitlines()
+        self.assertIn("listen-address=127.0.0.1", written_lines)
+        self.assertIn("interface=awg0", written_lines)
+        self.assertIn("bind-dynamic", written_lines)
+        self.assertNotIn("bind-interfaces", written_lines)
+        self.assertNotIn("listen-address=10.8.1.1", written_lines)
+        self.assertIn("ipset=/googlevideo.com/youtube.com/mynet_yt_dyn", written_lines)
 
         # Verify `--user=root` was passed to dnsmasq
         dnsmasq_cmds = [c[0] for c in runner.calls if "dnsmasq" in c[0] and "--user=root" in c[0]]
         self.assertEqual(len(dnsmasq_cmds), 1)
+
+    def test_apply_dns_does_not_hardcode_gateway_ip_and_binds_dynamic_interface(self) -> None:
+        written_configs: list[str] = []
+
+        def handler(cmd: tuple[str, ...], input_text: str | None) -> CommandResult:
+            if cmd == ("docker", "exec", "amnezia-awg2", "sh", "-c", "command -v dnsmasq >/dev/null 2>&1"):
+                return CommandResult(0, "", "")
+            if cmd[:4] == ("docker", "exec", "-i", "amnezia-awg2") and f"cat > {DNSMASQ_CONF_PATH}" in cmd[-1]:
+                assert input_text is not None
+                written_configs.append(input_text)
+                return CommandResult(0, "", "")
+            if len(cmd) >= 4 and cmd[3] == "dnsmasq":
+                return CommandResult(0, "", "")
+            if "echo \"$pid\"" in cmd[-1]:
+                return CommandResult(0, "5555\n", "")
+            return CommandResult(0, "", "")
+
+        runner = RecordingRunner(handler)
+        mgr = DnsManager(AmneziaDockerClient(runner=runner))
+        settings = self._base_settings(enabled=True)
+        settings["amnezia"] = {
+            "container_name": "amnezia-awg2",
+            "interface": "awg0",
+            "gateway_ip": "10.8.5.0",
+        }
+
+        status = mgr.apply_dns("amnezia-awg2", settings, {"dg_yt": ["youtube.com"]})
+        self.assertTrue(status.running)
+        self.assertEqual(status.pid, 5555)
+        self.assertEqual(len(written_configs), 1)
+
+        written_lines = written_configs[0].splitlines()
+        self.assertIn("interface=awg0", written_lines)
+        self.assertIn("listen-address=127.0.0.1", written_lines)
+        self.assertIn("bind-dynamic", written_lines)
+        self.assertNotIn("bind-interfaces", written_lines)
+        self.assertNotIn("listen-address=10.8.5.0", written_lines)
+
+    def test_apply_dns_falls_back_to_default_interface_when_invalid(self) -> None:
+        written_configs: list[str] = []
+
+        def handler(cmd: tuple[str, ...], input_text: str | None) -> CommandResult:
+            if cmd == ("docker", "exec", "amnezia-awg2", "sh", "-c", "command -v dnsmasq >/dev/null 2>&1"):
+                return CommandResult(0, "", "")
+            if cmd[:4] == ("docker", "exec", "-i", "amnezia-awg2") and f"cat > {DNSMASQ_CONF_PATH}" in cmd[-1]:
+                assert input_text is not None
+                written_configs.append(input_text)
+                return CommandResult(0, "", "")
+            if len(cmd) >= 4 and cmd[3] == "dnsmasq":
+                return CommandResult(0, "", "")
+            if "echo \"$pid\"" in cmd[-1]:
+                return CommandResult(0, "5556\n", "")
+            return CommandResult(0, "", "")
+
+        runner = RecordingRunner(handler)
+        mgr = DnsManager(AmneziaDockerClient(runner=runner))
+        settings = self._base_settings(enabled=True)
+        settings["amnezia"]["interface"] = "mynet0"
+
+        mgr.apply_dns("amnezia-awg2", settings, {"dg_yt": ["youtube.com"]})
+        self.assertEqual(len(written_configs), 1)
+        written_lines = written_configs[0].splitlines()
+        self.assertIn("interface=awg0", written_lines)
+        self.assertNotIn("interface=mynet0", written_lines)
 
     def test_apply_dns_disabled_stops_and_cleans_files(self) -> None:
         def handler(cmd: tuple[str, ...], input_text: str | None) -> CommandResult:
