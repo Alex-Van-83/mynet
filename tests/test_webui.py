@@ -36,6 +36,7 @@ REQUIRED_WEBUI_FILES: tuple[str, ...] = (
     "js/ui.js",
     "js/icons.js",
     "js/charts.js",
+    "js/route_priority.js",
     "js/views/login.js",
     "js/views/dashboard.js",
     "js/views/tunnels.js",
@@ -466,6 +467,226 @@ class TestWebUIFilesAndCDN(unittest.TestCase):
                 f"В webui/js/views/diagnostics.js отсутствует '{marker}'",
             )
 
+    def test_routes_priority_module_integration(self) -> None:
+        routes_js = _strip_js_comments(
+            (WEBUI_DIR / "js" / "views" / "routes.js").read_text(encoding="utf-8")
+        )
+        self.assertRegex(
+            routes_js,
+            r"""import\s*\{[^}]*\bcomputeDefaultPriority\b[^}]*\}\s*from\s*['"]\.\./route_priority\.js['"]""",
+            "webui/js/views/routes.js должен импортировать computeDefaultPriority из ../route_priority.js",
+        )
+        self.assertNotRegex(
+            routes_js,
+            r"\bfunction\s+computeDefaultPriority\b",
+            "webui/js/views/routes.js не должен содержать локальное определение function computeDefaultPriority",
+        )
+        for marker in (
+            "priorityTouched",
+            "isFormCatchAll",
+            "syncAutoPriority",
+            'placeholder="Авто"',
+        ):
+            self.assertIn(
+                marker,
+                routes_js,
+                f"В webui/js/views/routes.js отсутствует '{marker}'",
+            )
+
+    def test_route_priority_logic_with_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node не найден в PATH")
+
+        probe = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("node недоступен для запуска в текущем окружении")
+
+        module_url = (WEBUI_DIR / "js" / "route_priority.js").resolve().as_uri()
+        js_script = f"""
+import assert from 'node:assert/strict';
+import {{
+  DROP_PRIORITY_MAX,
+  DROP_PRIORITY_INITIAL,
+  DROP_PRIORITY_STEP,
+  ROUTING_PRIORITY_MIN,
+  ROUTING_PRIORITY_STEP,
+  CATCH_ALL_PRIORITY_MIN,
+  isCatchAllRoute,
+  computeDefaultPriority,
+}} from {json.dumps(module_url)};
+
+// Константы диапазонов
+assert.equal(DROP_PRIORITY_MAX, 100);
+assert.equal(DROP_PRIORITY_INITIAL, 10);
+assert.equal(DROP_PRIORITY_STEP, 10);
+assert.equal(ROUTING_PRIORITY_MIN, 110);
+assert.equal(ROUTING_PRIORITY_STEP, 10);
+assert.equal(CATCH_ALL_PRIORITY_MIN, 1000);
+
+// isCatchAllRoute
+assert.equal(isCatchAllRoute({{}}), true);
+assert.equal(isCatchAllRoute(null), true);
+assert.equal(isCatchAllRoute({{ client_ids: [], ipset_ids: [] }}), true);
+assert.equal(isCatchAllRoute({{ client_ids: null, ipset_ids: undefined }}), true);
+assert.equal(isCatchAllRoute({{ client_ids: ['c1'], ipset_ids: [] }}), false);
+assert.equal(isCatchAllRoute({{ client_ids: [], ipset_ids: ['s1'] }}), false);
+assert.equal(isCatchAllRoute({{ client_ids: ['c1'], ipset_ids: ['s1'] }}), false);
+
+// 1. Пустой список маршрутов (и вызов без второго аргумента)
+assert.equal(computeDefaultPriority([]), 110);
+assert.equal(computeDefaultPriority([], {{ action: 'drop', isCatchAll: false }}), 10);
+assert.equal(computeDefaultPriority([], {{ action: 'drop', isCatchAll: true }}), 10);
+assert.equal(computeDefaultPriority([], {{ action: 'table', isCatchAll: false }}), 110);
+assert.equal(computeDefaultPriority([], {{ action: 'direct', isCatchAll: false }}), 110);
+assert.equal(computeDefaultPriority([], {{ action: 'table', isCatchAll: true }}), 1000);
+assert.equal(computeDefaultPriority([], {{ action: 'direct', isCatchAll: true }}), 1000);
+
+// 2. Типовой конфиг: RuNet (direct, 10) и S3 (table, 1000, catch-all)
+const typical = [
+  {{ action: 'direct', priority: 10, client_ids: [], ipset_ids: ['runet'] }},
+  {{ action: 'table', priority: 1000, client_ids: [], ipset_ids: [] }},
+];
+assert.equal(computeDefaultPriority(typical, {{ action: 'drop', isCatchAll: false }}), 10);
+assert.equal(
+  computeDefaultPriority(
+    [...typical, {{ action: 'drop', priority: 10, client_ids: ['c1'], ipset_ids: ['yt'] }}],
+    {{ action: 'drop', isCatchAll: false }}
+  ),
+  20
+);
+assert.equal(
+  computeDefaultPriority(
+    [...typical, {{ action: 'drop', priority: 5, client_ids: ['c1'], ipset_ids: [] }}],
+    {{ action: 'drop', isCatchAll: false }}
+  ),
+  15
+);
+assert.equal(computeDefaultPriority(typical, {{ action: 'table', isCatchAll: false }}), 110);
+assert.equal(computeDefaultPriority(typical, {{ action: 'direct', isCatchAll: false }}), 110);
+assert.equal(
+  computeDefaultPriority(
+    [...typical, {{ action: 'table', priority: 110, client_ids: ['c1'], ipset_ids: [] }}],
+    {{ action: 'table', isCatchAll: false }}
+  ),
+  120
+);
+assert.equal(
+  computeDefaultPriority(
+    [...typical, {{ action: 'table', priority: 110, client_ids: ['c1'], ipset_ids: [] }}],
+    {{ action: 'direct', isCatchAll: false }}
+  ),
+  120
+);
+assert.equal(computeDefaultPriority(typical, {{ action: 'table', isCatchAll: true }}), 1010);
+assert.equal(computeDefaultPriority(typical, {{ action: 'direct', isCatchAll: true }}), 1010);
+
+// 3. Приближение drop к границе 100
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 95 }}], {{ action: 'drop' }}),
+  96
+);
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 99 }}], {{ action: 'drop' }}),
+  100
+);
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 99.5 }}], {{ action: 'drop' }}),
+  99.75
+);
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 99.99 }}], {{ action: 'drop' }}),
+  100
+);
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 100 }}], {{ action: 'drop' }}),
+  100
+);
+
+// 4. drop с ручным приоритетом > 100 игнорируется при расчёте в диапазоне 0..100
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 500 }}], {{ action: 'drop' }}),
+  10
+);
+// Но в общем maxAll для catch-all он учитывается (если > 990)
+assert.equal(
+  computeDefaultPriority([{{ action: 'drop', priority: 1200 }}], {{ action: 'table', isCatchAll: true }}),
+  1210
+);
+
+// 5. Точечный table/direct перед близким catch-all
+const nearCatchAll115 = [
+  {{ action: 'table', priority: 115, client_ids: [], ipset_ids: [] }},
+];
+assert.equal(computeDefaultPriority(nearCatchAll115, {{ action: 'table', isCatchAll: false }}), 110);
+assert.equal(
+  computeDefaultPriority(
+    [...nearCatchAll115, {{ action: 'table', priority: 110, client_ids: ['c1'], ipset_ids: [] }}],
+    {{ action: 'table', isCatchAll: false }}
+  ),
+  111
+);
+assert.equal(
+  computeDefaultPriority(
+    [...nearCatchAll115, {{ action: 'direct', priority: 114, client_ids: [], ipset_ids: ['s1'] }}],
+    {{ action: 'direct', isCatchAll: false }}
+  ),
+  114.5
+);
+assert.equal(
+  computeDefaultPriority(
+    [...nearCatchAll115, {{ action: 'table', priority: 114.99, client_ids: ['c1'], ipset_ids: [] }}],
+    {{ action: 'table', isCatchAll: false }}
+  ),
+  114.99
+);
+assert.equal(
+  computeDefaultPriority(
+    [{{ action: 'table', priority: 105, client_ids: [], ipset_ids: [] }}],
+    {{ action: 'table', isCatchAll: false }}
+  ),
+  102.5
+);
+assert.equal(
+  computeDefaultPriority(
+    [{{ action: 'table', priority: 100.01, client_ids: [], ipset_ids: [] }}],
+    {{ action: 'table', isCatchAll: false }}
+  ),
+  100.01
+);
+
+// 6. Некорректные / отрицательные / NaN приоритеты игнорируются
+const broken = [
+  {{ action: 'drop', priority: -5 }},
+  {{ action: 'drop', priority: Number.NaN }},
+  {{ action: 'drop', priority: null }},
+  {{ action: 'drop', priority: '' }},
+  {{ action: 'table', priority: 'abc', client_ids: [], ipset_ids: [] }},
+  {{ action: 'table', priority: -10, client_ids: ['c1'], ipset_ids: [] }},
+];
+assert.equal(computeDefaultPriority(broken, {{ action: 'drop' }}), 10);
+assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: false }}), 110);
+assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true }}), 1000);
+"""
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"Ошибка unit-тестов route_priority.js:\n{res.stderr or res.stdout}",
+        )
+
 
 class TestWebUIHTTPServing(unittest.TestCase):
     """Integration tests serving the real webui/ directory through MyNetHTTPServer."""
@@ -583,6 +804,12 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("content-type"), "application/javascript; charset=utf-8")
         self.assertIn(b"mountDashboard", body)
+
+        # GET /js/route_priority.js
+        status, headers, body = self._raw_get("/js/route_priority.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/javascript; charset=utf-8")
+        self.assertIn(b"computeDefaultPriority", body)
 
         # GET /favicon.svg
         status, headers, body = self._raw_get("/favicon.svg")

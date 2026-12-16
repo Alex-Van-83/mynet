@@ -5,6 +5,7 @@
 
 import { api } from '../api.js';
 import { icon } from '../icons.js';
+import { computeDefaultPriority } from '../route_priority.js';
 import {
   bindTableRowDoubleClick,
   confirmModal,
@@ -85,28 +86,6 @@ function extractWarningMessages(warnings) {
 }
 
 /**
- * Вычисляет приоритет по умолчанию для нового маршрута (`maxPriority + 10` или `10`).
- * @param {Array<Record<string, any>>} routes
- * @returns {number}
- */
-function computeDefaultPriority(routes) {
-  if (!Array.isArray(routes) || routes.length === 0) {
-    return 10;
-  }
-  let maxPriority = -Infinity;
-  for (const r of routes) {
-    const num = Number(r?.priority);
-    if (Number.isFinite(num) && num > maxPriority) {
-      maxPriority = num;
-    }
-  }
-  if (!Number.isFinite(maxPriority) || maxPriority < 0) {
-    return 10;
-  }
-  return Number((maxPriority + 10).toFixed(2));
-}
-
-/**
  * Проверяет, подходит ли маршрут под выбранный чип-фильтр.
  * @param {Record<string, any>} route
  * @param {string} filterId
@@ -160,7 +139,7 @@ export function mountRoutes(container, ctx = {}) {
         <div class="page-header-info">
           <h2 class="page-title">Маршруты</h2>
           <p class="page-subtitle">
-            Правила маршрутизации применяются сверху вниз по возрастанию приоритета (<span class="mono">0</span> — наивысший)
+            Правила применяются сверху вниз по возрастанию приоритета (<span class="mono">0</span> — наивысший; <span class="mono">0–100</span> по умолчанию зарезервировано под <span class="mono">DROP</span>)
           </p>
         </div>
         <div class="page-actions">
@@ -708,9 +687,6 @@ export function mountRoutes(container, ctx = {}) {
    */
   function openRouteModal(route = null) {
     const isEdit = Boolean(route);
-    const initialPriority = isEdit
-      ? formatPriority(route.priority)
-      : String(computeDefaultPriority(routes));
     const initialAction = isEdit && route.action ? String(route.action) : 'table';
     const initialTableId = isEdit && route.table_id ? String(route.table_id) : tables[0]?.id || '';
     const initialClientIds =
@@ -721,6 +697,15 @@ export function mountRoutes(container, ctx = {}) {
 
     const allClientsChecked = initialClientIds.length === 0;
     const allIpsetsChecked = initialIpsetIds.length === 0;
+    const initialIsCatchAll = allClientsChecked && allIpsetsChecked;
+    const initialPriority = isEdit
+      ? formatPriority(route.priority)
+      : String(
+          computeDefaultPriority(routes, {
+            action: initialAction,
+            isCatchAll: initialIsCatchAll,
+          })
+        );
     const selectedClientsSet = new Set(initialClientIds);
     const selectedIpsetsSet = new Set(initialIpsetIds);
 
@@ -849,7 +834,7 @@ export function mountRoutes(container, ctx = {}) {
             >
           </div>
           <div class="form-group">
-            <label class="form-label" for="route-priority">Приоритет *</label>
+            <label class="form-label" for="route-priority">${isEdit ? 'Приоритет *' : 'Приоритет'}</label>
             <input
               id="route-priority"
               name="priority"
@@ -857,11 +842,11 @@ export function mountRoutes(container, ctx = {}) {
               class="form-input mono"
               min="0"
               step="0.01"
-              required
+              ${isEdit ? 'required' : 'placeholder="Авто"'}
               value="${escapeHtml(initialPriority)}"
             >
             <p class="form-hint">
-              Чем меньше число, тем раньше проверяется правило (<span class="mono">0</span> — наивысший приоритет, допускаются дробные вроде <span class="mono">10.5</span>).
+              Чем меньше число, тем раньше проверяется правило (<span class="mono">0</span> — наивысший, до 2 знаков после запятой). По умолчанию: <span class="mono">0–100</span> для DROP, от <span class="mono">110</span> для TABLE/DIRECT, <span class="mono">1000+</span> для общих правил. Если оставить пустым при создании — подставится автоматически.
             </p>
           </div>
         </div>
@@ -1042,11 +1027,39 @@ export function mountRoutes(container, ctx = {}) {
           }
         };
 
+        let priorityTouched = isEdit;
+
         const getSelectedAction = () => {
           const checked = /** @type {HTMLInputElement | null} */ (
             el.querySelector('input[name="action"]:checked')
           );
           return checked ? checked.value : 'table';
+        };
+
+        const isFormCatchAll = () => {
+          const allClients =
+            !allClientsCb ||
+            allClientsCb.checked ||
+            !clientsList ||
+            clientsList.querySelectorAll('input[name="client_ids"]:checked').length === 0;
+          const allIpsets =
+            !allIpsetsCb ||
+            allIpsetsCb.checked ||
+            !ipsetsList ||
+            ipsetsList.querySelectorAll('input[name="ipset_ids"]:checked').length === 0;
+          return allClients && allIpsets;
+        };
+
+        const syncAutoPriority = () => {
+          if (isEdit || priorityTouched || !priorityInput) {
+            return;
+          }
+          priorityInput.value = String(
+            computeDefaultPriority(routes, {
+              action: getSelectedAction(),
+              isCatchAll: isFormCatchAll(),
+            })
+          );
         };
 
         const syncActionVisibility = () => {
@@ -1089,22 +1102,40 @@ export function mountRoutes(container, ctx = {}) {
           });
         };
 
+        priorityInput?.addEventListener('input', () => {
+          if (isEdit) {
+            return;
+          }
+          priorityTouched = priorityInput.value.trim().length > 0;
+        });
+
         el.querySelectorAll('input[name="action"]').forEach((radio) => {
-          radio.addEventListener('change', syncActionVisibility);
+          radio.addEventListener('change', () => {
+            syncActionVisibility();
+            syncAutoPriority();
+          });
         });
 
         allClientsCb?.addEventListener('change', () => {
           clientsBox?.classList.toggle('hidden', allClientsCb.checked);
           updateSelectionHints();
+          syncAutoPriority();
         });
 
         allIpsetsCb?.addEventListener('change', () => {
           ipsetsBox?.classList.toggle('hidden', allIpsetsCb.checked);
           updateSelectionHints();
+          syncAutoPriority();
         });
 
-        clientsList?.addEventListener('change', updateSelectionHints);
-        ipsetsList?.addEventListener('change', updateSelectionHints);
+        clientsList?.addEventListener('change', () => {
+          updateSelectionHints();
+          syncAutoPriority();
+        });
+        ipsetsList?.addEventListener('change', () => {
+          updateSelectionHints();
+          syncAutoPriority();
+        });
         bindChecklistSearch(clientsSearch, clientsList);
         bindChecklistSearch(ipsetsSearch, ipsetsList);
 
@@ -1126,35 +1157,6 @@ export function mountRoutes(container, ctx = {}) {
           const tableId = action === 'table' ? (tableSelect?.value || '').trim() : null;
           const enabled = enabledCb ? enabledCb.checked : true;
 
-          if (!name) {
-            setFormError('Укажите название правила маршрутизации.');
-            nameInput?.focus();
-            return;
-          }
-
-          if (!rawPriority || !PRIORITY_RE.test(rawPriority)) {
-            setFormError(
-              'Приоритет должен быть неотрицательным числом с точностью до 2 знаков после запятой (например: 0, 10, 10.5).'
-            );
-            priorityInput?.focus();
-            return;
-          }
-
-          const priorityNum = Number(rawPriority);
-          if (!Number.isFinite(priorityNum) || priorityNum < 0) {
-            setFormError('Укажите корректное неотрицательное число приоритета.');
-            priorityInput?.focus();
-            return;
-          }
-
-          if (action === 'table' && !tableId) {
-            setFormError(
-              'Выберите таблицу балансировки (или создайте её во вкладке «Таблицы»).'
-            );
-            tableSelect?.focus();
-            return;
-          }
-
           const selectedClientIds =
             allClientsCb && allClientsCb.checked
               ? []
@@ -1170,6 +1172,49 @@ export function mountRoutes(container, ctx = {}) {
                   el.querySelectorAll('input[name="ipset_ids"]:checked'),
                   (cb) => /** @type {HTMLInputElement} */ (cb).value
                 );
+
+          const isCatchAll = selectedClientIds.length === 0 && selectedIpsetIds.length === 0;
+
+          if (!name) {
+            setFormError('Укажите название правила маршрутизации.');
+            nameInput?.focus();
+            return;
+          }
+
+          let priorityNum;
+          if (!rawPriority) {
+            if (isEdit) {
+              setFormError(
+                'Приоритет должен быть неотрицательным числом с точностью до 2 знаков после запятой (например: 0, 10, 10.5).'
+              );
+              priorityInput?.focus();
+              return;
+            }
+            priorityNum = computeDefaultPriority(routes, { action, isCatchAll });
+          } else {
+            if (!PRIORITY_RE.test(rawPriority)) {
+              setFormError(
+                'Приоритет должен быть неотрицательным числом с точностью до 2 знаков после запятой (например: 0, 10, 10.5).'
+              );
+              priorityInput?.focus();
+              return;
+            }
+
+            priorityNum = Number(rawPriority);
+            if (!Number.isFinite(priorityNum) || priorityNum < 0) {
+              setFormError('Укажите корректное неотрицательное число приоритета.');
+              priorityInput?.focus();
+              return;
+            }
+          }
+
+          if (action === 'table' && !tableId) {
+            setFormError(
+              'Выберите таблицу балансировки (или создайте её во вкладке «Таблицы»).'
+            );
+            tableSelect?.focus();
+            return;
+          }
 
           const payload = {
             name,

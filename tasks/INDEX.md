@@ -1,18 +1,29 @@
 # Реестр спринтов и задач
 
-Текущий спринт: `10`
+Текущий спринт: `11`
+
+## Спринт 11: Умный автоприоритет при создании маршрута в Web-UI (`ADR-003`)
+Статус спринта: `in_progress`
+Краткая цель: Реализовать `ADR-003` из `docs/specification.md`: резервирование диапазонов приоритетов при создании нового маршрута в Web-UI (`0..100` для `DROP`, от `110` для точечных `TABLE`/`DIRECT`, `1000+` для широких catch-all правил), динамический пересчёт в модалке до ручного редактирования, автоподстановку при пустом поле, автотесты и выкатку на `Server1` и `Server2`.
+
+| ID       | Файл                   | Краткое описание                                                                                                                      | Изменяемые файлы (Scope)                                                      | Depends on | Статус        |
+| :------- | :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------- | :--------- | :------------ |
+| `11_1_1` | `tasks/task-11_1_1.md` | Модуль `route_priority.js` (`0..100` DROP, `110+` TABLE/DIRECT, `1000+` catch-all), интеграция в `routes.js` и автотесты `test_webui.py` | `webui/js/route_priority.js`, `webui/js/views/routes.js`, `tests/test_webui.py` | нет        | `done`        |
+| `11_2_1` | `tasks/task-11_2_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` и `Server2` (`setup-webui.sh --update`)     | Git / `Server1`, `Server2`                                                    | `11_1_1`   | `in_progress` |
+
+---
 
 ## Спринт 10: Автоматическое ожидание готовности `awg0` и синхронизация при смене подсети Amnezia
-Статус спринта: `in_progress`
+Статус спринта: `done`
 Краткая цель: Реализовать ADR-002 из `docs/specification.md`: исключить гонку при пересоздании контейнера `amnezia-awg*` с новой подсетью за счёт ожидания готовности живого интерфейса `awg0`/`wg0` в `DockerEventsWatcher`, фоновой детекции смены `gateway_ip`/`subnet` в `HealthMonitor` с автоматическим полным переприменением правил и перевода `dnsmasq` на `bind-dynamic` + `interface=<awg0>`.
 
-| ID       | Файл                   | Краткое описание                                                                                                               | Изменяемые файлы (Scope)                                                                                     | Depends on | Статус        |
-| :------- | :--------------------- | :----------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- | :--------- | :------------ |
-| `10_1_1` | `tasks/task-10_1_1.md` | Добавить `probe_live_gateway_and_subnet` и `wait_for_amnezia_interface` в `AmneziaDockerClient` + unit-тесты                   | `mynet/docker_amnezia.py`, `tests/test_docker_amnezia.py`                                                    | нет        | `done`        |
-| `10_2_1` | `tasks/task-10_2_1.md` | Ожидание готовности `awg0` в `DockerEventsWatcher.recover_amnezia` и детекция смены подсети в `HealthMonitor` + unit-тесты     | `mynet/watchers.py`, `mynet/healthcheck.py`, `tests/test_watchers.py`, `tests/test_healthcheck.py`           | `10_1_1`   | `done`        |
-| `10_3_1` | `tasks/task-10_3_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (`setup-webui.sh --update`)          | Git / `Server1`                                                                                              | `10_2_1`   | `done`        |
-| `10_4_1` | `tasks/task-10_4_1.md` | Перевести `dnsmasq` на `bind-dynamic` + `interface=<awg0>` вместо `bind-interfaces` + жёсткого `gateway_ip` + unit-тесты       | `mynet/dns_manager.py`, `tests/test_dns_manager.py`                                                          | нет        | `done`        |
-| `10_5_1` | `tasks/task-10_5_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (проверка запуска `dnsmasq`)         | Git / `Server1`                                                                                              | `10_4_1`   | `in_progress` |
+| ID       | Файл                   | Краткое описание                                                                                                               | Изменяемые файлы (Scope)                                                                                     | Depends on | Статус |
+| :------- | :--------------------- | :----------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- | :--------- | :----- |
+| `10_1_1` | `tasks/task-10_1_1.md` | Добавить `probe_live_gateway_and_subnet` и `wait_for_amnezia_interface` в `AmneziaDockerClient` + unit-тесты                   | `mynet/docker_amnezia.py`, `tests/test_docker_amnezia.py`                                                    | нет        | `done` |
+| `10_2_1` | `tasks/task-10_2_1.md` | Ожидание готовности `awg0` в `DockerEventsWatcher.recover_amnezia` и детекция смены подсети в `HealthMonitor` + unit-тесты     | `mynet/watchers.py`, `mynet/healthcheck.py`, `tests/test_watchers.py`, `tests/test_healthcheck.py`           | `10_1_1`   | `done` |
+| `10_3_1` | `tasks/task-10_3_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (`setup-webui.sh --update`)          | Git / `Server1`                                                                                              | `10_2_1`   | `done` |
+| `10_4_1` | `tasks/task-10_4_1.md` | Перевести `dnsmasq` на `bind-dynamic` + `interface=<awg0>` вместо `bind-interfaces` + жёсткого `gateway_ip` + unit-тесты       | `mynet/dns_manager.py`, `tests/test_dns_manager.py`                                                          | нет        | `done` |
+| `10_5_1` | `tasks/task-10_5_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (проверка запуска `dnsmasq`)         | Git / `Server1`                                                                                              | `10_4_1`   | `done` |
 
 ---
 
