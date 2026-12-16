@@ -17,12 +17,15 @@ import urllib.parse
 import urllib.request
 
 from mynet.constants import (
+    DEFAULT_DYNAMIC_IPSET_TTL,
+    DEFAULT_IPSET_MODE,
     DEFAULT_IPSETS_DIR,
     IPSET_MAXNAMELEN,
     IPSET_MIN_MAXELEM,
     IPSET_PREFIX,
     IPSET_TMP_PREFIX,
     BadRequestError,
+    MyNetError,
 )
 from mynet.docker_amnezia import AmneziaDockerClient
 from mynet.env import EnvConfig
@@ -37,6 +40,7 @@ __all__ = [
     "IPSetRuntimeStatus",
     "UrlFetcher",
     "default_url_fetcher",
+    "parse_ipset_list_headers",
     "render_ipset_restore_script",
 ]
 
@@ -193,6 +197,36 @@ class IPSetRuntimeStatus:
             "last_error": self.last_error,
             "maxelem": self.maxelem,
         }
+
+
+def parse_ipset_list_headers(raw_output: str) -> dict[str, int]:
+    """Parse `ipset list -t` output into `{ipset_id: entry_count}` for `mynet_*` sets."""
+    counts: dict[str, int] = {}
+    current_name: str | None = None
+
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            current_name = None
+            continue
+        if line.startswith("Name:"):
+            current_name = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("Number of entries:") and current_name is not None:
+            raw_count = line.split(":", 1)[1].strip()
+            try:
+                entry_count = int(raw_count, 10)
+            except ValueError:
+                continue
+            if (
+                current_name.startswith(IPSET_PREFIX)
+                and not current_name.startswith(IPSET_TMP_PREFIX)
+            ):
+                ipset_id = current_name[len(IPSET_PREFIX) :]
+                if ipset_id:
+                    counts[ipset_id] = max(0, entry_count)
+
+    return counts
 
 
 def render_ipset_restore_script(
@@ -367,6 +401,8 @@ class IPSetManager:
     def enrich_ipsets_with_status(
         self,
         ipsets: Sequence[Mapping[str, Any]],
+        *,
+        live_counts: Mapping[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Return deep copies of ipset configs enriched with runtime status fields."""
         with self._lock:
@@ -374,15 +410,64 @@ class IPSetManager:
             for item in ipsets:
                 enriched = copy.deepcopy(dict(item))
                 ipset_id = str(enriched.get("id") or "")
+                mode = str(enriched.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
                 status = self._statuses.get(
                     ipset_id,
                     IPSetRuntimeStatus(ipset_id=ipset_id),
                 )
+                entry_count = status.entry_count
+                if mode == "dynamic" and live_counts is not None and ipset_id in live_counts:
+                    entry_count = int(live_counts[ipset_id])
                 enriched["last_update_at"] = status.last_update_at
-                enriched["entry_count"] = status.entry_count
+                enriched["entry_count"] = entry_count
                 enriched["last_error"] = status.last_error
                 enriched_list.append(enriched)
             return enriched_list
+
+    def read_kernel_entry_counts(self, container_name: str) -> dict[str, int]:
+        """Read live entry counts for all `mynet_*` sets in kernel via `ipset list -t`."""
+        res = self._docker.exec_in_container(
+            container_name,
+            ["ipset", "list", "-t"],
+            check=False,
+        )
+        if res.returncode != 0:
+            return {}
+        return parse_ipset_list_headers(res.stdout)
+
+    def _read_single_kernel_count(self, container_name: str, ipset_id: str) -> int:
+        """Read live entry count for a single `mynet_<ipset_id>` set from kernel."""
+        res = self._docker.exec_in_container(
+            container_name,
+            ["ipset", "list", f"{IPSET_PREFIX}{ipset_id}", "-t"],
+            check=False,
+        )
+        if res.returncode != 0:
+            return 0
+        return parse_ipset_list_headers(res.stdout).get(ipset_id, 0)
+
+    def flush_ipset(self, container_name: str, ipset_id: str) -> IPSetRuntimeStatus:
+        """Flush all entries from `mynet_<ipset_id>` in kernel and reset its runtime count."""
+        validated_id = validate_ipset_id(ipset_id)
+        target_name = f"{IPSET_PREFIX}{validated_id}"
+        with self._lock:
+            self._docker.exec_in_container(
+                container_name,
+                ["ipset", "flush", target_name],
+                check=True,
+            )
+            prev_status = self._statuses.get(validated_id)
+            maxelem = prev_status.maxelem if prev_status is not None else IPSET_MIN_MAXELEM
+            status = IPSetRuntimeStatus(
+                ipset_id=validated_id,
+                last_update_at=_utc_now_iso(),
+                entry_count=0,
+                last_error=None,
+                maxelem=maxelem,
+            )
+            self._statuses[validated_id] = status
+            self._save_statuses()
+            return status
 
     def sync_ipset(
         self,
@@ -395,6 +480,66 @@ class IPSetManager:
         """Fetch/cache entries, write `.zone`, atomically swap ipset in kernel, and save status."""
         raw_id = ipset_cfg.get("id")
         ipset_id = validate_ipset_id(raw_id)  # type: ignore[arg-type]
+        mode = str(ipset_cfg.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+
+        if mode == "dynamic":
+            dynamic_ttl = int(ipset_cfg.get("dynamic_ttl") or DEFAULT_DYNAMIC_IPSET_TTL)
+            target_name = f"{IPSET_PREFIX}{ipset_id}"
+            create_cmd = [
+                "ipset",
+                "create",
+                target_name,
+                "hash:net",
+                "family",
+                "inet",
+                "maxelem",
+                str(IPSET_MIN_MAXELEM),
+                "timeout",
+                str(dynamic_ttl),
+                "-exist",
+            ]
+            with self._lock:
+                if ensure_binary:
+                    self._docker.ensure_ipset_installed(container_name)
+                try:
+                    self._docker.exec_in_container(
+                        container_name,
+                        create_cmd,
+                        check=True,
+                    )
+                except MyNetError as exc:
+                    err_text = f"{exc.message} {exc.details.get('stderr', '')}".lower()
+                    if any(
+                        marker in err_text
+                        for marker in ("timeout", "different", "already exists")
+                    ):
+                        destroy_res = self._docker.exec_in_container(
+                            container_name,
+                            ["ipset", "destroy", target_name],
+                            check=False,
+                        )
+                        if destroy_res.returncode == 0:
+                            self._docker.exec_in_container(
+                                container_name,
+                                create_cmd,
+                                check=True,
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
+
+                live_count = self._read_single_kernel_count(container_name, ipset_id)
+                status = IPSetRuntimeStatus(
+                    ipset_id=ipset_id,
+                    last_update_at=_utc_now_iso(),
+                    entry_count=live_count,
+                    last_error=None,
+                    maxelem=IPSET_MIN_MAXELEM,
+                )
+                self._statuses[ipset_id] = status
+                self._save_statuses()
+                return status
 
         raw_urls = ipset_cfg.get("urls") or ()
         urls = [u.strip() for u in raw_urls if isinstance(u, str) and u.strip()]
@@ -540,13 +685,17 @@ class IPSetManager:
         for ipset_cfg in ipsets_cfg:
             raw_id = ipset_cfg.get("id")
             ipset_id = validate_ipset_id(raw_id)  # type: ignore[arg-type]
-            raw_urls = ipset_cfg.get("urls") or ()
-            has_urls = any(isinstance(u, str) and u.strip() for u in raw_urls)
-            has_cache = (
-                self._urls_cache_path(ipset_id).exists()
-                or self._zone_path(ipset_id).exists()
-            )
-            should_fetch = bool(has_urls and not has_cache and fetch_missing)
+            mode = str(ipset_cfg.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+            if mode == "dynamic":
+                should_fetch = False
+            else:
+                raw_urls = ipset_cfg.get("urls") or ()
+                has_urls = any(isinstance(u, str) and u.strip() for u in raw_urls)
+                has_cache = (
+                    self._urls_cache_path(ipset_id).exists()
+                    or self._zone_path(ipset_id).exists()
+                )
+                should_fetch = bool(has_urls and not has_cache and fetch_missing)
             results[ipset_id] = self.sync_ipset(
                 container_name,
                 ipset_cfg,

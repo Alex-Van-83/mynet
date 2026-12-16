@@ -19,14 +19,19 @@ from typing import Any
 
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
+    DEFAULT_DOMAIN_GROUPS_DIR,
     DEFAULT_IPSETS_DIR,
     DEFAULT_RUNTIME_STATE_PATH,
     DEFAULT_SETTINGS_PATH,
+    DNSMASQ_CONF_PATH,
+    DNSMASQ_PID_PATH,
     IPTABLES_WAIT_SECONDS,
     ROUTE_TABLE_MIN,
     MyNetError,
 )
+from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient
+from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig, load_env_config
 from mynet.ipset_manager import IPSetManager
 from mynet.net_rules import (
@@ -284,6 +289,8 @@ class ApplyEngine:
         env: EnvConfig | None = None,
         tunnel_manager: TunnelManager | None = None,
         rules_executor: NetRulesExecutor | None = None,
+        domain_group_manager: DomainGroupManager | None = None,
+        dns_manager: DnsManager | None = None,
         runtime_state_path: str | Path = DEFAULT_RUNTIME_STATE_PATH,
         lock: threading.RLock | None = None,
         self_container: str = "mynet",
@@ -300,9 +307,32 @@ class ApplyEngine:
         )
         self._runtime_state_path: Path = Path(runtime_state_path)
         self.lock: threading.RLock = lock if lock is not None else store.lock
+        default_groups_dir = self._ipset_manager.ipsets_dir.parent / "domain_groups"
+        self._domain_group_manager: DomainGroupManager = (
+            domain_group_manager
+            if domain_group_manager is not None
+            else DomainGroupManager(
+                groups_dir=default_groups_dir,
+                env=self._env,
+                lock=self.lock,
+            )
+        )
+        self._dns_manager: DnsManager = (
+            dns_manager if dns_manager is not None else DnsManager(docker)
+        )
         self._self_container: str = self_container
         with self.lock:
             self._state: RuntimeState = self._load_runtime_state()
+
+    @property
+    def domain_group_manager(self) -> DomainGroupManager:
+        """Managed domain groups cache and status manager."""
+        return self._domain_group_manager
+
+    @property
+    def dns_manager(self) -> DnsManager:
+        """Managed isolated `dnsmasq` controller."""
+        return self._dns_manager
 
     @property
     def runtime_state_path(self) -> Path:
@@ -410,7 +440,24 @@ class ApplyEngine:
                     else:
                         raise
 
-            # 4. Sync ipsets (full apply) or reuse current runtime statuses (fast routing-only path)
+            # 4a. Sync domain groups (full apply) — URL fetch failures must not break apply
+            domain_groups_cfg = settings.get("domain_groups") or ()
+            if reconcile_tunnels or fetch_missing_ipsets:
+                try:
+                    dg_statuses = self._domain_group_manager.ensure_all_groups(
+                        domain_groups_cfg,
+                        fetch_missing=fetch_missing_ipsets,
+                    )
+                    for gid, dg_status in dg_statuses.items():
+                        if dg_status.last_error:
+                            warnings.append(
+                                f"Доменная группа '{gid}': {dg_status.last_error}"
+                            )
+                except Exception as exc:
+                    err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+                    warnings.append(f"Синхронизация доменных групп: {err_msg}")
+
+            # 4b. Sync ipsets (full apply) or reuse current runtime statuses (fast routing-only path)
             ipsets_cfg = settings.get("ipsets") or []
             if reconcile_tunnels or fetch_missing_ipsets:
                 raw_statuses = self._ipset_manager.ensure_all_ipsets(
@@ -512,6 +559,27 @@ class ApplyEngine:
                     warnings.append(
                         f"Не удалось очистить неиспользуемые наборы ipset: {exc}"
                     )
+
+            # 9b. Apply isolated dnsmasq configuration when enabled (or stop it when disabled)
+            if reconcile_tunnels:
+                try:
+                    domains_map = self._domain_group_manager.get_all_domains_map(
+                        domain_groups_cfg
+                    )
+                    dns_status = self._dns_manager.apply_dns(
+                        resolved_container,
+                        settings,
+                        domains_map,
+                    )
+                    if dns_status.last_error:
+                        warnings.append(f"DNS (dnsmasq): {dns_status.last_error}")
+                except Exception as exc:
+                    err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+                    errors.append(f"DNS (dnsmasq): {err_msg}")
+                    try:
+                        self._dns_manager.stop_dns(resolved_container)
+                    except Exception:
+                        pass
 
             # 10. Assemble ApplyResult and atomically persist runtime_state.json
             result = ApplyResult(
@@ -675,6 +743,13 @@ class ApplyEngine:
                 err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
                 errors.append(f"Удаление наборов ipset mynet_*: {err_msg}")
 
+            # 6b. Stop isolated dnsmasq process and remove its temporary config/PID files
+            try:
+                self._dns_manager.stop_dns(resolved_container)
+            except Exception as exc:
+                err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+                errors.append(f"Остановка dnsmasq: {err_msg}")
+
             # 7. Update runtime_state.json clearing active runtime network artifacts
             next_state = RuntimeState(
                 direction_marks=dict(self._state.direction_marks),
@@ -723,6 +798,25 @@ class ApplyEngine:
             ("ip_rule", ["ip", "-4", "rule", "show"]),
             ("ip_route_main", ["ip", "-4", "route", "show"]),
             ("ip_route_mynet_tables", ["ip", "-4", "route", "show", "table", "all"]),
+            (
+                "dnsmasq",
+                [
+                    "sh",
+                    "-c",
+                    (
+                        f"if [ -f {DNSMASQ_PID_PATH} ]; then "
+                        f"pid=$(cat {DNSMASQ_PID_PATH} 2>/dev/null); "
+                        f'if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then '
+                        f'echo "status=running pid=$pid"; '
+                        f'else echo "status=stopped stale_pid=$pid"; fi; '
+                        f'else echo "status=stopped"; fi; '
+                        f"if [ -f {DNSMASQ_CONF_PATH} ]; then "
+                        f'echo "--- {DNSMASQ_CONF_PATH} ---"; '
+                        f"head -n 40 {DNSMASQ_CONF_PATH}; "
+                        f"fi"
+                    ),
+                ],
+            ),
         )
 
         sections: dict[str, dict[str, Any]] = {}
@@ -791,6 +885,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Каталог кэша ipsets (по умолчанию: {DEFAULT_IPSETS_DIR}).",
     )
     parser.add_argument(
+        "--domain-groups-dir",
+        default=DEFAULT_DOMAIN_GROUPS_DIR,
+        help=f"Каталог кэша доменных групп (по умолчанию: {DEFAULT_DOMAIN_GROUPS_DIR}).",
+    )
+    parser.add_argument(
         "--runtime-state",
         default=DEFAULT_RUNTIME_STATE_PATH,
         help=f"Путь к runtime_state.json (по умолчанию: {DEFAULT_RUNTIME_STATE_PATH}).",
@@ -823,11 +922,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             env=env,
             lock=store.lock,
         )
+        domain_group_manager = DomainGroupManager(
+            groups_dir=args.domain_groups_dir,
+            env=env,
+            lock=store.lock,
+        )
+        dns_manager = DnsManager(docker)
         engine = ApplyEngine(
             store,
             docker,
             ipset_manager,
             env=env,
+            domain_group_manager=domain_group_manager,
+            dns_manager=dns_manager,
             runtime_state_path=args.runtime_state,
         )
 

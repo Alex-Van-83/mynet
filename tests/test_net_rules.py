@@ -57,8 +57,9 @@ def _sample_settings(
     routes: list[dict[str, Any]] | None = None,
     clients: list[dict[str, Any]] | None = None,
     amnezia: dict[str, Any] | None = None,
+    dns: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    cfg: dict[str, Any] = {
         "schema_version": 1,
         "amnezia": amnezia
         if amnezia is not None
@@ -114,6 +115,9 @@ def _sample_settings(
         ],
         "routes": routes if routes is not None else [],
     }
+    if dns is not None:
+        cfg["dns"] = dns
+    return cfg
 
 
 class HelperFunctionsTests(unittest.TestCase):
@@ -882,6 +886,109 @@ class BuildNetworkPlanTests(unittest.TestCase):
             r0_rules[1],
             ["-A", "MYNET_R_0", "-j", "CONNMARK", "--set-xmark", "0x0100/0x0000ffff"],
         )
+
+    def test_dns_redirect_rules_added_when_enabled(self) -> None:
+        settings = _sample_settings(
+            interfaces=[],
+            dns={"enabled": True, "listen_port": 5353},
+        )
+        plan = build_network_plan(settings)
+
+        udp_rule = [
+            "-A",
+            IPTABLES_NAT_PREROUTING_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "5353",
+        ]
+        tcp_rule = [
+            "-A",
+            IPTABLES_NAT_PREROUTING_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "tcp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "5353",
+        ]
+        self.assertIn(udp_rule, plan.iptables_nat)
+        self.assertIn(tcp_rule, plan.iptables_nat)
+
+        # Must still precede the -I PREROUTING/POSTROUTING 1 hooks at the end
+        self.assertEqual(
+            plan.iptables_nat[-2:],
+            [
+                ["-I", "PREROUTING", "1", "-j", IPTABLES_NAT_PREROUTING_CHAIN],
+                ["-I", "POSTROUTING", "1", "-j", IPTABLES_NAT_POSTROUTING_CHAIN],
+            ],
+        )
+
+        # Custom interface and custom listen_port
+        custom_settings = _sample_settings(
+            interfaces=[],
+            amnezia={
+                "interface": "awg1",
+                "gateway_ip": "10.8.2.1",
+                "subnet": "10.8.2.0/24",
+                "dns_ip": "10.8.2.1",
+            },
+            dns={"enabled": True, "listen_port": 15353},
+        )
+        custom_plan = build_network_plan(custom_settings)
+        self.assertIn(
+            [
+                "-A",
+                IPTABLES_NAT_PREROUTING_CHAIN,
+                "-i",
+                "awg1",
+                "-p",
+                "udp",
+                "--dport",
+                "53",
+                "-j",
+                "REDIRECT",
+                "--to-ports",
+                "15353",
+            ],
+            custom_plan.iptables_nat,
+        )
+        self.assertIn(
+            [
+                "-A",
+                IPTABLES_NAT_PREROUTING_CHAIN,
+                "-i",
+                "awg1",
+                "-p",
+                "tcp",
+                "--dport",
+                "53",
+                "-j",
+                "REDIRECT",
+                "--to-ports",
+                "15353",
+            ],
+            custom_plan.iptables_nat,
+        )
+
+    def test_dns_redirect_rules_absent_when_disabled_or_missing(self) -> None:
+        plan_missing = build_network_plan(_sample_settings(interfaces=[]))
+        self.assertFalse(any("REDIRECT" in r for r in plan_missing.iptables_nat))
+
+        plan_disabled = build_network_plan(
+            _sample_settings(interfaces=[], dns={"enabled": False, "listen_port": 5353})
+        )
+        self.assertFalse(any("REDIRECT" in r for r in plan_disabled.iptables_nat))
 
 
 class ParseMynetStatsTests(unittest.TestCase):

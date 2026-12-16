@@ -19,10 +19,14 @@ from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
     DIR_DIRECT_MARK,
     DIR_LOCAL_MARK,
+    DNSMASQ_CONF_PATH,
+    DNSMASQ_PID_PATH,
     IPTABLES_STATS_CHAIN,
     MyNetError,
 )
+from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
+from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.ipset_manager import IPSetManager
 from mynet.net_rules import TrafficCounter
@@ -84,6 +88,9 @@ class FakeAmneziaEnvironment:
         self.amnezia_container = amnezia_container
         self.mynet_docker_ip = mynet_docker_ip
         self.ipset_installed = ipset_installed
+        self.dnsmasq_installed = False
+        self.dnsmasq_pid: int | None = None
+        self.dnsmasq_fail_start = False
         self.fail_network_connect = fail_network_connect
         self.mynet_attached = mynet_docker_ip is not None
 
@@ -221,6 +228,30 @@ class FakeAmneziaEnvironment:
             script = args[2]
             if "command -v ipset" in script:
                 return CommandResult(0 if self.ipset_installed else 1, "", "")
+            if "command -v dnsmasq" in script:
+                return CommandResult(0 if self.dnsmasq_installed else 1, "", "")
+            if "cat >" in script and DNSMASQ_CONF_PATH in script:
+                self.tmp_files[DNSMASQ_CONF_PATH] = stdin or ""
+                return CommandResult(0, "", "")
+            if "status=running" in script and DNSMASQ_PID_PATH in script:
+                out_lines: list[str] = []
+                if self.dnsmasq_pid is not None:
+                    out_lines.append(f"status=running pid={self.dnsmasq_pid}")
+                else:
+                    out_lines.append("status=stopped")
+                if DNSMASQ_CONF_PATH in self.tmp_files:
+                    out_lines.append(f"--- {DNSMASQ_CONF_PATH} ---")
+                    out_lines.extend(self.tmp_files[DNSMASQ_CONF_PATH].splitlines()[:40])
+                return CommandResult(0, "\n".join(out_lines) + "\n", "")
+            if DNSMASQ_PID_PATH in script and "rm -f" in script:
+                self.dnsmasq_pid = None
+                self.tmp_files.pop(DNSMASQ_PID_PATH, None)
+                self.tmp_files.pop(DNSMASQ_CONF_PATH, None)
+                return CommandResult(0, "", "")
+            if DNSMASQ_PID_PATH in script and "kill -0" in script:
+                if self.dnsmasq_pid is not None:
+                    return CommandResult(0, f"{self.dnsmasq_pid}\n", "")
+                return CommandResult(0, "", "")
             if "umask 077" in script and len(args) >= 5:
                 path = args[4]
                 self.tmp_files[path] = stdin or ""
@@ -235,6 +266,18 @@ class FakeAmneziaEnvironment:
             if "ipset" in args:
                 self.ipset_installed = True
                 return CommandResult(0, "OK: ipset installed\n", "")
+            if "dnsmasq" in args:
+                self.dnsmasq_installed = True
+                return CommandResult(0, "OK: dnsmasq installed\n", "")
+            return CommandResult(0, "", "")
+
+        if prog == "dnsmasq":
+            if not self.dnsmasq_installed:
+                return CommandResult(127, "", "sh: dnsmasq: not found")
+            if self.dnsmasq_fail_start:
+                return CommandResult(1, "", "dnsmasq: failed to bind port 5353")
+            self.dnsmasq_pid = 4321
+            self.tmp_files[DNSMASQ_PID_PATH] = "4321\n"
             return CommandResult(0, "", "")
 
         if prog == "ipset":
@@ -295,6 +338,16 @@ class FakeAmneziaEnvironment:
                 ]
                 return CommandResult(0, "\n".join(blocks), "")
             return CommandResult(0, "", "")
+        if sub == "create" and len(args) >= 2:
+            name = args[1]
+            self.ipsets.setdefault(name, set())
+            return CommandResult(0, "", "")
+        if sub == "flush" and len(args) >= 2:
+            name = args[1]
+            if name in self.ipsets:
+                self.ipsets[name].clear()
+                return CommandResult(0, "", "")
+            return CommandResult(1, "", f"ipset v7.19: The set with the given name does not exist")
         if sub == "destroy" and len(args) >= 2:
             name = args[1]
             if name in self.ipsets:
@@ -989,6 +1042,7 @@ class TestApplyEngineIntegration(unittest.TestCase):
             "ip_rule",
             "ip_route_main",
             "ip_route_mynet_tables",
+            "dnsmasq",
         }
         self.assertEqual(set(sections.keys()), expected_sections)
         self.assertFalse(sections["ipset_summary"]["ok"])
@@ -1143,6 +1197,131 @@ class TestApplyEngineIntegration(unittest.TestCase):
         err_payload = json.loads(stdout_buf.getvalue())
         self.assertFalse(err_payload["ok"])
         self.assertEqual(err_payload["code"], "AMNEZIA_CONTAINER_NOT_FOUND")
+
+    def test_apply_with_domain_groups_dynamic_ipset_dns_and_uninstall(self) -> None:
+        dg_dir = Path(self._tmp.name) / "data" / "domain_groups"
+        fetched_dg_urls: list[str] = []
+
+        def fake_dg_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            fetched_dg_urls.append(url)
+            return "*.googlevideo.com\nyoutu.be\n"
+
+        dg_manager = DomainGroupManager(
+            groups_dir=dg_dir,
+            env=self.env_cfg,
+            fetcher=fake_dg_fetcher,
+            lock=self.store.lock,
+        )
+        dns_manager = DnsManager(self.docker)
+        engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            domain_group_manager=dg_manager,
+            dns_manager=dns_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+
+        dg = self.store.create_domain_group(
+            {
+                "id": "youtube",
+                "name": "YouTube",
+                "urls": ["https://example.invalid/youtube.txt"],
+                "manual_domains": ["youtube.com"],
+            }
+        )
+        dyn_set = self.store.create_ipset(
+            name="YouTube Dynamic",
+            ipset_id="yt_dyn",
+            mode="dynamic",
+            domain_group_ids=[dg["id"]],
+            dynamic_ttl=3600,
+        )
+        self.store.update_dns({"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353})
+
+        res = engine.apply()
+        self.assertTrue(res.ok)
+        self.assertEqual(fetched_dg_urls, ["https://example.invalid/youtube.txt"])
+        self.assertIn(f"mynet_{dyn_set['id']}", self.fake_env.ipsets)
+        self.assertTrue(self.fake_env.dnsmasq_installed)
+        self.assertEqual(self.fake_env.dnsmasq_pid, 4321)
+        conf_text = self.fake_env.tmp_files.get(DNSMASQ_CONF_PATH, "")
+        self.assertIn("googlevideo.com", conf_text)
+        self.assertIn("youtube.com", conf_text)
+        self.assertIn("mynet_yt_dyn", conf_text)
+        nat_text = "\n".join(self.fake_env.iptables["nat"])
+        self.assertIn("--dport 53 -j REDIRECT --to-ports 5353", nat_text)
+
+        # Diagnostics includes dnsmasq status and config preview
+        diag = engine.collect_diagnostics()
+        self.assertIn("dnsmasq", diag["sections"])
+        self.assertTrue(diag["sections"]["dnsmasq"]["ok"])
+        self.assertIn("status=running pid=4321", diag["sections"]["dnsmasq"]["stdout"])
+        self.assertIn("mynet_yt_dyn", diag["sections"]["dnsmasq"]["stdout"])
+
+        # Disabling DNS stops dnsmasq
+        self.store.update_dns({"enabled": False})
+        res_off = engine.apply()
+        self.assertTrue(res_off.ok)
+        self.assertIsNone(self.fake_env.dnsmasq_pid)
+        self.assertNotIn(DNSMASQ_CONF_PATH, self.fake_env.tmp_files)
+
+        # Re-enable and verify uninstall stops dnsmasq and cleans config/PID
+        self.store.update_dns({"enabled": True})
+        engine.apply()
+        self.assertEqual(self.fake_env.dnsmasq_pid, 4321)
+        unres = engine.uninstall()
+        self.assertTrue(unres.ok)
+        self.assertIsNone(self.fake_env.dnsmasq_pid)
+        self.assertNotIn(DNSMASQ_CONF_PATH, self.fake_env.tmp_files)
+
+    def test_apply_handles_domain_group_fetch_error_and_dnsmasq_failure(self) -> None:
+        dg_dir = Path(self._tmp.name) / "data" / "domain_groups"
+
+        def failing_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            raise RuntimeError("network timeout")
+
+        dg_manager = DomainGroupManager(
+            groups_dir=dg_dir,
+            env=self.env_cfg,
+            fetcher=failing_fetcher,
+            lock=self.store.lock,
+        )
+        dns_manager = DnsManager(self.docker)
+        engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            domain_group_manager=dg_manager,
+            dns_manager=dns_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+
+        self.store.create_domain_group(
+            {
+                "id": "broken_dg",
+                "name": "Broken DG",
+                "urls": ["https://example.invalid/down.txt"],
+                "manual_domains": ["example.com"],
+            }
+        )
+        # With dns.enabled=False, URL fetch failure produces a warning but apply still succeeds
+        res = engine.apply()
+        self.assertTrue(res.ok)
+        self.assertTrue(any("broken_dg" in w for w in res.warnings))
+
+        # With dns.enabled=True and dnsmasq failing to start, apply records error and cleans up
+        self.store.update_dns({"enabled": True})
+        self.fake_env.dnsmasq_fail_start = True
+        res_fail = engine.apply()
+        self.assertFalse(res_fail.ok)
+        self.assertTrue(any("DNS (dnsmasq)" in e for e in res_fail.errors))
+        self.assertIsNone(self.fake_env.dnsmasq_pid)
+        self.assertNotIn(DNSMASQ_CONF_PATH, self.fake_env.tmp_files)
 
 
 if __name__ == "__main__":

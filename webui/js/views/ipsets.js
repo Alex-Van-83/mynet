@@ -1,6 +1,7 @@
 /**
- * Вкладка «IP-списки» (ipset hash:net): таблица, фильтры, ручное обновление,
- * создание и редактирование в модальном окне.
+ * Вкладка «IP-списки» (ipset hash:net): поддержка статических (URL/ручные IP)
+ * и динамических (по доменным группам через dnsmasq) списков, фильтры,
+ * ручное обновление/очистка, создание и редактирование в модальном окне.
  */
 
 import { api } from '../api.js';
@@ -12,6 +13,7 @@ import {
   escapeHtml,
   formatApiError,
   formatDateTime,
+  formatDuration,
   formatRelativeTime,
   openModal,
   renderEmptyState,
@@ -20,13 +22,42 @@ import {
 } from '../ui.js';
 
 const IPSET_ID_RE = /^[a-z0-9_]{1,20}$/;
+const DEFAULT_DYNAMIC_TTL = 86400;
+const MIN_DYNAMIC_TTL = 60;
+const MAX_DYNAMIC_TTL = 604800;
 
 const FILTERS = [
   { id: 'all', label: 'Все' },
-  { id: 'with_url', label: 'С URL' },
-  { id: 'manual_only', label: 'Только ручные' },
+  { id: 'static', label: 'Статические' },
+  { id: 'dynamic', label: 'Динамические' },
   { id: 'error', label: 'С ошибкой' },
 ];
+
+/**
+ * Возвращает нормализованный режим IP-списка ('static' | 'dynamic').
+ * @param {Record<string, any> | null | undefined} item
+ * @returns {'static' | 'dynamic'}
+ */
+function getIpsetMode(item) {
+  return item?.mode === 'dynamic' ? 'dynamic' : 'static';
+}
+
+/**
+ * Форматирует TTL динамического IP-списка в секундах.
+ * @param {number | string | null | undefined} rawTtl
+ * @returns {string}
+ */
+function formatDynamicTtl(rawTtl) {
+  const num = Number(rawTtl);
+  if (!Number.isFinite(num) || num <= 0) {
+    return '24 ч (86400 с)';
+  }
+  const sec = Math.floor(num);
+  if (sec >= 3600 && sec <= 86400 && sec % 3600 === 0) {
+    return `${sec / 3600} ч (${sec} с)`;
+  }
+  return `${formatDuration(sec)} (${sec} с)`;
+}
 
 /**
  * Разбирает многострочное поле URL-источников.
@@ -97,14 +128,14 @@ function isValidHttpUrl(urlStr) {
  * @returns {boolean}
  */
 function matchesFilter(item, filterId) {
-  const urlsCount = Array.isArray(item.urls) ? item.urls.length : 0;
+  const mode = getIpsetMode(item);
   const hasError = Boolean(item.last_error);
 
   switch (filterId) {
-    case 'with_url':
-      return urlsCount > 0;
-    case 'manual_only':
-      return urlsCount === 0;
+    case 'static':
+      return mode === 'static';
+    case 'dynamic':
+      return mode === 'dynamic';
     case 'error':
       return hasError;
     default:
@@ -116,9 +147,10 @@ function matchesFilter(item, filterId) {
  * Проверяет, подходит ли IP-список под поисковый запрос.
  * @param {Record<string, any>} item
  * @param {string} query
+ * @param {Map<string, Record<string, any>>} domainGroupsById
  * @returns {boolean}
  */
-function matchesSearch(item, query) {
+function matchesSearch(item, query, domainGroupsById) {
   if (!query) {
     return true;
   }
@@ -126,7 +158,15 @@ function matchesSearch(item, query) {
   const id = String(item.id ?? '').toLowerCase();
   const name = String(item.name ?? '').toLowerCase();
   const setName = `mynet_${id}`;
-  if (name.includes(q) || id.includes(q) || setName.includes(q)) {
+  const mode = getIpsetMode(item);
+  const modeLabel = mode === 'dynamic' ? 'динамический dynamic' : 'статический static';
+
+  if (
+    name.includes(q) ||
+    id.includes(q) ||
+    setName.includes(q) ||
+    modeLabel.includes(q)
+  ) {
     return true;
   }
   if (Array.isArray(item.urls) && item.urls.some((u) => String(u).toLowerCase().includes(q))) {
@@ -138,6 +178,16 @@ function matchesSearch(item, query) {
   ) {
     return true;
   }
+  if (Array.isArray(item.domain_group_ids)) {
+    for (const dgId of item.domain_group_ids) {
+      const idStr = String(dgId ?? '');
+      const dg = domainGroupsById.get(idStr);
+      const dgName = dg && dg.name ? String(dg.name).toLowerCase() : '';
+      if (idStr.toLowerCase().includes(q) || dgName.includes(q)) {
+        return true;
+      }
+    }
+  }
   if (item.last_error && String(item.last_error).toLowerCase().includes(q)) {
     return true;
   }
@@ -145,11 +195,48 @@ function matchesSearch(item, query) {
 }
 
 /**
- * Рендерит ячейку «Источники» для IP-списка.
- * @param {Record<string, any>} item
+ * Рендерит бейдж режима IP-списка.
+ * @param {'static' | 'dynamic'} mode
  * @returns {string}
  */
-function renderSourcesCell(item) {
+function renderModeBadge(mode) {
+  if (mode === 'dynamic') {
+    return '<span class="badge badge-accent" title="Динамический набор: пополняется через dnsmasq">Динамический</span>';
+  }
+  return '<span class="badge badge-neutral" title="Статический набор: URL-источники и ручные IPv4/CIDR">Статический</span>';
+}
+
+/**
+ * Рендерит ячейку «Источники» для IP-списка.
+ * @param {Record<string, any>} item
+ * @param {Map<string, Record<string, any>>} domainGroupsById
+ * @returns {string}
+ */
+function renderSourcesCell(item, domainGroupsById) {
+  const mode = getIpsetMode(item);
+
+  if (mode === 'dynamic') {
+    const groupIds = Array.isArray(item.domain_group_ids) ? item.domain_group_ids : [];
+    const ttlVal = Number(item.dynamic_ttl ?? DEFAULT_DYNAMIC_TTL);
+    const groupsHtml =
+      groupIds.length > 0
+        ? groupIds
+            .map((gid) => {
+              const idStr = String(gid ?? '');
+              const dg = domainGroupsById.get(idStr);
+              const label = dg?.name ? String(dg.name) : idStr;
+              const titleAttr = dg?.name ? `${dg.name} (${idStr})` : idStr;
+              return `<span class="pill" title="${escapeHtml(titleAttr)}">${icon('globe', 'icon-sm')}<span>${escapeHtml(label)}</span></span>`;
+            })
+            .join('')
+        : '<span class="text-muted" style="font-size: 12.5px;">Группы не привязаны</span>';
+
+    return `
+      <div class="pill-list">${groupsHtml}</div>
+      <div class="cell-sub mono">TTL: ${escapeHtml(formatDynamicTtl(ttlVal))}</div>
+    `;
+  }
+
   const urls = Array.isArray(item.urls) ? item.urls : [];
   const manual = Array.isArray(item.manual_entries) ? item.manual_entries : [];
 
@@ -176,9 +263,10 @@ function renderSourcesCell(item) {
 /**
  * Рендерит ячейку «Статус» для IP-списка.
  * @param {Record<string, any>} item
+ * @param {boolean | null} dnsEnabled
  * @returns {string}
  */
-function renderStatusCell(item) {
+function renderStatusCell(item, dnsEnabled) {
   const errText = item.last_error ? String(item.last_error) : '';
   if (errText) {
     return `
@@ -192,6 +280,28 @@ function renderStatusCell(item) {
       </div>
     `;
   }
+
+  if (getIpsetMode(item) === 'dynamic') {
+    if (dnsEnabled === false) {
+      return `
+        <div>
+          <span class="badge badge-warning" title="DNS-перехват выключен в разделе «Диагностика»">
+            <span class="status-dot"></span>DNS выключен
+          </span>
+          <div class="cell-sub">Не пополняется</div>
+        </div>
+      `;
+    }
+    return `
+      <div>
+        <span class="badge badge-online" title="Набор активен и пополняется dnsmasq по DNS-запросам">
+          <span class="status-dot"></span>Активен
+        </span>
+        <div class="cell-sub">Пополняется dnsmasq</div>
+      </div>
+    `;
+  }
+
   return `
     <div>
       <span class="badge badge-online" title="Список успешно загружен в ipset">
@@ -205,11 +315,18 @@ function renderStatusCell(item) {
 /**
  * Монтирует вкладку «IP-списки».
  * @param {HTMLElement} container
- * @param {{ refreshGlobalStatus?: () => Promise<any> | void }} [ctx]
+ * @param {{ navigate?: (tabId: string) => void, refreshGlobalStatus?: () => Promise<any> | void }} [ctx]
  * @returns {{ refresh: () => Promise<void>, unmount: () => void }}
  */
 export function mountIpsets(container, ctx = {}) {
   let items = [];
+  /** @type {Array<Record<string, any>>} */
+  let domainGroups = [];
+  /** @type {Map<string, Record<string, any>>} */
+  let domainGroupsById = new Map();
+  /** @type {boolean | null} */
+  let dnsEnabled = null;
+
   let searchQuery = '';
   let activeFilter = 'all';
   let loading = true;
@@ -217,6 +334,7 @@ export function mountIpsets(container, ctx = {}) {
   let unmounted = false;
   let loadSeq = 0;
   const refreshingIds = new Set();
+  const flushingIds = new Set();
   let unbindDblClick = () => {};
 
   container.innerHTML = `
@@ -225,7 +343,7 @@ export function mountIpsets(container, ctx = {}) {
         <div class="page-header-info">
           <h2 class="page-title">IP-списки</h2>
           <p class="page-subtitle">
-            Наборы IPv4/CIDR из URL-источников и ручных записей (<span class="mono">ipset hash:net</span>)
+            Статические наборы IPv4/CIDR и динамические наборы по доменным группам (<span class="mono">ipset hash:net</span>)
           </p>
         </div>
         <div class="page-actions">
@@ -236,6 +354,8 @@ export function mountIpsets(container, ctx = {}) {
         </div>
       </div>
 
+      <div data-dns-disabled-banner class="hidden"></div>
+
       <div class="table-toolbar">
         <div class="table-toolbar-left">
           <div class="search-box">
@@ -243,7 +363,7 @@ export function mountIpsets(container, ctx = {}) {
             <input
               type="search"
               data-ipset-search
-              placeholder="Поиск по названию, ID, URL или IP…"
+              placeholder="Поиск по названию, ID, URL, IP или доменной группе…"
               aria-label="Поиск IP-списков"
             >
           </div>
@@ -274,6 +394,7 @@ export function mountIpsets(container, ctx = {}) {
     </section>
   `;
 
+  const bannerEl = container.querySelector('[data-dns-disabled-banner]');
   const searchInput = /** @type {HTMLInputElement | null} */ (
     container.querySelector('[data-ipset-search]')
   );
@@ -282,6 +403,32 @@ export function mountIpsets(container, ctx = {}) {
 
   function findById(id) {
     return items.find((item) => String(item.id) === String(id)) || null;
+  }
+
+  function renderDnsBanner() {
+    if (unmounted || !bannerEl) {
+      return;
+    }
+    const hasDynamicIpsets = items.some((item) => getIpsetMode(item) === 'dynamic');
+    if (dnsEnabled === false && hasDynamicIpsets) {
+      bannerEl.classList.remove('hidden');
+      bannerEl.innerHTML = `
+        <div class="alert-banner alert-banner-warning mb-4 items-center justify-between flex-wrap">
+          <div class="flex items-center gap-2">
+            ${icon('warning')}
+            <span>
+              Есть динамические IP-списки, но DNS-перехват выключен — они не будут наполняться автоматически. Включите его в разделе «Диагностика → DNS-перехват».
+            </span>
+          </div>
+          <a href="#diagnostics" class="btn btn-secondary btn-sm" data-action="goto-diagnostics">
+            <span>Открыть «Диагностика»</span>
+          </a>
+        </div>
+      `;
+    } else {
+      bannerEl.classList.add('hidden');
+      bannerEl.innerHTML = '';
+    }
   }
 
   function updateFilterChips() {
@@ -308,6 +455,7 @@ export function mountIpsets(container, ctx = {}) {
     unbindDblClick();
     unbindDblClick = () => {};
     updateFilterChips();
+    renderDnsBanner();
 
     if (loading) {
       tableCardEl.innerHTML = renderLoadingState('Загрузка IP-списков…');
@@ -334,7 +482,7 @@ export function mountIpsets(container, ctx = {}) {
         iconName: 'list',
         title: 'IP-списки ещё не созданы',
         description:
-          'Создайте первый набор IPv4/CIDR из URL-источников или ручных записей, чтобы использовать его в правилах маршрутизации.',
+          'Создайте первый статический набор из URL/IP или динамический набор на основе доменных групп, чтобы использовать его в правилах маршрутизации.',
         actionHtml: `
           <button type="button" class="btn btn-primary" data-action="create-ipset">
             ${icon('plus')}
@@ -346,7 +494,9 @@ export function mountIpsets(container, ctx = {}) {
     }
 
     const filtered = items.filter(
-      (item) => matchesFilter(item, activeFilter) && matchesSearch(item, searchQuery)
+      (item) =>
+        matchesFilter(item, activeFilter) &&
+        matchesSearch(item, searchQuery, domainGroupsById)
     );
 
     if (filtered.length === 0) {
@@ -366,40 +516,70 @@ export function mountIpsets(container, ctx = {}) {
     const rowsHtml = filtered
       .map((item) => {
         const id = String(item.id ?? '');
+        const mode = getIpsetMode(item);
         const entryCount = Number(item.entry_count ?? 0);
         const maxelem = Number(item.maxelem ?? 65536);
         const isRefreshing = refreshingIds.has(id);
+        const isFlushing = flushingIds.has(id);
         const rowClass = item.last_error ? 'row-warning' : '';
         const updatedAbs = formatDateTime(item.last_update_at);
-        const updatedRel = formatRelativeTime(item.last_update_at);
+        const updatedRel = item.last_update_at
+          ? formatRelativeTime(item.last_update_at)
+          : mode === 'dynamic'
+            ? 'По DNS-запросам'
+            : '—';
+
+        const modeActionBtn =
+          mode === 'dynamic'
+            ? `
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                data-action="flush-ipset"
+                data-id="${escapeHtml(id)}"
+                title="Очистить накопленные IP в ядре (ipset flush)"
+                aria-label="Очистить IP в динамическом списке"
+                ${isFlushing ? 'disabled' : ''}
+              >
+                ${isFlushing ? '<span class="spinner" aria-hidden="true"></span>' : ''}
+                <span>Очистить IP</span>
+              </button>
+            `
+            : `
+              <button
+                type="button"
+                class="btn btn-icon btn-sm btn-ghost"
+                data-action="refresh-ipset"
+                data-id="${escapeHtml(id)}"
+                title="Обновить сейчас"
+                aria-label="Обновить IP-список сейчас"
+                ${isRefreshing ? 'disabled' : ''}
+              >
+                ${isRefreshing ? '<span class="spinner" aria-hidden="true"></span>' : icon('refresh')}
+              </button>
+            `;
 
         return `
           <tr data-row-id="${escapeHtml(id)}" class="${rowClass}">
             <td>
-              <div class="cell-primary">${escapeHtml(item.name || id)}</div>
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="cell-primary">${escapeHtml(item.name || id)}</span>
+                ${renderModeBadge(mode)}
+              </div>
               <div class="cell-sub mono">mynet_${escapeHtml(id)}</div>
             </td>
-            <td>${renderSourcesCell(item)}</td>
+            <td>${renderSourcesCell(item, domainGroupsById)}</td>
             <td>
               <span class="mono">${escapeHtml(entryCount.toLocaleString('ru-RU'))} / ${escapeHtml(maxelem.toLocaleString('ru-RU'))}</span>
+              ${mode === 'dynamic' ? '<div class="cell-sub">живых IP в ядре</div>' : ''}
             </td>
             <td>
               <span title="${escapeHtml(updatedAbs)}">${escapeHtml(updatedRel)}</span>
             </td>
-            <td>${renderStatusCell(item)}</td>
+            <td>${renderStatusCell(item, dnsEnabled)}</td>
             <td class="text-right">
               <div class="row-actions">
-                <button
-                  type="button"
-                  class="btn btn-icon btn-sm btn-ghost"
-                  data-action="refresh-ipset"
-                  data-id="${escapeHtml(id)}"
-                  title="Обновить сейчас"
-                  aria-label="Обновить IP-список сейчас"
-                  ${isRefreshing ? 'disabled' : ''}
-                >
-                  ${isRefreshing ? '<span class="spinner" aria-hidden="true"></span>' : icon('refresh')}
-                </button>
+                ${modeActionBtn}
                 <button
                   type="button"
                   class="btn btn-icon btn-sm btn-ghost"
@@ -432,7 +612,7 @@ export function mountIpsets(container, ctx = {}) {
         <table class="data-table">
           <thead>
             <tr>
-              <th>Название / Набор</th>
+              <th>Название / Режим</th>
               <th>Источники</th>
               <th>Записей / Лимит</th>
               <th>Обновлено</th>
@@ -463,11 +643,33 @@ export function mountIpsets(container, ctx = {}) {
     }
 
     try {
-      const res = await api.listIpsets();
+      const [ipsetsRes, dgRes, dnsRes] = await Promise.all([
+        api.listIpsets(),
+        api.listDomainGroups().catch(() => null),
+        api.getDnsSettings().catch(() => null),
+      ]);
+
       if (unmounted || seq !== loadSeq) {
         return;
       }
-      items = Array.isArray(res?.ipsets) ? res.ipsets : [];
+
+      items = Array.isArray(ipsetsRes?.ipsets) ? ipsetsRes.ipsets : [];
+
+      if (dgRes && Array.isArray(dgRes.domain_groups)) {
+        domainGroups = dgRes.domain_groups;
+        domainGroupsById = new Map(
+          domainGroups.map((dg) => [String(dg.id ?? ''), dg])
+        );
+      }
+
+      if (typeof dnsRes?.dns?.enabled === 'boolean') {
+        dnsEnabled = dnsRes.dns.enabled;
+      } else if (typeof dnsRes?.enabled === 'boolean') {
+        dnsEnabled = dnsRes.enabled;
+      } else if (typeof dgRes?.dns_enabled === 'boolean') {
+        dnsEnabled = dgRes.dns_enabled;
+      }
+
       loading = false;
       loadError = null;
       renderTable();
@@ -523,6 +725,50 @@ export function mountIpsets(container, ctx = {}) {
     }
   }
 
+  async function handleFlushIpset(item) {
+    const id = String(item.id ?? '');
+    if (!id || flushingIds.has(id)) {
+      return;
+    }
+
+    const confirmed = await confirmModal({
+      title: 'Очистить накопленные IP?',
+      message: `Очистить все накопленные IPv4-адреса в динамическом наборе «${item.name || id}» (mynet_${id})?`,
+      details:
+        'Выполнится ipset flush в ядре. Сам набор, привязанные доменные группы и правила маршрутизации сохранятся — новые адреса будут добавляться снова при следующих DNS-запросах.',
+      confirmText: 'Очистить IP',
+      cancelText: 'Отмена',
+      danger: true,
+    });
+
+    if (!confirmed || unmounted) {
+      return;
+    }
+
+    flushingIds.add(id);
+    renderTable();
+
+    try {
+      await api.flushIpset(id);
+      if (unmounted) {
+        return;
+      }
+      showToast(`Динамический IP-список «${item.name || id}» очищен`, 'success');
+    } catch (err) {
+      if (!unmounted) {
+        showToast(formatApiError(err), 'error', 6500);
+      }
+    } finally {
+      flushingIds.delete(id);
+      if (!unmounted) {
+        await loadData({ silent: true });
+        if (typeof ctx?.refreshGlobalStatus === 'function') {
+          ctx.refreshGlobalStatus();
+        }
+      }
+    }
+  }
+
   async function handleDeleteIpset(item) {
     const confirmed = await confirmModal({
       title: 'Удалить IP-список?',
@@ -561,9 +807,19 @@ export function mountIpsets(container, ctx = {}) {
    */
   function openIpsetModal(item = null) {
     const isEdit = Boolean(item);
+    const initialMode = isEdit ? getIpsetMode(item) : 'static';
     const urlsText = isEdit && Array.isArray(item.urls) ? item.urls.join('\n') : '';
     const manualText =
       isEdit && Array.isArray(item.manual_entries) ? item.manual_entries.join('\n') : '';
+    const selectedGroupSet = new Set(
+      isEdit && Array.isArray(item.domain_group_ids)
+        ? item.domain_group_ids.map((id) => String(id))
+        : []
+    );
+    const initialTtl =
+      isEdit && Number.isFinite(Number(item.dynamic_ttl)) && Number(item.dynamic_ttl) >= MIN_DYNAMIC_TTL
+        ? Math.floor(Number(item.dynamic_ttl))
+        : DEFAULT_DYNAMIC_TTL;
 
     const lastErrorBanner =
       isEdit && item.last_error
@@ -612,6 +868,63 @@ export function mountIpsets(container, ctx = {}) {
         </div>
       `;
 
+    const domainGroupsChecklistHtml =
+      domainGroups.length === 0
+        ? `
+          <div class="alert-banner alert-banner-info items-center justify-between flex-wrap">
+            <div class="flex items-center gap-2">
+              ${icon('info')}
+              <span>Доменные группы ещё не созданы. Сначала создайте хотя бы одну группу на вкладке «Доменные группы».</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" data-modal-goto-domain-groups>
+              <span>Перейти к доменным группам</span>
+            </button>
+          </div>
+        `
+        : `
+          <div class="checklist-box">
+            <div class="checklist-search">
+              <input
+                type="search"
+                data-dg-checklist-search
+                placeholder="Фильтр доменных групп…"
+                aria-label="Фильтр доменных групп"
+              >
+            </div>
+            <div class="checklist-items" data-dg-checklist-items>
+              ${domainGroups
+                .map((dg) => {
+                  const dgId = String(dg.id ?? '');
+                  const dgName = String(dg.name || dgId);
+                  const domainCount = Number(dg.domain_count ?? 0);
+                  const checked = selectedGroupSet.has(dgId) ? 'checked' : '';
+                  const searchText = `${dgName} ${dgId}`.toLowerCase();
+                  return `
+                    <label class="checklist-item" data-dg-item-search="${escapeHtml(searchText)}">
+                      <span class="checklist-item-left">
+                        <input
+                          type="checkbox"
+                          name="domain_group_ids"
+                          value="${escapeHtml(dgId)}"
+                          ${checked}
+                        >
+                        <span>
+                          <strong>${escapeHtml(dgName)}</strong>
+                          <span class="text-muted mono" style="font-size: 12px; margin-left: 6px;">${escapeHtml(dgId)}</span>
+                        </span>
+                      </span>
+                      <span class="pill mono">${escapeHtml(domainCount.toLocaleString('ru-RU'))} дом.</span>
+                    </label>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+          <p class="form-hint">
+            Все домены выбранных групп (включая поддомены) будут автоматически пополнять этот IP-список через <span class="mono">dnsmasq</span>.
+          </p>
+        `;
+
     const bodyHtml = `
       ${lastErrorBanner}
       <form id="ipset-modal-form" novalidate>
@@ -632,37 +945,103 @@ export function mountIpsets(container, ctx = {}) {
         </div>
 
         <div class="form-group">
-          <label class="form-label" for="ipset-urls">
-            <span>URL-источники (HTTP / HTTPS)</span>
-            <span class="text-muted">по одному URL на строку</span>
-          </label>
-          <textarea
-            id="ipset-urls"
-            name="urls"
-            class="form-textarea mono"
-            rows="4"
-            placeholder="https://example.com/ips.txt"
-          >${escapeHtml(urlsText)}</textarea>
-          <p class="form-hint">
-            Списки скачиваются автоматически по расписанию и объединяются с ручными записями.
-          </p>
+          <span class="form-label">Режим IP-списка *</span>
+          <div class="form-row" role="radiogroup" aria-label="Режим IP-списка">
+            <label class="checklist-item" style="border: 1px solid var(--border-strong); background: var(--bg-input); padding: 10px 12px; border-radius: var(--radius-md);">
+              <span class="checklist-item-left">
+                <input
+                  type="radio"
+                  name="mode"
+                  value="static"
+                  ${initialMode === 'static' ? 'checked' : ''}
+                >
+                <span>
+                  <strong>Статический (URL / IP)</strong>
+                  <span class="cell-sub" style="display: block;">Загружается из URL и ручных IPv4/CIDR</span>
+                </span>
+              </span>
+            </label>
+            <label class="checklist-item" style="border: 1px solid var(--border-strong); background: var(--bg-input); padding: 10px 12px; border-radius: var(--radius-md);">
+              <span class="checklist-item-left">
+                <input
+                  type="radio"
+                  name="mode"
+                  value="dynamic"
+                  ${initialMode === 'dynamic' ? 'checked' : ''}
+                >
+                <span>
+                  <strong>Динамический (Доменные группы)</strong>
+                  <span class="cell-sub" style="display: block;">Наполняется dnsmasq при DNS-запросах</span>
+                </span>
+              </span>
+            </label>
+          </div>
         </div>
 
-        <div class="form-group">
-          <label class="form-label" for="ipset-manual">
-            <span>Ручные IPv4 / CIDR</span>
-            <span class="text-muted">по одной записи на строку</span>
-          </label>
-          <textarea
-            id="ipset-manual"
-            name="manual_entries"
-            class="form-textarea mono"
-            rows="6"
-            placeholder="203.0.113.10&#10;198.51.100.0/24&#10;# Комментарии начинаются с #"
-          >${escapeHtml(manualText)}</textarea>
-          <p class="form-hint">
-            Пустые строки и комментарии <span class="mono">#</span> игнорируются. Поддерживается только IPv4.
-          </p>
+        <div data-mode-section="static" class="${initialMode === 'static' ? '' : 'hidden'}">
+          <div class="form-group">
+            <label class="form-label" for="ipset-urls">
+              <span>URL-источники (HTTP / HTTPS)</span>
+              <span class="text-muted">по одному URL на строку</span>
+            </label>
+            <textarea
+              id="ipset-urls"
+              name="urls"
+              class="form-textarea mono"
+              rows="4"
+              placeholder="https://example.com/ips.txt"
+            >${escapeHtml(urlsText)}</textarea>
+            <p class="form-hint">
+              Списки скачиваются автоматически по расписанию и объединяются с ручными записями.
+            </p>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="ipset-manual">
+              <span>Ручные IPv4 / CIDR</span>
+              <span class="text-muted">по одной записи на строку</span>
+            </label>
+            <textarea
+              id="ipset-manual"
+              name="manual_entries"
+              class="form-textarea mono"
+              rows="6"
+              placeholder="203.0.113.10&#10;198.51.100.0/24&#10;# Комментарии начинаются с #"
+            >${escapeHtml(manualText)}</textarea>
+            <p class="form-hint">
+              Пустые строки и комментарии <span class="mono">#</span> игнорируются. Поддерживается только IPv4.
+            </p>
+          </div>
+        </div>
+
+        <div data-mode-section="dynamic" class="${initialMode === 'dynamic' ? '' : 'hidden'}">
+          <div class="form-group">
+            <label class="form-label">
+              <span>Привязанные доменные группы *</span>
+              <span class="text-muted">выберите одну или несколько</span>
+            </label>
+            ${domainGroupsChecklistHtml}
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="ipset-dynamic-ttl">
+              <span>TTL динамических IP (сек) *</span>
+              <span class="text-muted mono">${MIN_DYNAMIC_TTL}..${MAX_DYNAMIC_TTL}</span>
+            </label>
+            <input
+              id="ipset-dynamic-ttl"
+              name="dynamic_ttl"
+              type="number"
+              class="form-input mono"
+              min="${MIN_DYNAMIC_TTL}"
+              max="${MAX_DYNAMIC_TTL}"
+              step="60"
+              value="${escapeHtml(initialTtl)}"
+            >
+            <p class="form-hint">
+              Время жизни IP-адреса в наборе ядра без повторных DNS-запросов (по умолчанию <span class="mono">86400</span> с = 24 ч; например <span class="mono">3600</span> = 1 ч, <span class="mono">604800</span> = 7 д).
+            </p>
+          </div>
         </div>
 
         <p class="form-error hidden" data-form-error role="alert"></p>
@@ -680,7 +1059,7 @@ export function mountIpsets(container, ctx = {}) {
       title: isEdit ? 'Редактировать IP-список' : 'Добавить IP-список',
       subtitle: isEdit
         ? `Набор ядра: mynet_${item.id}`
-        : 'Набор IPv4/CIDR из URL-источников и ручных записей',
+        : 'Статический набор IPv4/CIDR или динамический набор по доменным группам',
       bodyHtml,
       footerHtml,
       size: 'lg',
@@ -692,6 +1071,15 @@ export function mountIpsets(container, ctx = {}) {
         const manualInput = /** @type {HTMLTextAreaElement | null} */ (
           el.querySelector('#ipset-manual')
         );
+        const ttlInput = /** @type {HTMLInputElement | null} */ (
+          el.querySelector('#ipset-dynamic-ttl')
+        );
+        const staticSection = el.querySelector('[data-mode-section="static"]');
+        const dynamicSection = el.querySelector('[data-mode-section="dynamic"]');
+        const dgSearchInput = /** @type {HTMLInputElement | null} */ (
+          el.querySelector('[data-dg-checklist-search]')
+        );
+        const gotoDgBtn = el.querySelector('[data-modal-goto-domain-groups]');
         const errorEl = el.querySelector('[data-form-error]');
         const submitBtn = /** @type {HTMLButtonElement | null} */ (
           el.querySelector('[data-submit-btn]')
@@ -700,6 +1088,43 @@ export function mountIpsets(container, ctx = {}) {
         if (nameInput) {
           nameInput.focus();
         }
+
+        const getSelectedMode = () => {
+          const checked = /** @type {HTMLInputElement | null} */ (
+            form?.querySelector('input[name="mode"]:checked')
+          );
+          return checked?.value === 'dynamic' ? 'dynamic' : 'static';
+        };
+
+        const syncModeVisibility = () => {
+          const mode = getSelectedMode();
+          staticSection?.classList.toggle('hidden', mode !== 'static');
+          dynamicSection?.classList.toggle('hidden', mode !== 'dynamic');
+        };
+
+        form?.querySelectorAll('input[name="mode"]').forEach((radio) => {
+          radio.addEventListener('change', () => {
+            setFormError('');
+            syncModeVisibility();
+          });
+        });
+
+        dgSearchInput?.addEventListener('input', () => {
+          const q = dgSearchInput.value.trim().toLowerCase();
+          el.querySelectorAll('[data-dg-item-search]').forEach((row) => {
+            const hay = row.getAttribute('data-dg-item-search') || '';
+            row.classList.toggle('hidden', Boolean(q && !hay.includes(q)));
+          });
+        });
+
+        gotoDgBtn?.addEventListener('click', () => {
+          close();
+          if (typeof ctx?.navigate === 'function') {
+            ctx.navigate('domain-groups');
+          } else {
+            window.location.hash = '#domain-groups';
+          }
+        });
 
         const setFormError = (msg) => {
           if (!errorEl) {
@@ -725,8 +1150,7 @@ export function mountIpsets(container, ctx = {}) {
 
           const name = (nameInput?.value || '').trim();
           const rawId = !isEdit && idInput ? idInput.value.trim() : '';
-          const urls = parseUrlLines(urlsInput?.value || '');
-          const manualEntries = parseManualEntries(manualInput?.value || '');
+          const mode = getSelectedMode();
 
           if (!name) {
             setFormError('Укажите название IP-списка.');
@@ -742,41 +1166,88 @@ export function mountIpsets(container, ctx = {}) {
             return;
           }
 
-          for (const urlStr of urls) {
-            if (!isValidHttpUrl(urlStr)) {
-              setFormError(`Некорректный URL (ожидается http:// или https://): ${urlStr}`);
-              urlsInput?.focus();
+          /** @type {Record<string, any>} */
+          let payload;
+
+          if (mode === 'dynamic') {
+            const checkedBoxes = Array.from(
+              form.querySelectorAll('input[name="domain_group_ids"]:checked')
+            );
+            const domainGroupIds = checkedBoxes
+              .map((cb) => /** @type {HTMLInputElement} */ (cb).value.trim())
+              .filter(Boolean);
+
+            if (domainGroupIds.length === 0) {
+              setFormError('Выберите хотя бы одну доменную группу для динамического IP-списка.');
               return;
             }
+
+            const ttlRaw = (ttlInput?.value || '').trim();
+            const ttlNum = Number(ttlRaw);
+            if (
+              !ttlRaw ||
+              !Number.isInteger(ttlNum) ||
+              ttlNum < MIN_DYNAMIC_TTL ||
+              ttlNum > MAX_DYNAMIC_TTL
+            ) {
+              setFormError(
+                `TTL динамических IP должен быть целым числом от ${MIN_DYNAMIC_TTL} до ${MAX_DYNAMIC_TTL} секунд.`
+              );
+              ttlInput?.focus();
+              return;
+            }
+
+            payload = {
+              name,
+              mode: 'dynamic',
+              domain_group_ids: domainGroupIds,
+              dynamic_ttl: ttlNum,
+            };
+          } else {
+            const urls = parseUrlLines(urlsInput?.value || '');
+            const manualEntries = parseManualEntries(manualInput?.value || '');
+
+            for (const urlStr of urls) {
+              if (!isValidHttpUrl(urlStr)) {
+                setFormError(`Некорректный URL (ожидается http:// или https://): ${urlStr}`);
+                urlsInput?.focus();
+                return;
+              }
+            }
+
+            if (urls.length === 0 && manualEntries.length === 0) {
+              setFormError(
+                'Укажите хотя бы один URL-источник или хотя бы одну ручную запись IPv4/CIDR.'
+              );
+              return;
+            }
+
+            payload = {
+              name,
+              mode: 'static',
+              urls,
+              manual_entries: manualEntries,
+            };
           }
 
-          if (urls.length === 0 && manualEntries.length === 0) {
-            setFormError('Укажите хотя бы один URL-источник или хотя бы одну ручную запись IPv4/CIDR.');
-            return;
+          if (!isEdit && rawId) {
+            payload.id = rawId;
           }
 
           submitting = true;
           const originalBtnHtml = submitBtn ? submitBtn.innerHTML : '';
           if (submitBtn) {
             submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>';
+            submitBtn.innerHTML =
+              '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>';
           }
 
           try {
             let res;
             if (isEdit) {
-              res = await api.updateIpset(item.id, {
-                name,
-                urls,
-                manual_entries: manualEntries,
-              });
+              res = await api.updateIpset(item.id, payload);
             } else {
-              res = await api.createIpset({
-                name,
-                ...(rawId ? { id: rawId } : {}),
-                urls,
-                manual_entries: manualEntries,
-              });
+              res = await api.createIpset(payload);
             }
 
             close();
@@ -784,12 +1255,17 @@ export function mountIpsets(container, ctx = {}) {
             const lastErr = res?.status?.last_error || res?.ipset?.last_error;
             if (lastErr) {
               showToast(
-                `IP-список сохранён, но при загрузке URL возникла ошибка: ${lastErr}`,
+                `IP-список сохранён, но при синхронизации возникла ошибка: ${lastErr}`,
                 'warning',
                 7500
               );
             } else {
-              showToast('IP-список сохранён и синхронизирован', 'success');
+              showToast(
+                mode === 'dynamic'
+                  ? 'Динамический IP-список сохранён и применён'
+                  : 'IP-список сохранён и синхронизирован',
+                'success'
+              );
             }
 
             if (!unmounted) {
@@ -843,7 +1319,12 @@ export function mountIpsets(container, ctx = {}) {
     const action = actionEl.getAttribute('data-action');
     const id = actionEl.getAttribute('data-id') || '';
 
-    if (action === 'create-ipset') {
+    if (action === 'goto-diagnostics') {
+      if (typeof ctx?.navigate === 'function') {
+        event.preventDefault();
+        ctx.navigate('diagnostics');
+      }
+    } else if (action === 'create-ipset') {
       openIpsetModal(null);
     } else if (action === 'reload-ipsets') {
       loadData({ silent: false });
@@ -856,6 +1337,11 @@ export function mountIpsets(container, ctx = {}) {
       renderTable();
     } else if (action === 'refresh-ipset') {
       handleRefreshIpset(id);
+    } else if (action === 'flush-ipset') {
+      const found = findById(id);
+      if (found) {
+        handleFlushIpset(found);
+      }
     } else if (action === 'edit-ipset') {
       const found = findById(id);
       if (found) {

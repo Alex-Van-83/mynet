@@ -40,6 +40,7 @@ REQUIRED_WEBUI_FILES: tuple[str, ...] = (
     "js/views/dashboard.js",
     "js/views/tunnels.js",
     "js/views/tables.js",
+    "js/views/domain_groups.js",
     "js/views/ipsets.js",
     "js/views/routes.js",
     "js/views/clients.js",
@@ -288,7 +289,7 @@ class TestWebUIFilesAndCDN(unittest.TestCase):
 
     def test_es_module_imports_and_exports_integrity(self) -> None:
         js_files = sorted((WEBUI_DIR / "js").rglob("*.js"))
-        self.assertGreaterEqual(len(js_files), 13)
+        self.assertGreaterEqual(len(js_files), 14)
 
         base_resolved = WEBUI_DIR.resolve()
         exports_cache: dict[Path, set[str]] = {
@@ -413,6 +414,57 @@ class TestWebUIFilesAndCDN(unittest.TestCase):
         main_js = (WEBUI_DIR / "js" / "main.js").read_text(encoding="utf-8")
         self.assertIn("resolveAuthMode", main_js)
         self.assertIn("password_configured", main_js)
+
+    def test_domain_groups_and_dns_ui_contract(self) -> None:
+        index_html = (WEBUI_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn(
+            'data-nav="domain-groups"',
+            index_html,
+            'В webui/index.html должна быть кнопка навигации data-nav="domain-groups"',
+        )
+
+        main_js = (WEBUI_DIR / "js" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("mountDomainGroups", main_js)
+        self.assertIn("'domain-groups'", main_js)
+
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        for method_name in (
+            "listDomainGroups",
+            "createDomainGroup",
+            "updateDomainGroup",
+            "refreshDomainGroup",
+            "deleteDomainGroup",
+            "flushIpset",
+            "getDnsSettings",
+            "updateDnsSettings",
+        ):
+            self.assertIn(method_name, api_js, f"В webui/js/api.js отсутствует метод {method_name}")
+
+        ipsets_js = (WEBUI_DIR / "js" / "views" / "ipsets.js").read_text(encoding="utf-8")
+        for marker in (
+            "mode",
+            "domain_group_ids",
+            "dynamic_ttl",
+            "flushIpset",
+            "listDomainGroups",
+            "getDnsSettings",
+        ):
+            self.assertIn(marker, ipsets_js, f"В webui/js/views/ipsets.js отсутствует '{marker}'")
+
+        diagnostics_js = (WEBUI_DIR / "js" / "views" / "diagnostics.js").read_text(encoding="utf-8")
+        for marker in (
+            "getDnsSettings",
+            "updateDnsSettings",
+            "upstream_servers",
+            "listen_port",
+            "block_doh_canaries",
+            "'dnsmasq'",
+        ):
+            self.assertIn(
+                marker,
+                diagnostics_js,
+                f"В webui/js/views/diagnostics.js отсутствует '{marker}'",
+            )
 
 
 class TestWebUIHTTPServing(unittest.TestCase):
@@ -540,7 +592,7 @@ class TestWebUIHTTPServing(unittest.TestCase):
 
     def test_spa_fallback_serves_index_html(self) -> None:
         index_bytes = (WEBUI_DIR / "index.html").read_bytes()
-        for spa_path in ("/tunnels", "/dashboard", "/routes"):
+        for spa_path in ("/tunnels", "/dashboard", "/domain-groups", "/routes"):
             with self.subTest(path=spa_path):
                 status, headers, body = self._raw_get(spa_path)
                 self.assertEqual(status, 200)

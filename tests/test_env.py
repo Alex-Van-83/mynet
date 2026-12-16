@@ -72,6 +72,30 @@ class ConstantsAndErrorsTests(unittest.TestCase):
         )
         self.assertEqual(len(ALL_AWG_PARAM_KEYS), 16)
 
+    def test_dns_and_domain_group_constants(self) -> None:
+        self.assertEqual(constants.IPSET_MODES, ("static", "dynamic"))
+        self.assertEqual(constants.DEFAULT_IPSET_MODE, "static")
+        self.assertEqual(constants.DEFAULT_DYNAMIC_IPSET_TTL, 86400)
+        self.assertEqual(constants.MIN_DYNAMIC_IPSET_TTL, 60)
+        self.assertEqual(constants.MAX_DYNAMIC_IPSET_TTL, 604800)
+        self.assertEqual(constants.DOMAIN_GROUP_ID_MAX_LEN, 20)
+        self.assertEqual(constants.DOMAIN_GROUP_ID_REGEX, r"^[a-z0-9_]{1,20}$")
+        self.assertEqual(constants.DEFAULT_DOMAIN_GROUPS_DIR, "data/domain_groups")
+        self.assertEqual(
+            constants.DEFAULT_DOMAIN_GROUPS_STATUS_PATH,
+            "data/domain_groups/status.json",
+        )
+        self.assertEqual(constants.DEFAULT_DNS_UPSTREAM_SERVERS, ("1.1.1.1", "8.8.8.8"))
+        self.assertEqual(constants.DEFAULT_DNS_LISTEN_PORT, 5353)
+        self.assertEqual(constants.MIN_DNS_LISTEN_PORT, 1024)
+        self.assertEqual(constants.MAX_DNS_LISTEN_PORT, 65535)
+        self.assertEqual(constants.DNSMASQ_CONF_PATH, "/tmp/mynet-dnsmasq.conf")
+        self.assertEqual(constants.DNSMASQ_PID_PATH, "/tmp/mynet-dnsmasq.pid")
+        self.assertEqual(
+            constants.DOH_CANARY_DOMAINS,
+            ("use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"),
+        )
+
     def test_base_mynet_error_defaults_and_overrides(self) -> None:
         err = MyNetError("Внутренняя ошибка")
         self.assertEqual(str(err), "Внутренняя ошибка")
@@ -142,6 +166,9 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(cfg.healthcheck_ping_target, "1.1.1.1")
         self.assertEqual(cfg.webui_port, 8080)
         self.assertEqual(cfg.session_ttl, 86400)
+        self.assertEqual(cfg.dns_upstream_servers, ("1.1.1.1", "8.8.8.8"))
+        self.assertEqual(cfg.dns_listen_port, 5353)
+        self.assertEqual(cfg.dns_dynamic_default_ttl, 86400)
 
         self.assertEqual(
             cfg.to_env_dict(),
@@ -153,6 +180,9 @@ class EnvConfigTests(unittest.TestCase):
                 "HEALTHCHECK_PING_TARGET": "1.1.1.1",
                 "WEBUI_PORT": 8080,
                 "SESSION_TTL": 86400,
+                "DNS_UPSTREAM_SERVERS": "1.1.1.1,8.8.8.8",
+                "DNS_LISTEN_PORT": 5353,
+                "DNS_DYNAMIC_DEFAULT_TTL": 86400,
             },
         )
 
@@ -171,6 +201,9 @@ class EnvConfigTests(unittest.TestCase):
             "HEALTHCHECK_PING_TARGET": "   ",
             "WEBUI_PORT": "",
             "SESSION_TTL": "  ",
+            "DNS_UPSTREAM_SERVERS": "   ",
+            "DNS_LISTEN_PORT": "",
+            "DNS_DYNAMIC_DEFAULT_TTL": "\t",
         }
         cfg = load_env_config(env, strict=True)
         self.assertEqual(cfg, EnvConfig())
@@ -184,6 +217,9 @@ class EnvConfigTests(unittest.TestCase):
             "HEALTHCHECK_PING_TARGET": " 8.8.4.4 ",
             "WEBUI_PORT": "65535",
             "SESSION_TTL": "60",
+            "DNS_UPSTREAM_SERVERS": " 9.9.9.9, 1.0.0.1  9.9.9.9 ",
+            "DNS_LISTEN_PORT": "1024",
+            "DNS_DYNAMIC_DEFAULT_TTL": "604800",
         }
         cfg = load_env_config(env, strict=True)
         self.assertEqual(cfg.ipset_update_interval, 60)
@@ -193,6 +229,10 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(cfg.healthcheck_ping_target, "8.8.4.4")
         self.assertEqual(cfg.webui_port, 65535)
         self.assertEqual(cfg.session_ttl, 60)
+        self.assertEqual(cfg.dns_upstream_servers, ("9.9.9.9", "1.0.0.1"))
+        self.assertEqual(cfg.dns_listen_port, 1024)
+        self.assertEqual(cfg.dns_dynamic_default_ttl, 604800)
+        self.assertEqual(cfg.to_env_dict()["DNS_UPSTREAM_SERVERS"], "9.9.9.9,1.0.0.1")
 
     def test_reads_os_environ_when_none(self) -> None:
         with patch.dict(
@@ -214,12 +254,15 @@ class EnvConfigTests(unittest.TestCase):
             "HEALTHCHECK_PING_TARGET": "2606:4700:4700::1111",
             "WEBUI_PORT": "70000",
             "SESSION_TTL": "10",
+            "DNS_UPSTREAM_SERVERS": "1.1.1.1,2606:4700:4700::1111",
+            "DNS_LISTEN_PORT": "53",
+            "DNS_DYNAMIC_DEFAULT_TTL": "30",
         }
         with self.assertLogs("mynet.env", level="WARNING") as captured:
             cfg = load_env_config(invalid_env, strict=False)
 
         self.assertEqual(cfg, EnvConfig())
-        self.assertEqual(len(captured.output), 7)
+        self.assertEqual(len(captured.output), 10)
         combined_logs = "\n".join(captured.output)
         for var_name in invalid_env:
             self.assertIn(var_name, combined_logs)
@@ -244,6 +287,17 @@ class EnvConfigTests(unittest.TestCase):
             ("WEBUI_PORT", "-80"),
             ("SESSION_TTL", "59"),
             ("SESSION_TTL", "abc"),
+            ("DNS_UPSTREAM_SERVERS", ",,,"),
+            ("DNS_UPSTREAM_SERVERS", "1.1.1.1,not-an-ip"),
+            ("DNS_UPSTREAM_SERVERS", "2606:4700:4700::1111"),
+            ("DNS_UPSTREAM_SERVERS", "1.1.1.1/32"),
+            ("DNS_LISTEN_PORT", "53"),
+            ("DNS_LISTEN_PORT", "1023"),
+            ("DNS_LISTEN_PORT", "65536"),
+            ("DNS_LISTEN_PORT", "abc"),
+            ("DNS_DYNAMIC_DEFAULT_TTL", "59"),
+            ("DNS_DYNAMIC_DEFAULT_TTL", "604801"),
+            ("DNS_DYNAMIC_DEFAULT_TTL", "bad"),
         ]
         for var_name, bad_value in invalid_cases:
             with self.subTest(var_name=var_name, bad_value=bad_value):

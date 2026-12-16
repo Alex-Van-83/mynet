@@ -17,6 +17,7 @@ from unittest import mock
 
 from mynet.apply_engine import ApplyResult
 from mynet.constants import MyNetError
+from mynet.domain_groups import DomainGroupRuntimeStatus
 from mynet.env import EnvConfig
 from mynet.ipset_manager import IPSetRuntimeStatus
 from mynet.net_rules import TrafficCounter
@@ -418,6 +419,77 @@ class TestIPSetUpdater(unittest.TestCase):
 
         self.assertFalse(updater.is_running)
         self.assertGreaterEqual(call_count, 2)
+
+    def test_run_once_updates_domain_groups_skips_dynamic_ipsets_and_reloads_dns(self) -> None:
+        dg_manual = self.store.create_domain_group(
+            {
+                "id": "dg_manual",
+                "name": "Manual Only DG",
+                "urls": [],
+                "manual_domains": ["manual.example"],
+            }
+        )
+        dg_url = self.store.create_domain_group(
+            {
+                "id": "dg_url",
+                "name": "URL DG",
+                "urls": ["https://example.invalid/domains.txt"],
+                "manual_domains": [],
+            }
+        )
+        self.store.create_ipset(
+            name="Dynamic Set",
+            ipset_id="dyn_set",
+            mode="dynamic",
+            domain_group_ids=[dg_manual["id"], dg_url["id"]],
+            dynamic_ttl=3600,
+        )
+
+        docker = mock.MagicMock()
+        ipset_manager = mock.MagicMock()
+        dg_manager = mock.MagicMock()
+        dg_manager.sync_group.return_value = DomainGroupRuntimeStatus(
+            group_id=dg_url["id"],
+            domain_count=3,
+        )
+        dg_manager.get_all_domains_map.return_value = {
+            "dg_manual": ["manual.example"],
+            "dg_url": ["a.example", "b.example", "c.example"],
+        }
+        dns_manager = mock.MagicMock()
+
+        updater = IPSetUpdater(
+            self.store,
+            ipset_manager,
+            docker,
+            domain_group_manager=dg_manager,
+            dns_manager=dns_manager,
+        )
+
+        # 1. With dns.enabled=False: dynamic ipset skipped, URL domain group synced, dnsmasq NOT reloaded
+        res = updater.run_once()
+        self.assertEqual(res, {})
+        ipset_manager.sync_ipset.assert_not_called()
+        dg_manager.sync_group.assert_called_once()
+        self.assertEqual(dg_manager.sync_group.call_args.args[0]["id"], "dg_url")
+        self.assertTrue(dg_manager.sync_group.call_args.kwargs.get("fetch_urls"))
+        dns_manager.apply_dns.assert_not_called()
+
+        # 2. With dns.enabled=True: URL domain group synced and dnsmasq softly restarted
+        dg_manager.sync_group.reset_mock()
+        self.store.update_dns({"enabled": True})
+        updater.run_once()
+        ipset_manager.sync_ipset.assert_not_called()
+        dg_manager.sync_group.assert_called_once()
+        dns_manager.apply_dns.assert_called_once()
+        self.assertEqual(dns_manager.apply_dns.call_args.args[0], "amnezia-awg2")
+        self.assertEqual(
+            dns_manager.apply_dns.call_args.args[2],
+            {
+                "dg_manual": ["manual.example"],
+                "dg_url": ["a.example", "b.example", "c.example"],
+            },
+        )
 
 
 class TestDockerEventsWatcher(unittest.TestCase):

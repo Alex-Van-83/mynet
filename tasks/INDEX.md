@@ -1,15 +1,32 @@
 # Реестр спринтов и задач
 
-Текущий спринт: `7`
+Текущий спринт: `8`
+
+## Спринт 8: Динамические IP-списки по доменным группам (`dnsmasq` + `ipset`)
+Статус спринта: `in_progress`
+Краткая цель: Реализовать архитектурное решение `v1.1 / ADR-001` из `docs/specification.md`: сущность `domain_groups` (ручные домены + URL с нормализацией), режимы `mode: "static" | "dynamic"` (`dynamic_ttl`, `flush`, живой счётчик из ядра) для `ipsets`, изолированный `dnsmasq` и прозрачный `REDIRECT :53` с глобальным тумблером `dns.enabled` (по умолчанию `false`), REST API, вкладку «Доменные группы» и настройки DNS в Web-UI, покрыть unit-тестами и развернуть на `Server1`.
+
+| ID      | Файл                  | Краткое описание                                                                                                       | Изменяемые файлы (Scope)                                                                                                      | Depends on                | Статус        |
+| :------ | :-------------------- | :--------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :------------------------ | :------------ |
+| `8_1_1` | `tasks/task-8_1_1.md` | Константы, `env`, валидация (`domain_groups`, `dns`, `ipsets.mode`) и `SettingsStore` + unit-тесты                    | `mynet/constants.py`, `mynet/env.py`, `mynet/validation.py`, `mynet/store.py`, `tests/test_env.py`, `tests/test_validation.py`, `tests/test_store.py` | нет                       | `done`        |
+| `8_2_1` | `tasks/task-8_2_1.md` | Строго `read-only` проверка окружения для `dnsmasq` и `ipset timeout` в `amnezia-awg2` на `Server1`                   | `tasks/task-8_2_1.md` (`Server1` read-only)                                                                                   | нет                       | `done`        |
+| `8_3_1` | `tasks/task-8_3_1.md` | `DomainGroupManager`, `DnsManager` (`dnsmasq`) и `ensure_dnsmasq_installed` в `AmneziaDockerClient` + unit-тесты       | `mynet/docker_amnezia.py`, `mynet/domain_groups.py`, `mynet/dns_manager.py`, `tests/test_docker_amnezia.py`, `tests/test_domain_groups.py`, `tests/test_dns_manager.py` | `8_1_1`                   | `done`        |
+| `8_4_1` | `tasks/task-8_4_1.md` | Поддержка `mode: "dynamic"` (`timeout`, `flush`, живой счётчик из ядра) в `IPSetManager` и `REDIRECT :53` в `net_rules` | `mynet/ipset_manager.py`, `mynet/net_rules.py`, `tests/test_ipset_manager.py`, `tests/test_net_rules.py`                      | `8_1_1`                   | `done`        |
+| `8_5_1` | `tasks/task-8_5_1.md` | Интеграция в `ApplyEngine`, `watchers.py` (`IPSetUpdater`), REST API (`api.py`) и `MyNetApp` (`app.py`) + unit-тесты   | `mynet/apply_engine.py`, `mynet/watchers.py`, `mynet/api.py`, `mynet/app.py`, `tests/test_apply_engine.py`, `tests/test_watchers.py`, `tests/test_api.py`, `tests/test_app.py` | `8_3_1`, `8_4_1`          | `done`        |
+| `8_6_1` | `tasks/task-8_6_1.md` | Web-UI ч.1: API-клиент (`/api/domain-groups*`, `/api/dns`, `flush`), навигация (`index.html`, `main.js`) и `domain_groups.js` | `webui/index.html`, `webui/js/api.js`, `webui/js/main.js`, `webui/js/views/domain_groups.js`                                  | нет                       | `done`        |
+| `8_7_1` | `tasks/task-8_7_1.md` | Web-UI ч.2: режимы Статический/Динамический и «Очистить IP» в `ipsets.js`, блок DNS с тумблером в `diagnostics.js`, тесты | `webui/js/views/ipsets.js`, `webui/js/views/diagnostics.js`, `tests/test_webui.py`                                            | `8_6_1`                   | `done`        |
+| `8_8_1` | `tasks/task-8_8_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (`setup-webui.sh --update`)  | Git / `Server1`                                                                                                               | `8_2_1`, `8_5_1`, `8_7_1` | `in_progress` |
+
+---
 
 ## Спринт 7: Диагностика `MYNET_STATS` с флагами `iptables -t mangle -L -n -v`
-Статус спринта: `in_progress`
+Статус спринта: `done`
 Краткая цель: Изменить команду диагностической секции `iptables_mangle_stats` (вкладка `MYNET_STATS` в Web-UI) на `iptables -w 5 -t mangle -L -n -v` для отображения счётчиков всех цепочек таблицы `mangle`, обновить unit-тесты и развернуть изменения на `Server1`.
 
-| ID      | Файл                  | Краткое описание                                                                                         | Изменяемые файлы (Scope)                                             | Depends on | Статус        |
-| :------ | :-------------------- | :------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------- | :--------- | :------------ |
-| `7_1_1` | `tasks/task-7_1_1.md` | Заменить команду секции `iptables_mangle_stats` на `iptables -w 5 -t mangle -L -n -v` и обновить тесты   | `mynet/apply_engine.py`, `tests/test_apply_engine.py`, `tests/test_api.py` | нет        | `done`        |
-| `7_2_1` | `tasks/task-7_2_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1`                | Git / `Server1`                                                      | `7_1_1`    | `in_progress` |
+| ID      | Файл                  | Краткое описание                                                                                         | Изменяемые файлы (Scope)                                             | Depends on | Статус |
+| :------ | :-------------------- | :------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------- | :--------- | :----- |
+| `7_1_1` | `tasks/task-7_1_1.md` | Заменить команду секции `iptables_mangle_stats` на `iptables -w 5 -t mangle -L -n -v` и обновить тесты   | `mynet/apply_engine.py`, `tests/test_apply_engine.py`, `tests/test_api.py` | нет        | `done` |
+| `7_2_1` | `tasks/task-7_2_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1`                | Git / `Server1`                                                      | `7_1_1`    | `done` |
 
 ---
 

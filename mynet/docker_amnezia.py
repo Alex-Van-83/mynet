@@ -613,6 +613,41 @@ class AmneziaDockerClient:
         )
         return True
 
+    def ensure_dnsmasq_installed(self, container_name: str) -> bool:
+        """Ensure `dnsmasq` is installed inside `container_name`, installing via `apk` if missing."""
+        probe = self.exec_in_container(
+            container_name,
+            ["sh", "-c", "command -v dnsmasq >/dev/null 2>&1"],
+            check=False,
+        )
+        if probe.returncode == 0:
+            return False
+
+        install_res = self.exec_in_container(
+            container_name,
+            ["apk", "add", "--no-cache", "dnsmasq"],
+            timeout=60.0,
+            check=False,
+        )
+        if install_res.returncode != 0:
+            stderr_msg = install_res.stderr.strip() or install_res.stdout.strip()
+            detail_suffix = (
+                f": {stderr_msg}"
+                if stderr_msg
+                else f" (код {install_res.returncode})"
+            )
+            raise MyNetError(
+                f"Не удалось установить dnsmasq в контейнере {container_name}{detail_suffix}",
+                code="DNSMASQ_INSTALL_FAILED",
+                http_status=500,
+                details={
+                    "container": container_name,
+                    "returncode": install_res.returncode,
+                    "stderr": install_res.stderr.strip(),
+                },
+            )
+        return True
+
     def get_default_gateway(self, container: str) -> tuple[str, str] | None:
         """Return `(gateway_ip, dev)` for the container's default IPv4 route, if available."""
         res = self.exec_in_container(

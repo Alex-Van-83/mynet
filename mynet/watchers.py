@@ -11,8 +11,10 @@ import time
 from typing import Any
 
 from mynet.apply_engine import ApplyEngine, ApplyResult
-from mynet.constants import AMNEZIA_CONTAINER_PREFIX, MyNetError
+from mynet.constants import AMNEZIA_CONTAINER_PREFIX, DEFAULT_IPSET_MODE, MyNetError
+from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient
+from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.ipset_manager import IPSetManager, IPSetRuntimeStatus
 from mynet.net_rules import TrafficCounter
@@ -121,6 +123,8 @@ class IPSetUpdater:
         ipset_manager: IPSetManager,
         docker: AmneziaDockerClient,
         *,
+        domain_group_manager: DomainGroupManager | None = None,
+        dns_manager: DnsManager | None = None,
         env: EnvConfig | None = None,
         interval_seconds: float | None = None,
         on_error: Callable[[str, Exception], None] | None = None,
@@ -137,6 +141,8 @@ class IPSetUpdater:
         self._store: SettingsStore = store
         self._ipset_manager: IPSetManager = ipset_manager
         self._docker: AmneziaDockerClient = docker
+        self._domain_group_manager: DomainGroupManager | None = domain_group_manager
+        self._dns_manager: DnsManager | None = dns_manager
         self._env: EnvConfig = resolved_env
         self._interval_seconds: float = float(raw_interval)
         self._on_error: Callable[[str, Exception], None] | None = on_error
@@ -179,47 +185,124 @@ class IPSetUpdater:
         *,
         container_name: str | None = None,
     ) -> dict[str, IPSetRuntimeStatus]:
-        """Refresh all configured URL-backed ipsets without holding ``store.lock`` during HTTP fetches."""
+        """Refresh URL-backed static ipsets and domain groups without holding ``store.lock`` during HTTP fetches."""
         snapshot = self._store.get_snapshot()
         raw_ipsets = snapshot.get("ipsets") or ()
         url_ipsets = [
             item
             for item in raw_ipsets
-            if isinstance(item, Mapping) and _has_non_empty_urls(item)
+            if isinstance(item, Mapping)
+            and str(item.get("mode") or DEFAULT_IPSET_MODE).strip().lower() != "dynamic"
+            and _has_non_empty_urls(item)
         ]
 
-        if not url_ipsets:
+        raw_domain_groups = snapshot.get("domain_groups") or ()
+        url_domain_groups = (
+            [
+                item
+                for item in raw_domain_groups
+                if isinstance(item, Mapping) and _has_non_empty_urls(item)
+            ]
+            if self._domain_group_manager is not None
+            else []
+        )
+
+        if not url_ipsets and not url_domain_groups:
             with self._state_lock:
                 self._last_run_at = time.time()
             return {}
 
-        target_container = self._resolve_target_container(snapshot, container_name=container_name)
+        target_container: str | None = None
         results: dict[str, IPSetRuntimeStatus] = {}
 
-        for ipset_cfg in url_ipsets:
-            raw_id = ipset_cfg.get("id")
-            ipset_id = str(raw_id).strip() if isinstance(raw_id, str) else ""
+        if url_ipsets:
+            target_container = self._resolve_target_container(
+                snapshot,
+                container_name=container_name,
+            )
+            for ipset_cfg in url_ipsets:
+                raw_id = ipset_cfg.get("id")
+                ipset_id = str(raw_id).strip() if isinstance(raw_id, str) else ""
+                try:
+                    status = self._ipset_manager.sync_ipset(
+                        target_container,
+                        ipset_cfg,
+                        fetch_urls=True,
+                        ensure_binary=True,
+                    )
+                    results[status.ipset_id] = status
+                except Exception as exc:
+                    logger.warning(
+                        "Ошибка фонового обновления ipset '%s': %s",
+                        ipset_id or "<unknown>",
+                        exc,
+                    )
+                    if self._on_error is not None:
+                        try:
+                            self._on_error(ipset_id, exc)
+                        except Exception as cb_exc:
+                            logger.warning(
+                                "Ошибка в обработчике on_error для ipset '%s': %s",
+                                ipset_id or "<unknown>",
+                                cb_exc,
+                            )
+
+        updated_domain_groups = False
+        if self._domain_group_manager is not None and url_domain_groups:
+            for group_cfg in url_domain_groups:
+                raw_gid = group_cfg.get("id")
+                group_id = str(raw_gid).strip() if isinstance(raw_gid, str) else ""
+                try:
+                    self._domain_group_manager.sync_group(
+                        group_cfg,
+                        fetch_urls=True,
+                    )
+                    updated_domain_groups = True
+                except Exception as exc:
+                    logger.warning(
+                        "Ошибка фонового обновления доменной группы '%s': %s",
+                        group_id or "<unknown>",
+                        exc,
+                    )
+                    if self._on_error is not None:
+                        try:
+                            self._on_error(group_id, exc)
+                        except Exception as cb_exc:
+                            logger.warning(
+                                "Ошибка в обработчике on_error для доменной группы '%s': %s",
+                                group_id or "<unknown>",
+                                cb_exc,
+                            )
+
+        dns_cfg = snapshot.get("dns")
+        dns_enabled = isinstance(dns_cfg, Mapping) and dns_cfg.get("enabled") is True
+        if (
+            updated_domain_groups
+            and self._domain_group_manager is not None
+            and self._dns_manager is not None
+            and dns_enabled
+        ):
             try:
-                status = self._ipset_manager.sync_ipset(
-                    target_container,
-                    ipset_cfg,
-                    fetch_urls=True,
-                    ensure_binary=True,
+                if target_container is None:
+                    target_container = self._resolve_target_container(
+                        snapshot,
+                        container_name=container_name,
+                    )
+                domains_map = self._domain_group_manager.get_all_domains_map(
+                    raw_domain_groups
                 )
-                results[status.ipset_id] = status
+                self._dns_manager.apply_dns(target_container, snapshot, domains_map)
             except Exception as exc:
                 logger.warning(
-                    "Ошибка фонового обновления ipset '%s': %s",
-                    ipset_id or "<unknown>",
+                    "Ошибка мягкого перезапуска dnsmasq после обновления доменных групп: %s",
                     exc,
                 )
                 if self._on_error is not None:
                     try:
-                        self._on_error(ipset_id, exc)
+                        self._on_error("dns", exc)
                     except Exception as cb_exc:
                         logger.warning(
-                            "Ошибка в обработчике on_error для ipset '%s': %s",
-                            ipset_id or "<unknown>",
+                            "Ошибка в обработчике on_error для dns: %s",
                             cb_exc,
                         )
 

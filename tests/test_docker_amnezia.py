@@ -922,6 +922,85 @@ class TestStdinIpsetGatewayAndConstants(unittest.TestCase):
             (("docker", "exec", "amnezia-awg2", "apk", "add", "--no-cache", "ipset"), 60.0),
         )
 
+    def test_ensure_dnsmasq_installed_when_already_present(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v dnsmasq >/dev/null 2>&1",
+                ): CommandResult(returncode=0, stdout="", stderr="")
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_dnsmasq_installed("amnezia-awg2")
+        self.assertFalse(installed_now)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertNotIn("apk", [part for call in runner.calls for part in call[0]])
+
+    def test_ensure_dnsmasq_installed_installs_via_apk_when_missing(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v dnsmasq >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "dnsmasq",
+                ): CommandResult(returncode=0, stdout="OK: 16 MiB in 21 packages\n", stderr=""),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_dnsmasq_installed("amnezia-awg2")
+        self.assertTrue(installed_now)
+        self.assertEqual(
+            runner.calls[1],
+            (("docker", "exec", "amnezia-awg2", "apk", "add", "--no-cache", "dnsmasq"), 60.0),
+        )
+
+    def test_ensure_dnsmasq_installed_raises_mynet_error_on_apk_failure(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v dnsmasq >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "dnsmasq",
+                ): CommandResult(returncode=1, stdout="", stderr="ERROR: unsatisfiable constraints\n"),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        with self.assertRaises(MyNetError) as ctx:
+            client.ensure_dnsmasq_installed("amnezia-awg2")
+        self.assertEqual(ctx.exception.code, "DNSMASQ_INSTALL_FAILED")
+        self.assertEqual(ctx.exception.http_status, 500)
+        self.assertEqual(ctx.exception.details["container"], "amnezia-awg2")
+        self.assertEqual(ctx.exception.details["returncode"], 1)
+
     def test_parse_default_route_variants_and_filtering(self) -> None:
         self.assertEqual(
             parse_default_route("default via 172.29.172.1 dev eth0\n"),

@@ -19,13 +19,23 @@ from mynet.constants import (
     AWG2_INT_PARAM_KEYS,
     AWG_HEADER_PARAM_KEYS,
     DEFAULT_AMNEZIA_SUBNET,
+    DEFAULT_DNS_LISTEN_PORT,
+    DEFAULT_DNS_UPSTREAM_SERVERS,
+    DEFAULT_DYNAMIC_IPSET_TTL,
+    DEFAULT_IPSET_MODE,
+    DOMAIN_GROUP_ID_REGEX,
     FORCED_PERSISTENT_KEEPALIVE,
     IPSET_ID_REGEX,
     IPSET_MAXELEM_FACTOR,
     IPSET_MAXNAMELEN,
     IPSET_MIN_MAXELEM,
+    IPSET_MODES,
     IPSET_PREFIX,
     IPSET_TMP_PREFIX,
+    MAX_DNS_LISTEN_PORT,
+    MAX_DYNAMIC_IPSET_TTL,
+    MIN_DNS_LISTEN_PORT,
+    MIN_DYNAMIC_IPSET_TTL,
     PROTOCOLS,
     ROUTE_ACTIONS,
     SUGGESTED_ALT_SUBNET,
@@ -34,12 +44,18 @@ from mynet.constants import (
 )
 
 __all__ = [
+    "check_domain_group_not_in_use",
     "check_interface_not_in_use",
     "check_ipset_not_in_use",
     "check_table_not_in_use",
     "compute_ipset_maxelem",
+    "normalize_domain_entry",
     "normalize_ipv4_entry",
+    "parse_domain_entries",
     "parse_ipset_entries",
+    "validate_dns_payload",
+    "validate_domain_group_id",
+    "validate_domain_group_payload",
     "validate_interface_payload",
     "validate_ipset_id",
     "validate_ipset_payload",
@@ -48,8 +64,13 @@ __all__ = [
 ]
 
 _IPSET_ID_PATTERN: re.Pattern[str] = re.compile(IPSET_ID_REGEX, re.ASCII)
+_DOMAIN_GROUP_ID_PATTERN: re.Pattern[str] = re.compile(DOMAIN_GROUP_ID_REGEX, re.ASCII)
 _HOSTNAME_LABEL_PATTERN: re.Pattern[str] = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
+    re.ASCII,
+)
+_DOMAIN_LABEL_PATTERN: re.Pattern[str] = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
     re.ASCII,
 )
 _UINT32_MAX: int = 0xFFFFFFFF
@@ -171,6 +192,113 @@ def compute_ipset_maxelem(entry_count: int) -> int:
     if isinstance(entry_count, bool) or not isinstance(entry_count, int) or entry_count < 0:
         raise ValueError(f"entry_count must be a non-negative integer, got {entry_count!r}")
     return max(IPSET_MIN_MAXELEM, math.ceil(entry_count * IPSET_MAXELEM_FACTOR))
+
+
+def normalize_domain_entry(entry: str) -> str:
+    """Validate and normalize a single domain name entry.
+
+    Strips inline ``#`` comments and surrounding whitespace, normalizes popular
+    list formats (``domain:``, ``full:`` prefixes case-insensitively, leading
+    ``*.`` and ``.``, trailing ``.``), and lowercases the result.
+
+    Raises ``ValueError`` on empty input, ``regexp:``/``keyword:``/``include:``,
+    strings containing ``:``, ``/``, or whitespace, IPv4/IPv6 addresses,
+    single-label names, length > 253, invalid DNS labels, or purely numeric TLD.
+    """
+    if not isinstance(entry, str):
+        raise ValueError(f"Expected string domain entry, got {type(entry).__name__}")
+
+    cleaned = entry.split("#", 1)[0].strip()
+    if not cleaned:
+        raise ValueError("Empty domain entry")
+
+    cleaned = cleaned.lower()
+
+    if cleaned.startswith(("regexp:", "keyword:", "include:")):
+        raise ValueError(f"Unsupported domain rule prefix: {entry!r}")
+
+    if cleaned.startswith("domain:"):
+        cleaned = cleaned[len("domain:") :].strip()
+    elif cleaned.startswith("full:"):
+        cleaned = cleaned[len("full:") :].strip()
+
+    if cleaned.startswith("*."):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip(".")
+    if cleaned.endswith("."):
+        cleaned = cleaned[:-1]
+
+    if not cleaned:
+        raise ValueError(f"Empty domain after normalization: {entry!r}")
+
+    if ":" in cleaned or "/" in cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Invalid characters in domain entry: {entry!r}")
+
+    try:
+        ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"IP address is not a valid domain entry: {entry!r}")
+
+    if len(cleaned) > 253 or "." not in cleaned:
+        raise ValueError(f"Invalid domain length or missing dot: {entry!r}")
+
+    labels = cleaned.split(".")
+    if any(not _DOMAIN_LABEL_PATTERN.fullmatch(label) for label in labels):
+        raise ValueError(f"Invalid DNS label in domain entry: {entry!r}")
+
+    if labels[-1].isdigit():
+        raise ValueError(f"Numeric TLD is not allowed in domain entry: {entry!r}")
+
+    return cleaned
+
+
+def parse_domain_entries(
+    lines: Iterable[str],
+    *,
+    strict_syntax: bool = True,
+) -> list[str]:
+    """Parse, normalize, and deduplicate domain name lines.
+
+    Strips inline ``#`` comments and surrounding whitespace, skips blank lines.
+    When ``strict_syntax=True``, invalid entries raise ``BadRequestError`` with
+    ``code="INVALID_DOMAIN_ENTRY"``; when ``strict_syntax=False``, invalid lines
+    are skipped. Order of first appearance is preserved.
+    """
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for raw_line in lines:
+        if not isinstance(raw_line, str):
+            if strict_syntax:
+                raise BadRequestError(
+                    f"Некорректная запись домена: {raw_line!r}",
+                    code="INVALID_DOMAIN_ENTRY",
+                    details={"entry": raw_line},
+                )
+            continue
+
+        body = raw_line.split("#", 1)[0].strip()
+        if not body:
+            continue
+
+        try:
+            normalized = normalize_domain_entry(body)
+        except ValueError as exc:
+            if strict_syntax:
+                raise BadRequestError(
+                    f"Некорректное доменное имя: {raw_line!r}",
+                    code="INVALID_DOMAIN_ENTRY",
+                    details={"entry": raw_line},
+                ) from exc
+            continue
+
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+
+    return result
 
 
 def _require_non_empty_str(value: Any, field_label: str, field_name: str) -> str:
@@ -761,11 +889,16 @@ def validate_ipset_id(ipset_id: str) -> str:
     return ipset_id
 
 
-def _validate_ipset_urls(urls: Any) -> list[str]:
+def _validate_http_urls(
+    urls: Any,
+    *,
+    code: str = "INVALID_IPSET_URL",
+    label: str = "URL списка IP",
+) -> list[str]:
     if not isinstance(urls, Sequence) or isinstance(urls, (str, bytes, bytearray)):
         raise BadRequestError(
             "Поле «urls» должно быть списком URL-строк",
-            code="INVALID_IPSET_URL",
+            code=code,
             details={"field": "urls"},
         )
 
@@ -774,8 +907,8 @@ def _validate_ipset_urls(urls: Any) -> list[str]:
     for raw_url in urls:
         if not isinstance(raw_url, str):
             raise BadRequestError(
-                f"Некорректный URL списка IP: {raw_url!r}",
-                code="INVALID_IPSET_URL",
+                f"Некорректный {label}: {raw_url!r}",
+                code=code,
                 details={"url": raw_url},
             )
         cleaned = raw_url.strip()
@@ -784,8 +917,8 @@ def _validate_ipset_urls(urls: Any) -> list[str]:
 
         if any(ch.isspace() for ch in cleaned):
             raise BadRequestError(
-                f"URL списка IP не должен содержать пробельных символов: {raw_url!r}",
-                code="INVALID_IPSET_URL",
+                f"{label} не должен содержать пробельных символов: {raw_url!r}",
+                code=code,
                 details={"url": raw_url},
             )
 
@@ -794,15 +927,15 @@ def _validate_ipset_urls(urls: Any) -> list[str]:
             _ = parts.port
         except ValueError as exc:
             raise BadRequestError(
-                f"Некорректный URL списка IP: {raw_url!r}",
-                code="INVALID_IPSET_URL",
+                f"Некорректный {label}: {raw_url!r}",
+                code=code,
                 details={"url": raw_url},
             ) from exc
 
         if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not parts.hostname:
             raise BadRequestError(
-                f"URL списка IP должен использовать схему http/https и содержать хост: {raw_url!r}",
-                code="INVALID_IPSET_URL",
+                f"{label} должен использовать схему http/https и содержать хост: {raw_url!r}",
+                code=code,
                 details={"url": raw_url},
             )
 
@@ -813,33 +946,290 @@ def _validate_ipset_urls(urls: Any) -> list[str]:
     return normalized
 
 
-def validate_ipset_payload(
-    name: str,
-    urls: Sequence[str],
-    manual_entries: Sequence[str],
-    *,
-    ipset_id: str | None = None,
-) -> dict[str, Any]:
-    """Validate and normalize an IP list (``ipset``) payload."""
-    validated_id = validate_ipset_id(ipset_id) if ipset_id is not None else None
-    normalized_name = _require_non_empty_str(name, "Название IP-списка", "name")
-    normalized_urls = _validate_ipset_urls(urls)
+def _validate_ipset_urls(urls: Any) -> list[str]:
+    return _validate_http_urls(urls, code="INVALID_IPSET_URL", label="URL списка IP")
 
-    manual_seq = _require_string_sequence(manual_entries, "manual_entries")
-    normalized_entries = parse_ipset_entries(manual_seq, strict_syntax=True)
 
-    if not normalized_urls and not normalized_entries:
+def validate_domain_group_id(dg_id: Any) -> str:
+    """Validate domain group identifier format (``[a-z0-9_]{1,20}``)."""
+    if not isinstance(dg_id, str) or not _DOMAIN_GROUP_ID_PATTERN.fullmatch(dg_id):
         raise BadRequestError(
-            "IP-список должен содержать хотя бы один URL или хотя бы одну валидную запись IPv4/CIDR",
-            code="EMPTY_IPSET_SOURCES",
-            details={"urls_count": 0, "manual_entries_count": 0},
+            f"Некорректный идентификатор доменной группы: {dg_id!r} "
+            f"(допустим формат {DOMAIN_GROUP_ID_REGEX})",
+            code="INVALID_DOMAIN_GROUP_ID",
+            details={"domain_group_id": dg_id},
+        )
+    return dg_id
+
+
+def validate_domain_group_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a domain group (``domain_group``) payload."""
+    if not isinstance(payload, Mapping):
+        raise BadRequestError(
+            "Тело запроса доменной группы должно быть JSON-объектом",
+            details={"field": "payload"},
         )
 
-    payload: dict[str, Any] = {
+    raw_id = payload.get("id")
+    validated_id = validate_domain_group_id(raw_id) if raw_id is not None else None
+    normalized_name = _require_non_empty_str(
+        payload.get("name"),
+        "Название доменной группы",
+        "name",
+    )
+
+    raw_urls = payload.get("urls", ())
+    if raw_urls is None:
+        raw_urls = ()
+    normalized_urls = _validate_http_urls(
+        raw_urls,
+        code="INVALID_DOMAIN_GROUP_URL",
+        label="URL списка доменов",
+    )
+
+    raw_manual = payload.get("manual_domains", ())
+    if raw_manual is None:
+        raw_manual = ()
+    manual_seq = _require_string_sequence(raw_manual, "manual_domains")
+    normalized_domains = parse_domain_entries(manual_seq, strict_syntax=True)
+
+    if not normalized_urls and not normalized_domains:
+        raise BadRequestError(
+            "Доменная группа должна содержать хотя бы один URL или хотя бы один валидный домен",
+            code="EMPTY_DOMAIN_GROUP_SOURCES",
+            details={"urls_count": 0, "manual_domains_count": 0},
+        )
+
+    result: dict[str, Any] = {
         "name": normalized_name,
         "urls": normalized_urls,
-        "manual_entries": normalized_entries,
+        "manual_domains": normalized_domains,
     }
+    if validated_id is not None:
+        result = {"id": validated_id, **result}
+    return result
+
+
+def validate_dns_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize DNS interception settings (``dns``)."""
+    if not isinstance(payload, Mapping):
+        raise BadRequestError(
+            "Настройки DNS должны быть JSON-объектом",
+            details={"field": "dns"},
+        )
+
+    raw_enabled = payload.get("enabled", False)
+    if raw_enabled is None:
+        raw_enabled = False
+    enabled = _require_bool(raw_enabled, "enabled")
+
+    if "upstream_servers" not in payload:
+        upstream_servers = list(DEFAULT_DNS_UPSTREAM_SERVERS)
+    else:
+        raw_upstreams = _require_string_sequence(
+            payload["upstream_servers"],
+            "upstream_servers",
+        )
+        upstream_servers = []
+        seen: set[str] = set()
+        for raw_srv in raw_upstreams:
+            if not isinstance(raw_srv, str) or not raw_srv.strip():
+                raise BadRequestError(
+                    f"Некорректный IPv4-адрес upstream DNS: {raw_srv!r}",
+                    code="INVALID_DNS_UPSTREAM",
+                    details={"field": "upstream_servers", "value": raw_srv},
+                )
+            cleaned = raw_srv.strip()
+            try:
+                normalized_ip = str(ipaddress.IPv4Address(cleaned))
+            except ValueError as exc:
+                raise BadRequestError(
+                    f"Upstream DNS должен быть одиночным IPv4-адресом без маски: {raw_srv!r}",
+                    code="INVALID_DNS_UPSTREAM",
+                    details={"field": "upstream_servers", "value": raw_srv},
+                ) from exc
+            if normalized_ip not in seen:
+                seen.add(normalized_ip)
+                upstream_servers.append(normalized_ip)
+        if not upstream_servers:
+            raise BadRequestError(
+                "Список «upstream_servers» не может быть пустым",
+                code="INVALID_DNS_UPSTREAM",
+                details={"field": "upstream_servers"},
+            )
+
+    raw_port = payload.get("listen_port", DEFAULT_DNS_LISTEN_PORT)
+    if raw_port is None:
+        raw_port = DEFAULT_DNS_LISTEN_PORT
+    listen_port = _require_int_in_range(
+        raw_port,
+        "listen_port",
+        min_value=MIN_DNS_LISTEN_PORT,
+        max_value=MAX_DNS_LISTEN_PORT,
+    )
+
+    raw_block = payload.get("block_doh_canaries", True)
+    if raw_block is None:
+        raw_block = True
+    block_doh_canaries = _require_bool(raw_block, "block_doh_canaries")
+
+    return {
+        "enabled": enabled,
+        "upstream_servers": upstream_servers,
+        "listen_port": listen_port,
+        "block_doh_canaries": block_doh_canaries,
+    }
+
+
+def _has_non_empty_entries(raw_seq: Any, field_name: str) -> bool:
+    seq = _require_string_sequence(raw_seq, field_name)
+    for item in seq:
+        if not isinstance(item, str):
+            return True
+        if item.strip():
+            return True
+    return False
+
+
+def validate_ipset_payload(
+    name_or_payload: str | Mapping[str, Any],
+    urls: Sequence[str] | None = None,
+    manual_entries: Sequence[str] | None = None,
+    *,
+    ipset_id: str | None = None,
+    mode: str | None = None,
+    domain_group_ids: Sequence[str] | None = None,
+    dynamic_ttl: int | None = None,
+    domain_groups: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize an IP list (``ipset``) payload.
+
+    Accepts either a mapping payload (``validate_ipset_payload(payload, *, domain_groups=...)``)
+    or legacy positional arguments (``validate_ipset_payload(name, urls, manual_entries, ...)``).
+    """
+    if isinstance(name_or_payload, Mapping):
+        raw_id = name_or_payload.get("id") if ipset_id is None else ipset_id
+        raw_name = name_or_payload.get("name")
+        raw_mode = name_or_payload.get("mode", DEFAULT_IPSET_MODE) if mode is None else mode
+        raw_urls = name_or_payload.get("urls", ()) if urls is None else urls
+        raw_manual = (
+            name_or_payload.get("manual_entries", ())
+            if manual_entries is None
+            else manual_entries
+        )
+        raw_dg_ids = (
+            name_or_payload.get("domain_group_ids", ())
+            if domain_group_ids is None
+            else domain_group_ids
+        )
+        raw_ttl = (
+            name_or_payload.get("dynamic_ttl", DEFAULT_DYNAMIC_IPSET_TTL)
+            if dynamic_ttl is None
+            else dynamic_ttl
+        )
+    else:
+        raw_id = ipset_id
+        raw_name = name_or_payload
+        raw_mode = DEFAULT_IPSET_MODE if mode is None else mode
+        raw_urls = () if urls is None else urls
+        raw_manual = () if manual_entries is None else manual_entries
+        raw_dg_ids = () if domain_group_ids is None else domain_group_ids
+        raw_ttl = DEFAULT_DYNAMIC_IPSET_TTL if dynamic_ttl is None else dynamic_ttl
+
+    validated_id = validate_ipset_id(raw_id) if raw_id is not None else None
+    normalized_name = _require_non_empty_str(raw_name, "Название IP-списка", "name")
+
+    if raw_mode is None:
+        normalized_mode = DEFAULT_IPSET_MODE
+    elif not isinstance(raw_mode, str) or raw_mode.strip() not in IPSET_MODES:
+        raise BadRequestError(
+            f"Неподдерживаемый режим IP-списка: {raw_mode!r} (ожидается 'static' или 'dynamic')",
+            code="INVALID_IPSET_MODE",
+            details={"field": "mode", "mode": raw_mode},
+        )
+    else:
+        normalized_mode = raw_mode.strip()
+
+    if raw_urls is None:
+        raw_urls = ()
+    if raw_manual is None:
+        raw_manual = ()
+    if raw_dg_ids is None:
+        raw_dg_ids = ()
+
+    if normalized_mode == "static":
+        if _has_non_empty_entries(raw_dg_ids, "domain_group_ids"):
+            raise BadRequestError(
+                "Для статического IP-списка (mode='static') поле «domain_group_ids» должно быть пустым",
+                code="UNEXPECTED_DOMAIN_GROUPS",
+                details={"field": "domain_group_ids"},
+            )
+
+        normalized_urls = _validate_ipset_urls(raw_urls)
+        manual_seq = _require_string_sequence(raw_manual, "manual_entries")
+        normalized_entries = parse_ipset_entries(manual_seq, strict_syntax=True)
+
+        if not normalized_urls and not normalized_entries:
+            raise BadRequestError(
+                "IP-список должен содержать хотя бы один URL или хотя бы одну валидную запись IPv4/CIDR",
+                code="EMPTY_IPSET_SOURCES",
+                details={"urls_count": 0, "manual_entries_count": 0},
+            )
+
+        payload: dict[str, Any] = {
+            "name": normalized_name,
+            "mode": "static",
+            "urls": normalized_urls,
+            "manual_entries": normalized_entries,
+            "domain_group_ids": [],
+            "dynamic_ttl": DEFAULT_DYNAMIC_IPSET_TTL,
+        }
+    else:
+        if _has_non_empty_entries(raw_urls, "urls") or _has_non_empty_entries(
+            raw_manual, "manual_entries"
+        ):
+            raise BadRequestError(
+                "Для динамического IP-списка (mode='dynamic') поля «urls» и «manual_entries» должны быть пустыми",
+                code="UNEXPECTED_STATIC_SOURCES",
+                details={"field": "mode"},
+            )
+
+        normalized_dg_ids = _validate_unique_id_list(
+            raw_dg_ids,
+            "domain_group_ids",
+            allow_empty=False,
+        )
+        if domain_groups is not None:
+            known_dgs = {
+                dg["id"]
+                for dg in domain_groups
+                if isinstance(dg, Mapping) and isinstance(dg.get("id"), str)
+            }
+            unknown_dgs = [gid for gid in normalized_dg_ids if gid not in known_dgs]
+            if unknown_dgs:
+                raise BadRequestError(
+                    f"Указаны несуществующие доменные группы: {', '.join(unknown_dgs)}",
+                    code="UNKNOWN_DOMAIN_GROUP",
+                    details={"unknown_ids": unknown_dgs},
+                )
+
+        effective_ttl = DEFAULT_DYNAMIC_IPSET_TTL if raw_ttl is None else raw_ttl
+        normalized_ttl = _require_int_in_range(
+            effective_ttl,
+            "dynamic_ttl",
+            min_value=MIN_DYNAMIC_IPSET_TTL,
+            max_value=MAX_DYNAMIC_IPSET_TTL,
+        )
+
+        payload = {
+            "name": normalized_name,
+            "mode": "dynamic",
+            "urls": [],
+            "manual_entries": [],
+            "domain_group_ids": normalized_dg_ids,
+            "dynamic_ttl": normalized_ttl,
+        }
+
     if validated_id is not None:
         payload = {"id": validated_id, **payload}
     return payload
@@ -1143,6 +1533,45 @@ def check_ipset_not_in_use(
         raise ConflictError(
             f"Невозможно удалить IP-список «{ipset_id}», так как он используется "
             f"в правилах маршрутизации: {', '.join(used_by_names)}",
+            code="ENTITY_IN_USE",
+            details={
+                "used_by": used_by,
+                "used_by_names": used_by_names,
+            },
+        )
+
+
+def check_domain_group_not_in_use(
+    dg_id: str,
+    ipsets: Sequence[Mapping[str, Any]],
+) -> None:
+    """Raise ``ConflictError`` (409) if ``dg_id`` is referenced by any ipset."""
+    used_by: list[str] = []
+    used_by_names: list[str] = []
+
+    for ipset in ipsets:
+        if not isinstance(ipset, Mapping):
+            continue
+        dg_ids = ipset.get("domain_group_ids", ())
+        if (
+            isinstance(dg_ids, Sequence)
+            and not isinstance(dg_ids, (str, bytes, bytearray))
+            and dg_id in dg_ids
+        ):
+            ipset_id = str(ipset.get("id", ""))
+            raw_name = ipset.get("name")
+            ipset_name = (
+                raw_name.strip()
+                if isinstance(raw_name, str) and raw_name.strip()
+                else ipset_id
+            )
+            used_by.append(ipset_id)
+            used_by_names.append(ipset_name)
+
+    if used_by:
+        raise ConflictError(
+            f"Невозможно удалить доменную группу «{dg_id}», так как она используется "
+            f"в IP-списках: {', '.join(used_by_names)}",
             code="ENTITY_IN_USE",
             details={
                 "used_by": used_by,

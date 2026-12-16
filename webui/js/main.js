@@ -18,6 +18,7 @@ import { mountLogin } from './views/login.js';
 import { mountDashboard } from './views/dashboard.js';
 import { mountTunnels } from './views/tunnels.js';
 import { mountTables } from './views/tables.js';
+import { mountDomainGroups } from './views/domain_groups.js';
 import { mountIpsets } from './views/ipsets.js';
 import { mountRoutes } from './views/routes.js';
 import { mountClients } from './views/clients.js';
@@ -45,6 +46,11 @@ const ROUTES = {
     title: 'Таблицы балансировки',
     mount: mountTables,
     autoRefreshMs: 15000,
+  },
+  'domain-groups': {
+    title: 'Доменные группы',
+    mount: mountDomainGroups,
+    autoRefreshMs: 30000,
   },
   ipsets: {
     title: 'IP-списки',
@@ -198,6 +204,8 @@ function flattenWarnings(rawWarnings) {
       routes: 'Маршрут',
       tables: 'Таблица',
       ipsets: 'IP-список',
+      domain_groups: 'Доменная группа',
+      dns: 'DNS',
     };
 
     for (const [groupKey, groupVal] of Object.entries(rawWarnings)) {

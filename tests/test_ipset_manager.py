@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from mynet.constants import (
+    DEFAULT_DYNAMIC_IPSET_TTL,
     IPSET_MIN_MAXELEM,
     IPSET_PREFIX,
     IPSET_TMP_PREFIX,
@@ -22,6 +23,7 @@ from mynet.ipset_manager import (
     IPSetManager,
     IPSetRuntimeStatus,
     default_url_fetcher,
+    parse_ipset_list_headers,
     render_ipset_restore_script,
 )
 
@@ -71,11 +73,19 @@ class _RecordingDockerRunner:
         existing_ipsets: list[str] | None = None,
         fail_restore: bool = False,
         fail_destroy_names: set[str] | None = None,
+        list_t_output: str = "",
+        single_list_t_outputs: dict[str, str] | None = None,
+        fail_create_once_names: set[str] | None = None,
+        fail_flush_names: set[str] | None = None,
     ) -> None:
         self.ipset_installed = ipset_installed
         self.existing_ipsets = list(existing_ipsets or [])
         self.fail_restore = fail_restore
         self.fail_destroy_names = set(fail_destroy_names or set())
+        self.list_t_output = list_t_output
+        self.single_list_t_outputs = dict(single_list_t_outputs or {})
+        self.fail_create_once_names = set(fail_create_once_names or set())
+        self.fail_flush_names = set(fail_flush_names or set())
         self.calls: list[tuple[list[str], float, str | None]] = []
 
     def __call__(
@@ -101,6 +111,30 @@ class _RecordingDockerRunner:
             if inner == ["ipset", "list", "-n"]:
                 stdout = "\n".join(self.existing_ipsets) + ("\n" if self.existing_ipsets else "")
                 return CommandResult(0, stdout, "")
+            if inner == ["ipset", "list", "-t"]:
+                return CommandResult(0, self.list_t_output, "")
+            if len(inner) == 4 and inner[:2] == ["ipset", "list"] and inner[3] == "-t":
+                target = inner[2]
+                if target in self.single_list_t_outputs:
+                    return CommandResult(0, self.single_list_t_outputs[target], "")
+                return CommandResult(0, self.list_t_output, "")
+            if len(inner) >= 3 and inner[:2] == ["ipset", "create"]:
+                target = inner[2]
+                if target in self.fail_create_once_names:
+                    self.fail_create_once_names.remove(target)
+                    return CommandResult(
+                        1,
+                        "",
+                        "ipset v7: Set cannot be created: set with the same name already exists (different timeout)",
+                    )
+                if target not in self.existing_ipsets:
+                    self.existing_ipsets.append(target)
+                return CommandResult(0, "", "")
+            if len(inner) == 3 and inner[:2] == ["ipset", "flush"]:
+                target = inner[2]
+                if target in self.fail_flush_names:
+                    return CommandResult(1, "", "ipset v7: The set with the given name does not exist")
+                return CommandResult(0, "", "")
             if len(inner) == 3 and inner[:2] == ["ipset", "destroy"]:
                 target = inner[2]
                 if target in self.fail_destroy_names:
@@ -800,6 +834,240 @@ class TestIPSetManager(unittest.TestCase):
                 {"id": "set_err", "name": "Err", "urls": [], "manual_entries": ["1.1.1.1"]},
             )
         self.assertEqual(ctx.exception.code, "DOCKER_EXEC_FAILED")
+
+    def test_sync_dynamic_ipset_creates_with_timeout_without_swap_or_fetch(self) -> None:
+        fetch_called = False
+
+        def forbidden_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            nonlocal fetch_called
+            fetch_called = True
+            return "1.1.1.1\n"
+
+        self.runner.single_list_t_outputs["mynet_dyn_yt"] = (
+            "Name: mynet_dyn_yt\n"
+            "Type: hash:net\n"
+            "Header: family inet hashsize 1024 maxelem 262144 timeout 3600\n"
+            "Number of entries: 17\n"
+        )
+        manager = IPSetManager(
+            self.docker,
+            ipsets_dir=self.ipsets_dir,
+            env=self.env,
+            fetcher=forbidden_fetcher,
+        )
+        cfg = {
+            "id": "dyn_yt",
+            "name": "YouTube Dynamic",
+            "mode": "dynamic",
+            "dynamic_ttl": 3600,
+            "urls": ["https://example.invalid/should-not-fetch.txt"],
+            "manual_entries": [],
+        }
+
+        status = manager.sync_ipset("amnezia-awg2", cfg, fetch_urls=True)
+
+        self.assertFalse(fetch_called)
+        self.assertEqual(status.ipset_id, "dyn_yt")
+        self.assertEqual(status.entry_count, 17)
+        self.assertIsNone(status.last_error)
+        self.assertIsNotNone(status.last_update_at)
+        self.assertEqual(status.maxelem, IPSET_MIN_MAXELEM)
+
+        # No .zone file written and no `ipset restore` / `swap` called
+        self.assertFalse((self.ipsets_dir / "dyn_yt.zone").exists())
+        restore_calls = [cmd for cmd, _, _ in self.runner.calls if "restore" in cmd]
+        self.assertEqual(restore_calls, [])
+
+        create_calls = [cmd for cmd, _, _ in self.runner.calls if "create" in cmd]
+        self.assertEqual(
+            create_calls,
+            [
+                [
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ipset",
+                    "create",
+                    "mynet_dyn_yt",
+                    "hash:net",
+                    "family",
+                    "inet",
+                    "maxelem",
+                    str(IPSET_MIN_MAXELEM),
+                    "timeout",
+                    "3600",
+                    "-exist",
+                ]
+            ],
+        )
+
+    def test_sync_dynamic_ipset_default_ttl_and_recreate_on_timeout_mismatch(self) -> None:
+        self.runner.existing_ipsets = ["mynet_dyn_swap"]
+        self.runner.fail_create_once_names = {"mynet_dyn_swap"}
+        self.runner.single_list_t_outputs["mynet_dyn_swap"] = (
+            "Name: mynet_dyn_swap\nNumber of entries: 0\n"
+        )
+
+        manager = IPSetManager(self.docker, ipsets_dir=self.ipsets_dir, env=self.env)
+        status = manager.sync_ipset(
+            "amnezia-awg2",
+            {"id": "dyn_swap", "name": "Recreated", "mode": "dynamic"},
+        )
+        self.assertEqual(status.entry_count, 0)
+        self.assertIsNone(status.last_error)
+
+        create_calls = [cmd for cmd, _, _ in self.runner.calls if "create" in cmd]
+        destroy_calls = [cmd for cmd, _, _ in self.runner.calls if "destroy" in cmd]
+        self.assertEqual(len(create_calls), 2)
+        self.assertIn(str(DEFAULT_DYNAMIC_IPSET_TTL), create_calls[0])
+        self.assertEqual(
+            destroy_calls,
+            [["docker", "exec", "amnezia-awg2", "ipset", "destroy", "mynet_dyn_swap"]],
+        )
+
+    def test_read_kernel_entry_counts_and_enrich_with_live_counts(self) -> None:
+        self.runner.list_t_output = (
+            "Name: mynet_dyn_a\n"
+            "Type: hash:net\n"
+            "Number of entries: 42\n"
+            "\n"
+            "Name: mynet_static_b\n"
+            "Type: hash:net\n"
+            "Number of entries: 99\n"
+            "\n"
+            "Name: mynet_tmp_static_b\n"
+            "Type: hash:net\n"
+            "Number of entries: 5\n"
+            "\n"
+            "Name: foreign_set\n"
+            "Type: hash:net\n"
+            "Number of entries: 12\n"
+        )
+        manager = IPSetManager(self.docker, ipsets_dir=self.ipsets_dir, env=self.env)
+        manager.sync_ipset(
+            "amnezia-awg2",
+            {"id": "static_b", "name": "Static B", "mode": "static", "urls": [], "manual_entries": ["1.1.1.1"]},
+        )
+
+        live_counts = manager.read_kernel_entry_counts("amnezia-awg2")
+        self.assertEqual(live_counts, {"dyn_a": 42, "static_b": 99})
+
+        enriched = manager.enrich_ipsets_with_status(
+            [
+                {"id": "dyn_a", "name": "Dyn A", "mode": "dynamic", "dynamic_ttl": 3600},
+                {"id": "static_b", "name": "Static B", "mode": "static", "urls": [], "manual_entries": ["1.1.1.1"]},
+            ],
+            live_counts=live_counts,
+        )
+        # Dynamic set takes live count from kernel; static set keeps its synced status count (1)
+        self.assertEqual(enriched[0]["entry_count"], 42)
+        self.assertEqual(enriched[1]["entry_count"], 1)
+
+    def test_flush_ipset_clears_kernel_set_and_resets_status(self) -> None:
+        self.runner.single_list_t_outputs["mynet_dyn_flush"] = (
+            "Name: mynet_dyn_flush\nNumber of entries: 25\n"
+        )
+        manager = IPSetManager(self.docker, ipsets_dir=self.ipsets_dir, env=self.env)
+        initial = manager.sync_ipset(
+            "amnezia-awg2",
+            {"id": "dyn_flush", "name": "Flush Me", "mode": "dynamic", "dynamic_ttl": 600},
+        )
+        self.assertEqual(initial.entry_count, 25)
+
+        flushed = manager.flush_ipset("amnezia-awg2", "dyn_flush")
+        self.assertEqual(flushed.ipset_id, "dyn_flush")
+        self.assertEqual(flushed.entry_count, 0)
+        self.assertIsNone(flushed.last_error)
+        self.assertIsNotNone(flushed.last_update_at)
+
+        flush_calls = [cmd for cmd, _, _ in self.runner.calls if "flush" in cmd]
+        self.assertEqual(
+            flush_calls,
+            [["docker", "exec", "amnezia-awg2", "ipset", "flush", "mynet_dyn_flush"]],
+        )
+
+        saved = json.loads((self.ipsets_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["dyn_flush"]["entry_count"], 0)
+
+        with self.assertRaises(BadRequestError):
+            manager.flush_ipset("amnezia-awg2", "Bad-Id!")
+
+    def test_ensure_all_ipsets_handles_mixed_static_and_dynamic(self) -> None:
+        fetched_urls: list[str] = []
+
+        def tracking_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            fetched_urls.append(url)
+            return "198.51.100.10\n"
+
+        self.runner.single_list_t_outputs["mynet_dyn_mix"] = (
+            "Name: mynet_dyn_mix\nNumber of entries: 7\n"
+        )
+        manager = IPSetManager(
+            self.docker,
+            ipsets_dir=self.ipsets_dir,
+            env=self.env,
+            fetcher=tracking_fetcher,
+        )
+        results = manager.ensure_all_ipsets(
+            "amnezia-awg2",
+            [
+                {
+                    "id": "static_mix",
+                    "name": "Static Mix",
+                    "mode": "static",
+                    "urls": ["https://example.invalid/static.txt"],
+                    "manual_entries": [],
+                },
+                {
+                    "id": "dyn_mix",
+                    "name": "Dynamic Mix",
+                    "mode": "dynamic",
+                    "dynamic_ttl": 1800,
+                    "urls": ["https://example.invalid/ignored.txt"],
+                    "manual_entries": [],
+                },
+            ],
+            fetch_missing=True,
+        )
+
+        self.assertEqual(fetched_urls, ["https://example.invalid/static.txt"])
+        self.assertEqual(results["static_mix"].entry_count, 1)
+        self.assertEqual(results["dyn_mix"].entry_count, 7)
+
+
+class TestParseIpsetListHeaders(unittest.TestCase):
+    def test_parses_mynet_sets_and_ignores_tmp_and_foreign(self) -> None:
+        raw = (
+            "Name: mynet_youtube\n"
+            "Type: hash:net\n"
+            "Revision: 7\n"
+            "Header: family inet hashsize 1024 maxelem 262144 timeout 86400\n"
+            "Size in memory: 16560\n"
+            "References: 1\n"
+            "Number of entries: 123\n"
+            "\n"
+            "Name: mynet_tmp_youtube\n"
+            "Type: hash:net\n"
+            "Number of entries: 50\n"
+            "\n"
+            "Name: other_firewall\n"
+            "Type: hash:ip\n"
+            "Number of entries: 9\n"
+            "\n"
+            "Name: mynet_empty\n"
+            "Number of entries: 0\n"
+        )
+        self.assertEqual(
+            parse_ipset_list_headers(raw),
+            {"youtube": 123, "empty": 0},
+        )
+
+    def test_empty_and_malformed_output(self) -> None:
+        self.assertEqual(parse_ipset_list_headers(""), {})
+        self.assertEqual(
+            parse_ipset_list_headers("Name: mynet_broken\nNumber of entries: not_an_int\n"),
+            {},
+        )
 
 
 if __name__ == "__main__":

@@ -222,6 +222,19 @@ export const api = {
   deleteTable: (id) =>
     apiRequest('DELETE', `/api/tables/${encodeURIComponent(id)}`),
 
+  // Доменные группы (domain-groups)
+  listDomainGroups: () => apiRequest('GET', '/api/domain-groups'),
+  createDomainGroup: (payload) =>
+    apiRequest('POST', '/api/domain-groups', { body: payload }),
+  updateDomainGroup: (id, payload) =>
+    apiRequest('PUT', `/api/domain-groups/${encodeURIComponent(id)}`, {
+      body: payload,
+    }),
+  refreshDomainGroup: (id) =>
+    apiRequest('POST', `/api/domain-groups/${encodeURIComponent(id)}/refresh`),
+  deleteDomainGroup: (id) =>
+    apiRequest('DELETE', `/api/domain-groups/${encodeURIComponent(id)}`),
+
   // IP-списки (ipsets)
   listIpsets: () => apiRequest('GET', '/api/ipsets'),
   createIpset: (payload) =>
@@ -232,6 +245,8 @@ export const api = {
     }),
   refreshIpset: (id) =>
     apiRequest('POST', `/api/ipsets/${encodeURIComponent(id)}/refresh`),
+  flushIpset: (id) =>
+    apiRequest('POST', `/api/ipsets/${encodeURIComponent(id)}/flush`),
   deleteIpset: (id) =>
     apiRequest('DELETE', `/api/ipsets/${encodeURIComponent(id)}`),
 
@@ -249,6 +264,11 @@ export const api = {
     }),
   deleteRoute: (id) =>
     apiRequest('DELETE', `/api/routes/${encodeURIComponent(id)}`),
+
+  // Настройки DNS-перехвата (dns)
+  getDnsSettings: () => apiRequest('GET', '/api/dns'),
+  updateDnsSettings: (payload) =>
+    apiRequest('PUT', '/api/dns', { body: payload }),
 
   // Статус, применение и диагностика
   getStatus: () => apiRequest('GET', '/api/status'),

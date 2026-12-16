@@ -18,6 +18,10 @@ from mynet.constants import (
     DEFAULT_AMNEZIA_GATEWAY_IP,
     DEFAULT_AMNEZIA_INTERFACE,
     DEFAULT_AMNEZIA_SUBNET,
+    DEFAULT_DNS_LISTEN_PORT,
+    DEFAULT_DNS_UPSTREAM_SERVERS,
+    DEFAULT_DYNAMIC_IPSET_TTL,
+    DEFAULT_IPSET_MODE,
     DEFAULT_SETTINGS_PATH,
     INTERFACE_PREFIX,
     MAX_INTERFACES,
@@ -27,9 +31,13 @@ from mynet.constants import (
     NotFoundError,
 )
 from mynet.validation import (
+    check_domain_group_not_in_use,
     check_interface_not_in_use,
     check_ipset_not_in_use,
     check_table_not_in_use,
+    validate_dns_payload,
+    validate_domain_group_id,
+    validate_domain_group_payload,
     validate_interface_payload,
     validate_ipset_id,
     validate_ipset_payload,
@@ -62,6 +70,15 @@ def _make_default_amnezia() -> dict[str, str]:
     }
 
 
+def _make_default_dns() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "upstream_servers": list(DEFAULT_DNS_UPSTREAM_SERVERS),
+        "listen_port": DEFAULT_DNS_LISTEN_PORT,
+        "block_doh_canaries": True,
+    }
+
+
 def _make_default_settings() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -69,6 +86,8 @@ def _make_default_settings() -> dict[str, Any]:
         "clients": [],
         "interfaces": [],
         "tables": [],
+        "dns": _make_default_dns(),
+        "domain_groups": [],
         "ipsets": [],
         "routes": [],
     }
@@ -383,6 +402,12 @@ class SettingsStore:
         amnezia = _normalize_amnezia_section(parsed.get("amnezia", {}))
         clients = _normalize_clients_section(parsed.get("clients", []))
 
+        raw_dns = parsed.get("dns")
+        if raw_dns is None:
+            dns = _make_default_dns()
+        else:
+            dns = validate_dns_payload(raw_dns)
+
         try:
             raw_interfaces = parsed.get("interfaces", [])
             if not isinstance(raw_interfaces, list):
@@ -435,6 +460,28 @@ class SettingsStore:
                     }
                 )
 
+            raw_domain_groups = parsed.get("domain_groups")
+            if raw_domain_groups is None:
+                raw_domain_groups = []
+            if not isinstance(raw_domain_groups, list):
+                raise TypeError("domain_groups must be a list")
+            domain_groups: list[dict[str, Any]] = []
+            for item in raw_domain_groups:
+                if not isinstance(item, Mapping):
+                    raise TypeError("domain_group item must be an object")
+                dg_urls = item.get("urls", [])
+                dg_manual = item.get("manual_domains", [])
+                if not isinstance(dg_urls, list) or not isinstance(dg_manual, list):
+                    raise TypeError("domain_group urls and manual_domains must be lists")
+                domain_groups.append(
+                    {
+                        "id": str(item["id"]),
+                        "name": str(item["name"]),
+                        "urls": [str(u) for u in dg_urls],
+                        "manual_domains": [str(d) for d in dg_manual],
+                    }
+                )
+
             raw_ipsets = parsed.get("ipsets", [])
             if not isinstance(raw_ipsets, list):
                 raise TypeError("ipsets must be a list")
@@ -442,12 +489,31 @@ class SettingsStore:
             for item in raw_ipsets:
                 if not isinstance(item, Mapping):
                     raise TypeError("ipset item must be an object")
+                raw_mode = item.get("mode")
+                mode = DEFAULT_IPSET_MODE if raw_mode is None else str(raw_mode)
+                raw_dg_ids = item.get("domain_group_ids")
+                if raw_dg_ids is None:
+                    dg_ids: list[str] = []
+                elif isinstance(raw_dg_ids, list):
+                    dg_ids = [str(gid) for gid in raw_dg_ids]
+                else:
+                    raise TypeError("ipset domain_group_ids must be a list")
+                raw_ttl = item.get("dynamic_ttl")
+                if raw_ttl is None:
+                    dynamic_ttl = DEFAULT_DYNAMIC_IPSET_TTL
+                elif isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+                    raise TypeError("ipset dynamic_ttl must be an integer")
+                else:
+                    dynamic_ttl = raw_ttl
                 ipsets.append(
                     {
                         "id": str(item["id"]),
                         "name": str(item["name"]),
+                        "mode": mode,
                         "urls": [str(u) for u in item.get("urls", [])],
                         "manual_entries": [str(e) for e in item.get("manual_entries", [])],
+                        "domain_group_ids": dg_ids,
+                        "dynamic_ttl": dynamic_ttl,
                     }
                 )
 
@@ -484,6 +550,8 @@ class SettingsStore:
             "clients": clients,
             "interfaces": interfaces,
             "tables": tables,
+            "dns": dns,
+            "domain_groups": domain_groups,
             "ipsets": ipsets,
             "routes": routes,
         }
@@ -870,6 +938,133 @@ class SettingsStore:
             self._data = next_data
 
     # ------------------------------------------------------------------
+    # DNS interception settings
+    # ------------------------------------------------------------------
+
+    def get_dns(self) -> dict[str, Any]:
+        """Return a deep copy of the ``dns`` settings section."""
+        with self.lock:
+            return copy.deepcopy(self._data["dns"])
+
+    def update_dns(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and atomically update the ``dns`` settings section."""
+        if not isinstance(payload, Mapping):
+            raise BadRequestError(
+                "Настройки DNS должны быть JSON-объектом",
+                details={"field": "dns"},
+            )
+        with self.lock:
+            merged = {**self._data["dns"], **payload}
+            normalized = validate_dns_payload(merged)
+            next_data = copy.deepcopy(self._data)
+            next_data["dns"] = normalized
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["dns"])
+
+    # ------------------------------------------------------------------
+    # Domain groups (domain_groups) CRUD
+    # ------------------------------------------------------------------
+
+    def list_domain_groups(self) -> list[dict[str, Any]]:
+        """Return a deep copy of all domain groups."""
+        with self.lock:
+            return copy.deepcopy(self._data["domain_groups"])
+
+    def get_domain_group(self, group_id: str) -> dict[str, Any]:
+        """Return a single domain group by ``group_id`` or raise ``NotFoundError``."""
+        with self.lock:
+            idx = self._find_index_by_id(
+                self._data["domain_groups"],
+                group_id,
+                "Доменная группа",
+            )
+            return copy.deepcopy(self._data["domain_groups"][idx])
+
+    def create_domain_group(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and persist a new domain group with auto-generated or explicit ``id``."""
+        if not isinstance(payload, Mapping):
+            raise BadRequestError(
+                "Тело запроса доменной группы должно быть JSON-объектом",
+                details={"field": "payload"},
+            )
+        with self.lock:
+            raw_id = payload.get("id")
+            if raw_id is not None:
+                resolved_id = validate_domain_group_id(raw_id)
+                if any(
+                    item.get("id") == resolved_id for item in self._data["domain_groups"]
+                ):
+                    raise ConflictError(
+                        f"Доменная группа с идентификатором «{resolved_id}» уже существует",
+                        code="DUPLICATE_ID",
+                        details={"id": resolved_id},
+                    )
+            else:
+                resolved_id = validate_domain_group_id(
+                    self._generate_unique_id("dg", self._data["domain_groups"])
+                )
+
+            normalized = validate_domain_group_payload({**payload, "id": resolved_id})
+            record: dict[str, Any] = {
+                "id": resolved_id,
+                "name": normalized["name"],
+                "urls": normalized["urls"],
+                "manual_domains": normalized["manual_domains"],
+            }
+            next_data = copy.deepcopy(self._data)
+            next_data["domain_groups"].append(record)
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(record)
+
+    def update_domain_group(
+        self,
+        group_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Validate and update an existing domain group."""
+        if not isinstance(payload, Mapping):
+            raise BadRequestError(
+                "Тело запроса доменной группы должно быть JSON-объектом",
+                details={"field": "payload"},
+            )
+        with self.lock:
+            idx = self._find_index_by_id(
+                self._data["domain_groups"],
+                group_id,
+                "Доменная группа",
+            )
+            normalized = validate_domain_group_payload({**payload, "id": group_id})
+            record: dict[str, Any] = {
+                "id": group_id,
+                "name": normalized["name"],
+                "urls": normalized["urls"],
+                "manual_domains": normalized["manual_domains"],
+            }
+            next_data = copy.deepcopy(self._data)
+            next_data["domain_groups"][idx] = record
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(record)
+
+    def delete_domain_group(self, group_id: str) -> dict[str, Any]:
+        """Delete a domain group if it is not referenced by any ipset."""
+        with self.lock:
+            idx = self._find_index_by_id(
+                self._data["domain_groups"],
+                group_id,
+                "Доменная группа",
+            )
+            check_domain_group_not_in_use(group_id, self._data["ipsets"])
+            deleted = copy.deepcopy(self._data["domain_groups"][idx])
+            next_data = copy.deepcopy(self._data)
+            del next_data["domain_groups"][idx]
+            self._atomic_write(next_data)
+            self._data = next_data
+            return deleted
+
+    # ------------------------------------------------------------------
     # IP lists (ipsets) CRUD
     # ------------------------------------------------------------------
 
@@ -891,6 +1086,9 @@ class SettingsStore:
         urls: Sequence[str] = (),
         manual_entries: Sequence[str] = (),
         ipset_id: str | None = None,
+        mode: str = DEFAULT_IPSET_MODE,
+        domain_group_ids: Sequence[str] = (),
+        dynamic_ttl: int | None = None,
     ) -> dict[str, Any]:
         """Validate and persist a new IP list with auto-generated or explicit ``ipset_id``."""
         with self.lock:
@@ -908,16 +1106,27 @@ class SettingsStore:
                 )
 
             normalized = validate_ipset_payload(
-                name,
-                urls,
-                manual_entries,
-                ipset_id=resolved_id,
+                {
+                    "id": resolved_id,
+                    "name": name,
+                    "mode": mode,
+                    "urls": urls,
+                    "manual_entries": manual_entries,
+                    "domain_group_ids": domain_group_ids,
+                    "dynamic_ttl": (
+                        DEFAULT_DYNAMIC_IPSET_TTL if dynamic_ttl is None else dynamic_ttl
+                    ),
+                },
+                domain_groups=self._data["domain_groups"],
             )
             record: dict[str, Any] = {
                 "id": resolved_id,
                 "name": normalized["name"],
+                "mode": normalized["mode"],
                 "urls": normalized["urls"],
                 "manual_entries": normalized["manual_entries"],
+                "domain_group_ids": normalized["domain_group_ids"],
+                "dynamic_ttl": normalized["dynamic_ttl"],
             }
             next_data = copy.deepcopy(self._data)
             next_data["ipsets"].append(record)
@@ -932,16 +1141,41 @@ class SettingsStore:
         name: str,
         urls: Sequence[str] = (),
         manual_entries: Sequence[str] = (),
+        mode: str | None = None,
+        domain_group_ids: Sequence[str] = (),
+        dynamic_ttl: int | None = None,
     ) -> dict[str, Any]:
         """Validate and update an existing IP list."""
         with self.lock:
             idx = self._find_index_by_id(self._data["ipsets"], ipset_id, "IP-список")
-            normalized = validate_ipset_payload(name, urls, manual_entries)
+            current = self._data["ipsets"][idx]
+            effective_mode = (
+                current.get("mode", DEFAULT_IPSET_MODE) if mode is None else mode
+            )
+            effective_ttl = (
+                current.get("dynamic_ttl", DEFAULT_DYNAMIC_IPSET_TTL)
+                if dynamic_ttl is None
+                else dynamic_ttl
+            )
+            normalized = validate_ipset_payload(
+                {
+                    "name": name,
+                    "mode": effective_mode,
+                    "urls": urls,
+                    "manual_entries": manual_entries,
+                    "domain_group_ids": domain_group_ids,
+                    "dynamic_ttl": effective_ttl,
+                },
+                domain_groups=self._data["domain_groups"],
+            )
             record: dict[str, Any] = {
                 "id": ipset_id,
                 "name": normalized["name"],
+                "mode": normalized["mode"],
                 "urls": normalized["urls"],
                 "manual_entries": normalized["manual_entries"],
+                "domain_group_ids": normalized["domain_group_ids"],
+                "dynamic_ttl": normalized["dynamic_ttl"],
             }
             next_data = copy.deepcopy(self._data)
             next_data["ipsets"][idx] = record

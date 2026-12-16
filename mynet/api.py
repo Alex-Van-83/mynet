@@ -18,8 +18,16 @@ import urllib.parse
 from mynet.apply_engine import ApplyEngine, ApplyResult
 from mynet.auth import AuthManager
 from mynet.awg_config import parse_awg_config, uses_awg2_features
-from mynet.constants import BadRequestError, MyNetError, NotFoundError
+from mynet.constants import (
+    DEFAULT_DNS_LISTEN_PORT,
+    DEFAULT_IPSET_MODE,
+    BadRequestError,
+    MyNetError,
+    NotFoundError,
+)
+from mynet.dns_manager import DnsManager, DnsRuntimeStatus, render_dnsmasq_config
 from mynet.docker_amnezia import AmneziaDockerClient
+from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.healthcheck import HealthMonitor
 from mynet.ipset_manager import IPSetManager
@@ -186,6 +194,8 @@ class MyNetAPIService:
         metrics_db: MetricsDB,
         auth_manager: AuthManager,
         health_monitor: HealthMonitor,
+        domain_group_manager: DomainGroupManager | None = None,
+        dns_manager: DnsManager | None = None,
         env: EnvConfig | None = None,
         static_dir: str | Path | None = None,
     ) -> None:
@@ -196,6 +206,14 @@ class MyNetAPIService:
         self.metrics_db: MetricsDB = metrics_db
         self.auth_manager: AuthManager = auth_manager
         self.health_monitor: HealthMonitor = health_monitor
+        self.domain_group_manager: DomainGroupManager = (
+            domain_group_manager
+            if domain_group_manager is not None
+            else apply_engine.domain_group_manager
+        )
+        self.dns_manager: DnsManager = (
+            dns_manager if dns_manager is not None else apply_engine.dns_manager
+        )
         self.env: EnvConfig = env if env is not None else apply_engine.env
         self.static_dir: Path | None = Path(static_dir) if static_dir is not None else None
 
@@ -261,11 +279,35 @@ class MyNetAPIService:
         self._register_route("PUT", "/api/tables/{id}", self._handle_tables_update)
         self._register_route("DELETE", "/api/tables/{id}", self._handle_tables_delete)
 
-        # IP-lists (ipsets) CRUD & manual refresh endpoints
+        # Domain groups CRUD & manual refresh endpoints
+        self._register_route("GET", "/api/domain-groups", self._handle_domain_groups_list)
+        self._register_route("POST", "/api/domain-groups", self._handle_domain_groups_create)
+        self._register_route(
+            "PUT",
+            "/api/domain-groups/{id}",
+            self._handle_domain_groups_update,
+        )
+        self._register_route(
+            "POST",
+            "/api/domain-groups/{id}/refresh",
+            self._handle_domain_groups_refresh,
+        )
+        self._register_route(
+            "DELETE",
+            "/api/domain-groups/{id}",
+            self._handle_domain_groups_delete,
+        )
+
+        # DNS interception settings & status endpoints
+        self._register_route("GET", "/api/dns", self._handle_dns_get)
+        self._register_route("PUT", "/api/dns", self._handle_dns_update)
+
+        # IP-lists (ipsets) CRUD, manual refresh & dynamic flush endpoints
         self._register_route("GET", "/api/ipsets", self._handle_ipsets_list)
         self._register_route("POST", "/api/ipsets", self._handle_ipsets_create)
         self._register_route("PUT", "/api/ipsets/{id}", self._handle_ipsets_update)
         self._register_route("POST", "/api/ipsets/{id}/refresh", self._handle_ipsets_refresh)
+        self._register_route("POST", "/api/ipsets/{id}/flush", self._handle_ipsets_flush)
         self._register_route("DELETE", "/api/ipsets/{id}", self._handle_ipsets_delete)
 
         # Routing rules (routes) CRUD endpoints
@@ -1382,11 +1424,212 @@ class MyNetAPIService:
         )
 
     # ------------------------------------------------------------------
+    # Part 2 endpoint handlers: domain groups & DNS interception
+    # ------------------------------------------------------------------
+
+    def _reapply_dns_if_enabled(self) -> dict[str, Any] | None:
+        """Rebuild and softly restart `dnsmasq` when `dns.enabled` is true (caller holds lock)."""
+        snapshot = self.store.get_snapshot()
+        dns_cfg = snapshot.get("dns")
+        if not (isinstance(dns_cfg, Mapping) and bool(dns_cfg.get("enabled", False))):
+            return None
+        container_name = self._resolve_amnezia_container_name()
+        domains_map = self.domain_group_manager.get_all_domains_map(
+            snapshot.get("domain_groups") or ()
+        )
+        dns_status = self.dns_manager.apply_dns(container_name, snapshot, domains_map)
+        return dns_status.to_dict()
+
+    def _read_dns_runtime_status(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        container_name: str | None = None,
+    ) -> DnsRuntimeStatus:
+        """Read live `dnsmasq` runtime status with safe fallback if Amnezia is unreachable."""
+        raw_dns = snapshot.get("dns")
+        dns_cfg: Mapping[str, Any] = raw_dns if isinstance(raw_dns, Mapping) else {}
+        domains_map = self.domain_group_manager.get_all_domains_map(
+            snapshot.get("domain_groups") or ()
+        )
+        try:
+            target = (
+                container_name.strip()
+                if isinstance(container_name, str) and container_name.strip()
+                else self._resolve_amnezia_container_name()
+            )
+            return self.dns_manager.get_status(target, snapshot, domains_map)
+        except Exception as exc:
+            err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+            _, bound_domains_count, dynamic_ipsets_count = render_dnsmasq_config(
+                dns_cfg,
+                listen_ips=("127.0.0.1",),
+                ipsets=snapshot.get("ipsets") or (),
+                domains_by_group=domains_map,
+            )
+            raw_port = dns_cfg.get("listen_port", DEFAULT_DNS_LISTEN_PORT)
+            listen_port = (
+                raw_port
+                if isinstance(raw_port, int) and not isinstance(raw_port, bool)
+                else DEFAULT_DNS_LISTEN_PORT
+            )
+            return DnsRuntimeStatus(
+                enabled=bool(dns_cfg.get("enabled", False)),
+                running=False,
+                pid=None,
+                listen_port=listen_port,
+                bound_domains_count=bound_domains_count,
+                dynamic_ipsets_count=dynamic_ipsets_count,
+                last_error=err_msg,
+            )
+
+    def _handle_domain_groups_list(self, ctx: RequestContext) -> APIResponse:
+        groups = self.store.list_domain_groups()
+        enriched = self.domain_group_manager.enrich_groups_with_status(groups)
+        dns_cfg = self.store.get_dns()
+        return APIResponse(
+            status=200,
+            body={
+                "domain_groups": enriched,
+                "dns_enabled": bool(dns_cfg.get("enabled", False)),
+            },
+        )
+
+    def _handle_domain_groups_create(self, ctx: RequestContext) -> APIResponse:
+        with self.apply_engine.lock:
+            record = self.store.create_domain_group(ctx.body)
+            status = self.domain_group_manager.sync_group(record, fetch_urls=True)
+            self._reapply_dns_if_enabled()
+
+        status_dict = status.to_dict()
+        return APIResponse(
+            status=201,
+            body={
+                "domain_group": {**record, **status_dict},
+                "status": status_dict,
+            },
+        )
+
+    def _handle_domain_groups_update(self, ctx: RequestContext) -> APIResponse:
+        group_id = ctx.path_params["id"]
+
+        with self.apply_engine.lock:
+            current = self.store.get_domain_group(group_id)
+            payload: dict[str, Any] = {
+                "name": ctx.body["name"] if "name" in ctx.body else current["name"],
+                "urls": (
+                    ([] if ctx.body["urls"] is None else ctx.body["urls"])
+                    if "urls" in ctx.body
+                    else current["urls"]
+                ),
+                "manual_domains": (
+                    (
+                        []
+                        if ctx.body["manual_domains"] is None
+                        else ctx.body["manual_domains"]
+                    )
+                    if "manual_domains" in ctx.body
+                    else current["manual_domains"]
+                ),
+            }
+            record = self.store.update_domain_group(group_id, payload)
+            status = self.domain_group_manager.sync_group(record, fetch_urls=True)
+            self._reapply_dns_if_enabled()
+
+        status_dict = status.to_dict()
+        return APIResponse(
+            status=200,
+            body={
+                "domain_group": {**record, **status_dict},
+                "status": status_dict,
+            },
+        )
+
+    def _handle_domain_groups_refresh(self, ctx: RequestContext) -> APIResponse:
+        group_id = ctx.path_params["id"]
+
+        with self.apply_engine.lock:
+            record = self.store.get_domain_group(group_id)
+            status = self.domain_group_manager.sync_group(record, fetch_urls=True)
+            self._reapply_dns_if_enabled()
+
+        status_dict = status.to_dict()
+        return APIResponse(
+            status=200,
+            body={
+                "domain_group": {**record, **status_dict},
+                "status": status_dict,
+            },
+        )
+
+    def _handle_domain_groups_delete(self, ctx: RequestContext) -> APIResponse:
+        group_id = ctx.path_params["id"]
+
+        with self.apply_engine.lock:
+            self.store.delete_domain_group(group_id)
+            self.domain_group_manager.remove_group_files(group_id)
+
+        return APIResponse(
+            status=200,
+            body={
+                "ok": True,
+                "deleted_id": group_id,
+            },
+        )
+
+    def _handle_dns_get(self, ctx: RequestContext) -> APIResponse:
+        snapshot = self.store.get_snapshot()
+        dns_cfg = snapshot.get("dns") or self.store.get_dns()
+        dns_status = self._read_dns_runtime_status(snapshot)
+        return APIResponse(
+            status=200,
+            body={
+                "dns": dns_cfg,
+                "status": dns_status.to_dict(),
+            },
+        )
+
+    def _handle_dns_update(self, ctx: RequestContext) -> APIResponse:
+        with self.apply_engine.lock:
+            updated_dns = self.store.update_dns(ctx.body)
+            apply_result = self._run_apply_locked(routing_only=False)
+            snapshot = self.store.get_snapshot()
+            dns_status = self._read_dns_runtime_status(
+                snapshot,
+                container_name=apply_result.container_name,
+            )
+
+        return APIResponse(
+            status=200,
+            body={
+                "dns": updated_dns,
+                "status": dns_status.to_dict(),
+                "apply": apply_result.to_dict(),
+            },
+        )
+
+    # ------------------------------------------------------------------
     # Part 2 endpoint handlers: ipsets (IP lists)
     # ------------------------------------------------------------------
 
     def _handle_ipsets_list(self, ctx: RequestContext) -> APIResponse:
-        enriched = self.ipset_manager.enrich_ipsets_with_status(self.store.list_ipsets())
+        ipsets = self.store.list_ipsets()
+        live_counts: dict[str, int] | None = None
+        has_dynamic = any(
+            str(item.get("mode") or DEFAULT_IPSET_MODE).strip().lower() == "dynamic"
+            for item in ipsets
+        )
+        if has_dynamic:
+            try:
+                container_name = self._resolve_amnezia_container_name()
+                live_counts = self.ipset_manager.read_kernel_entry_counts(container_name)
+            except Exception:
+                live_counts = {}
+
+        enriched = self.ipset_manager.enrich_ipsets_with_status(
+            ipsets,
+            live_counts=live_counts,
+        )
         for item in enriched:
             if "maxelem" not in item:
                 ipset_id = str(item.get("id") or "")
@@ -1395,10 +1638,15 @@ class MyNetAPIService:
 
     def _handle_ipsets_create(self, ctx: RequestContext) -> APIResponse:
         name = ctx.body.get("name")
+        raw_mode = ctx.body.get("mode")
+        mode = DEFAULT_IPSET_MODE if raw_mode is None else raw_mode
         raw_urls = ctx.body.get("urls")
         urls = [] if raw_urls is None else raw_urls
         raw_manual = ctx.body.get("manual_entries")
         manual_entries = [] if raw_manual is None else raw_manual
+        raw_dg = ctx.body.get("domain_group_ids")
+        domain_group_ids = [] if raw_dg is None else raw_dg
+        dynamic_ttl = ctx.body.get("dynamic_ttl")
         ipset_id = ctx.body.get("id")
 
         with self.apply_engine.lock:
@@ -1407,7 +1655,23 @@ class MyNetAPIService:
                 urls=urls,
                 manual_entries=manual_entries,
                 ipset_id=ipset_id,
+                mode=mode,  # type: ignore[arg-type]
+                domain_group_ids=domain_group_ids,
+                dynamic_ttl=dynamic_ttl,
             )
+            if record.get("mode") == "dynamic":
+                apply_result = self._run_apply_locked(routing_only=False)
+                status = self.ipset_manager.get_status(str(record["id"]))
+                status_dict = status.to_dict()
+                return APIResponse(
+                    status=201,
+                    body={
+                        "ipset": {**record, **status_dict},
+                        "status": status_dict,
+                        "apply": apply_result.to_dict(),
+                    },
+                )
+
             container_name = self._resolve_amnezia_container_name()
             status = self.ipset_manager.sync_ipset(
                 container_name,
@@ -1430,6 +1694,11 @@ class MyNetAPIService:
         with self.apply_engine.lock:
             current = self.store.get_ipset(ipset_id)
             name = ctx.body["name"] if "name" in ctx.body else current["name"]
+            mode = (
+                ctx.body["mode"]
+                if ("mode" in ctx.body and ctx.body["mode"] is not None)
+                else current.get("mode", DEFAULT_IPSET_MODE)
+            )
             if "urls" in ctx.body:
                 urls = [] if ctx.body["urls"] is None else ctx.body["urls"]
             else:
@@ -1442,13 +1711,42 @@ class MyNetAPIService:
                 )
             else:
                 manual_entries = current["manual_entries"]
+            if "domain_group_ids" in ctx.body:
+                domain_group_ids = (
+                    []
+                    if ctx.body["domain_group_ids"] is None
+                    else ctx.body["domain_group_ids"]
+                )
+            else:
+                domain_group_ids = current.get("domain_group_ids", [])
+            dynamic_ttl = (
+                ctx.body["dynamic_ttl"]
+                if "dynamic_ttl" in ctx.body
+                else current.get("dynamic_ttl")
+            )
 
             record = self.store.update_ipset(
                 ipset_id,
                 name=name,
                 urls=urls,
                 manual_entries=manual_entries,
+                mode=mode,
+                domain_group_ids=domain_group_ids,
+                dynamic_ttl=dynamic_ttl,
             )
+            if record.get("mode") == "dynamic" or current.get("mode") == "dynamic":
+                apply_result = self._run_apply_locked(routing_only=False)
+                status = self.ipset_manager.get_status(ipset_id)
+                status_dict = status.to_dict()
+                return APIResponse(
+                    status=200,
+                    body={
+                        "ipset": {**record, **status_dict},
+                        "status": status_dict,
+                        "apply": apply_result.to_dict(),
+                    },
+                )
+
             container_name = self._resolve_amnezia_container_name()
             status = self.ipset_manager.sync_ipset(
                 container_name,
@@ -1470,12 +1768,42 @@ class MyNetAPIService:
 
         with self.apply_engine.lock:
             record = self.store.get_ipset(ipset_id)
+            if str(record.get("mode") or DEFAULT_IPSET_MODE).strip().lower() == "dynamic":
+                raise BadRequestError(
+                    "Динамический IP-список наполняется через DNS и не поддерживает обновление по URL; используйте /flush для очистки.",
+                    code="INVALID_IPSET_MODE",
+                    details={"id": ipset_id, "mode": "dynamic"},
+                )
             container_name = self._resolve_amnezia_container_name()
             status = self.ipset_manager.sync_ipset(
                 container_name,
                 record,
                 fetch_urls=True,
             )
+
+        status_dict = status.to_dict()
+        return APIResponse(
+            status=200,
+            body={
+                "ipset": {**record, **status_dict},
+                "status": status_dict,
+            },
+        )
+
+    def _handle_ipsets_flush(self, ctx: RequestContext) -> APIResponse:
+        ipset_id = ctx.path_params["id"]
+
+        with self.apply_engine.lock:
+            record = self.store.get_ipset(ipset_id)
+            mode = str(record.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+            if mode != "dynamic":
+                raise BadRequestError(
+                    "Очистка /flush доступна только для динамических IP-списков (mode: dynamic).",
+                    code="INVALID_IPSET_MODE",
+                    details={"id": ipset_id, "mode": mode},
+                )
+            container_name = self._resolve_amnezia_container_name()
+            status = self.ipset_manager.flush_ipset(container_name, ipset_id)
 
         status_dict = status.to_dict()
         return APIResponse(

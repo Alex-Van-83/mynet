@@ -92,6 +92,13 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                 "clients": [],
                 "interfaces": [],
                 "tables": [],
+                "dns": {
+                    "enabled": False,
+                    "upstream_servers": ["1.1.1.1", "8.8.8.8"],
+                    "listen_port": 5353,
+                    "block_doh_canaries": True,
+                },
+                "domain_groups": [],
                 "ipsets": [],
                 "routes": [],
             }
@@ -231,6 +238,59 @@ class SettingsStoreInitializationTests(unittest.TestCase):
             with self.assertRaises(BadRequestError) as ctx_ver:
                 SettingsStore(bad_ver_path)
             self.assertEqual(ctx_ver.exception.code, "UNSUPPORTED_SCHEMA_VERSION")
+
+    def test_backward_compatibility_with_legacy_settings_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            legacy_path = Path(tmp_dir) / "settings.json"
+            legacy_doc = {
+                "schema_version": SCHEMA_VERSION,
+                "amnezia": {
+                    "container_name": "amnezia-awg2",
+                    "interface": "awg0",
+                    "gateway_ip": "10.8.1.1",
+                    "subnet": "10.8.1.0/24",
+                    "dns_ip": "10.8.1.1",
+                    "config_dir": "/opt/amnezia/awg",
+                    "last_sync_at": "",
+                },
+                "clients": [],
+                "interfaces": [],
+                "tables": [],
+                "ipsets": [
+                    {
+                        "id": "set_legacy",
+                        "name": "Legacy Static",
+                        "urls": ["https://example.invalid/list.txt"],
+                        "manual_entries": ["203.0.113.10"],
+                    }
+                ],
+                "routes": [],
+            }
+            legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
+
+            store = SettingsStore(legacy_path)
+            self.assertEqual(
+                store.get_dns(),
+                {
+                    "enabled": False,
+                    "upstream_servers": ["1.1.1.1", "8.8.8.8"],
+                    "listen_port": 5353,
+                    "block_doh_canaries": True,
+                },
+            )
+            self.assertEqual(store.list_domain_groups(), [])
+            self.assertEqual(
+                store.get_ipset("set_legacy"),
+                {
+                    "id": "set_legacy",
+                    "name": "Legacy Static",
+                    "mode": "static",
+                    "urls": ["https://example.invalid/list.txt"],
+                    "manual_entries": ["203.0.113.10"],
+                    "domain_group_ids": [],
+                    "dynamic_ttl": 86400,
+                },
+            )
 
 
 class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
@@ -573,6 +633,137 @@ class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
             self.assertEqual(store.list_ipsets(), [])
             self.assertEqual(store.list_routes(), [])
 
+    def test_dns_domain_groups_and_dynamic_ipsets_crud_and_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            settings_path = Path(tmp_dir) / "settings.json"
+            store = SettingsStore(settings_path)
+
+            # DNS get/update (partial & full)
+            self.assertFalse(store.get_dns()["enabled"])
+            updated_dns = store.update_dns({"enabled": True})
+            self.assertEqual(
+                updated_dns,
+                {
+                    "enabled": True,
+                    "upstream_servers": ["1.1.1.1", "8.8.8.8"],
+                    "listen_port": 5353,
+                    "block_doh_canaries": True,
+                },
+            )
+            updated_dns_2 = store.update_dns(
+                {
+                    "upstream_servers": ["9.9.9.9", "1.0.0.1", "9.9.9.9"],
+                    "listen_port": 5354,
+                    "block_doh_canaries": False,
+                }
+            )
+            self.assertEqual(
+                updated_dns_2,
+                {
+                    "enabled": True,
+                    "upstream_servers": ["9.9.9.9", "1.0.0.1"],
+                    "listen_port": 5354,
+                    "block_doh_canaries": False,
+                },
+            )
+
+            # Domain groups CRUD
+            dg_auto = store.create_domain_group(
+                {
+                    "name": "  YouTube  ",
+                    "manual_domains": ["*.youtube.com", "domain:youtu.be"],
+                }
+            )
+            self.assertRegex(dg_auto["id"], r"^dg_[0-9a-f]{8}$")
+            self.assertEqual(dg_auto["name"], "YouTube")
+            self.assertEqual(dg_auto["manual_domains"], ["youtube.com", "youtu.be"])
+            self.assertEqual(dg_auto["urls"], [])
+
+            dg_custom = store.create_domain_group(
+                {
+                    "id": "dg_openai",
+                    "name": "OpenAI",
+                    "urls": ["https://example.invalid/openai.txt"],
+                }
+            )
+            self.assertEqual(dg_custom["id"], "dg_openai")
+
+            with self.assertRaises(ConflictError) as ctx_dup_dg:
+                store.create_domain_group(
+                    {
+                        "id": "dg_openai",
+                        "name": "Dup",
+                        "manual_domains": ["openai.com"],
+                    }
+                )
+            self.assertEqual(ctx_dup_dg.exception.http_status, 409)
+            self.assertEqual(ctx_dup_dg.exception.code, "DUPLICATE_ID")
+
+            dg_updated = store.update_domain_group(
+                "dg_openai",
+                {
+                    "name": "OpenAI Updated",
+                    "urls": ["https://example.invalid/openai-v2.txt"],
+                    "manual_domains": ["chatgpt.com"],
+                },
+            )
+            self.assertEqual(dg_updated["name"], "OpenAI Updated")
+            self.assertEqual(dg_updated["manual_domains"], ["chatgpt.com"])
+
+            # Dynamic IPSet referencing domain groups
+            dyn_set = store.create_ipset(
+                name="YouTube Dyn",
+                mode="dynamic",
+                domain_group_ids=[dg_auto["id"], "dg_openai"],
+                dynamic_ttl=7200,
+                ipset_id="set_yt_dyn",
+            )
+            self.assertEqual(
+                dyn_set,
+                {
+                    "id": "set_yt_dyn",
+                    "name": "YouTube Dyn",
+                    "mode": "dynamic",
+                    "urls": [],
+                    "manual_entries": [],
+                    "domain_group_ids": [dg_auto["id"], "dg_openai"],
+                    "dynamic_ttl": 7200,
+                },
+            )
+
+            # Unknown domain group rejected
+            with self.assertRaises(BadRequestError) as ctx_unk_dg:
+                store.create_ipset(
+                    name="Bad Dyn",
+                    mode="dynamic",
+                    domain_group_ids=["dg_nonexistent"],
+                )
+            self.assertEqual(ctx_unk_dg.exception.code, "UNKNOWN_DOMAIN_GROUP")
+
+            # Deleting referenced domain group raises 409 Conflict
+            with self.assertRaises(ConflictError) as ctx_in_use:
+                store.delete_domain_group(dg_auto["id"])
+            self.assertEqual(ctx_in_use.exception.http_status, 409)
+            self.assertEqual(ctx_in_use.exception.code, "ENTITY_IN_USE")
+            self.assertEqual(ctx_in_use.exception.details["used_by"], ["set_yt_dyn"])
+
+            # Reload from disk preserves dns, domain_groups, dynamic ipsets
+            reloaded = SettingsStore(settings_path)
+            self.assertEqual(reloaded.get_snapshot(), store.get_snapshot())
+
+            # Unlink dg_auto from dyn_set -> deletion succeeds and returns deleted record
+            store.update_ipset(
+                "set_yt_dyn",
+                name="OpenAI Dyn",
+                mode="dynamic",
+                domain_group_ids=["dg_openai"],
+                dynamic_ttl=3600,
+            )
+            deleted_dg = store.delete_domain_group(dg_auto["id"])
+            self.assertEqual(deleted_dg["id"], dg_auto["id"])
+            with self.assertRaises(NotFoundError):
+                store.get_domain_group(dg_auto["id"])
+
     def test_not_found_errors_for_missing_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             store = SettingsStore(Path(tmp_dir) / "settings.json")
@@ -598,6 +789,12 @@ class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
                     manual_entries=["203.0.113.1"],
                 ),
                 lambda: store.delete_ipset("set_missing"),
+                lambda: store.get_domain_group("dg_missing"),
+                lambda: store.update_domain_group(
+                    "dg_missing",
+                    {"name": "X", "manual_domains": ["example.com"]},
+                ),
+                lambda: store.delete_domain_group("dg_missing"),
                 lambda: store.get_route("route_missing"),
                 lambda: store.get_route_warnings("route_missing"),
                 lambda: store.toggle_route("route_missing"),

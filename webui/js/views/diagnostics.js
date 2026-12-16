@@ -52,6 +52,21 @@ const ENV_DESCRIPTIONS = [
     label: 'Время жизни сессии администратора',
     format: (val) => `${val} с (${formatDuration(val)})`,
   },
+  {
+    key: 'DNS_UPSTREAM_SERVERS',
+    label: 'Upstream DNS-серверы по умолчанию для dnsmasq',
+    format: (val) => (Array.isArray(val) ? val.join(', ') : String(val)),
+  },
+  {
+    key: 'DNS_LISTEN_PORT',
+    label: 'Служебный порт dnsmasq по умолчанию',
+    format: (val) => String(val),
+  },
+  {
+    key: 'DNS_DYNAMIC_DEFAULT_TTL',
+    label: 'TTL записей динамического ipset по умолчанию',
+    format: (val) => `${val} с (${formatDuration(val)})`,
+  },
 ];
 
 const DIAGNOSTIC_SECTIONS = [
@@ -64,7 +79,100 @@ const DIAGNOSTIC_SECTIONS = [
   { key: 'ip_rule', label: 'ip rule' },
   { key: 'ip_route_main', label: 'ip route main' },
   { key: 'ip_route_mynet_tables', label: 'ip route (100..199)' },
+  { key: 'dnsmasq', label: 'dnsmasq' },
 ];
+
+const DEFAULT_DNS_UPSTREAMS = ['1.1.1.1', '8.8.8.8'];
+const DEFAULT_DNS_PORT = 5353;
+const MIN_DNS_PORT = 1024;
+const MAX_DNS_PORT = 65535;
+
+/**
+ * Проверяет корректность IPv4-адреса.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isValidIpv4(value) {
+  const parts = String(value ?? '').trim().split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return false;
+    }
+    const num = Number(part);
+    if (!Number.isInteger(num) || num < 0 || num > 255) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Разбирает список IPv4 upstream DNS-серверов (через запятую, пробел или перенос строки).
+ * @param {string} raw
+ * @returns {string[]}
+ */
+function parseUpstreamServers(raw) {
+  const tokens = String(raw ?? '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const result = [];
+  const seen = new Set();
+  for (const token of tokens) {
+    if (!seen.has(token)) {
+      seen.add(token);
+      result.push(token);
+    }
+  }
+  return result;
+}
+
+/**
+ * Извлекает конфигурацию и runtime-статус из ответа GET/PUT /api/dns.
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {{ config: Record<string, any>, runtime: Record<string, any> }}
+ */
+function extractDnsPayload(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const cfgSrc = src.dns && typeof src.dns === 'object' ? src.dns : src;
+  const rtSrc =
+    src.runtime && typeof src.runtime === 'object'
+      ? src.runtime
+      : src.status && typeof src.status === 'object'
+        ? src.status
+        : {};
+
+  const upstreams = Array.isArray(cfgSrc.upstream_servers) && cfgSrc.upstream_servers.length > 0
+    ? cfgSrc.upstream_servers.map((s) => String(s).trim()).filter(Boolean)
+    : DEFAULT_DNS_UPSTREAMS;
+
+  const listenPort = Number(cfgSrc.listen_port);
+
+  return {
+    config: {
+      enabled: Boolean(cfgSrc.enabled),
+      upstream_servers: upstreams,
+      listen_port:
+        Number.isInteger(listenPort) && listenPort >= MIN_DNS_PORT && listenPort <= MAX_DNS_PORT
+          ? listenPort
+          : DEFAULT_DNS_PORT,
+      block_doh_canaries:
+        typeof cfgSrc.block_doh_canaries === 'boolean' ? cfgSrc.block_doh_canaries : true,
+    },
+    runtime: {
+      running: Boolean(rtSrc.running),
+      pid: rtSrc.pid ?? null,
+      domains_count: Number(rtSrc.domains_count ?? rtSrc.domain_count ?? 0),
+      dynamic_ipsets_count: Number(
+        rtSrc.dynamic_ipsets_count ?? rtSrc.ipsets_count ?? rtSrc.dynamic_sets_count ?? 0
+      ),
+      last_error: rtSrc.last_error ? String(rtSrc.last_error) : '',
+    },
+  };
+}
 
 /**
  * Извлекает плоский список текстовых предупреждений из ответа status.warnings.
@@ -158,12 +266,16 @@ export function mountDiagnostics(container, ctx = {}) {
   let unmounted = false;
   let statusLoading = true;
   let diagLoading = true;
+  let dnsLoading = true;
   let applying = false;
   let refreshingAll = false;
   let changingPassword = false;
+  let savingDns = false;
+  let dnsDirty = false;
 
   let statusSeq = 0;
   let diagSeq = 0;
+  let dnsSeq = 0;
 
   /** @type {Record<string, any> | null} */
   let statusData = null;
@@ -174,6 +286,11 @@ export function mountDiagnostics(container, ctx = {}) {
   let diagData = null;
   /** @type {string | null} */
   let diagError = null;
+
+  /** @type {{ config: Record<string, any>, runtime: Record<string, any> } | null} */
+  let dnsState = null;
+  /** @type {string | null} */
+  let dnsError = null;
 
   let activeSectionKey = DIAGNOSTIC_SECTIONS[0].key;
 
@@ -219,6 +336,17 @@ export function mountDiagnostics(container, ctx = {}) {
           <div class="panel-body" id="diag-env-body" style="padding: 0;"></div>
         </article>
       </div>
+
+      <article class="panel-card mb-4">
+        <div class="panel-header">
+          <h3 class="panel-title">
+            ${icon('globe')}
+            <span>DNS-перехват (динамические IP-списки)</span>
+          </h3>
+          <div id="diag-dns-badge" class="flex items-center gap-2 flex-wrap"></div>
+        </div>
+        <div class="panel-body" id="diag-dns-body"></div>
+      </article>
 
       <article class="panel-card mb-4">
         <div class="panel-header">
@@ -356,6 +484,8 @@ export function mountDiagnostics(container, ctx = {}) {
   const amneziaBadgeEl = /** @type {HTMLElement} */ (container.querySelector('#diag-amnezia-badge'));
   const amneziaBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-amnezia-body'));
   const envBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-env-body'));
+  const dnsBadgeEl = /** @type {HTMLElement} */ (container.querySelector('#diag-dns-badge'));
+  const dnsBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-dns-body'));
 
   const terminalMetaEl = /** @type {HTMLElement} */ (container.querySelector('#diag-terminal-meta'));
   const refreshTermBtn = /** @type {HTMLButtonElement} */ (container.querySelector('#btn-diag-refresh-terminal'));
@@ -735,6 +865,397 @@ export function mountDiagnostics(container, ctx = {}) {
     }
   }
 
+  function renderDnsSection({ preserveFormValues = false } = {}) {
+    if (unmounted) {
+      return;
+    }
+
+    if (dnsLoading && !dnsState) {
+      dnsBadgeEl.innerHTML = '';
+      dnsBodyEl.innerHTML = renderLoadingState('Загрузка настроек DNS-перехвата…');
+      return;
+    }
+
+    if (dnsError && !dnsState) {
+      dnsBadgeEl.innerHTML = statusBadge('ERROR');
+      dnsBodyEl.innerHTML = `
+        <div class="alert-banner alert-banner-danger items-center justify-between flex-wrap">
+          <div class="flex items-center gap-2">
+            ${icon('alert')}
+            <span>${escapeHtml(dnsError)}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="reload-dns">
+            ${icon('refresh')}
+            <span>Повторить</span>
+          </button>
+        </div>
+      `;
+      return;
+    }
+
+    const cfg = dnsState?.config || {
+      enabled: false,
+      upstream_servers: DEFAULT_DNS_UPSTREAMS,
+      listen_port: DEFAULT_DNS_PORT,
+      block_doh_canaries: true,
+    };
+    const rt = dnsState?.runtime || {
+      running: false,
+      pid: null,
+      domains_count: 0,
+      dynamic_ipsets_count: 0,
+      last_error: '',
+    };
+
+    const pidSuffix = rt.pid !== null && rt.pid !== undefined && rt.pid !== '' ? ` (PID ${rt.pid})` : '';
+    const runtimeLabel = rt.running ? `Запущен${pidSuffix}` : 'Остановлен';
+
+    if (rt.running) {
+      dnsBadgeEl.innerHTML = `
+        <span class="badge badge-online"><span class="status-dot"></span>${escapeHtml(runtimeLabel)}</span>
+      `;
+    } else if (rt.last_error) {
+      dnsBadgeEl.innerHTML = `
+        <span class="badge badge-danger"><span class="status-dot"></span>Ошибка</span>
+      `;
+    } else {
+      dnsBadgeEl.innerHTML = `
+        <span class="badge badge-disabled"><span class="status-dot"></span>Остановлен</span>
+      `;
+    }
+
+    // Если пользователь редактирует поля и пришло фоновое обновление — обновляем только статусную шапку, не сбрасывая ввод
+    const existingForm = /** @type {HTMLFormElement | null} */ (
+      dnsBodyEl.querySelector('#diag-dns-form')
+    );
+    if (preserveFormValues && dnsDirty && existingForm) {
+      const statusBox = dnsBodyEl.querySelector('[data-dns-runtime-box]');
+      if (statusBox) {
+        statusBox.innerHTML = buildDnsRuntimeHtml(rt, runtimeLabel);
+      }
+      return;
+    }
+
+    const upstreamsText = Array.isArray(cfg.upstream_servers)
+      ? cfg.upstream_servers.join(', ')
+      : DEFAULT_DNS_UPSTREAMS.join(', ');
+
+    dnsBodyEl.innerHTML = `
+      <div data-dns-runtime-box class="mb-4">
+        ${buildDnsRuntimeHtml(rt, runtimeLabel)}
+      </div>
+
+      <form id="diag-dns-form" novalidate>
+        <div class="form-group">
+          <label class="flex items-center gap-3" for="diag-dns-enabled" style="cursor: pointer;">
+            <span class="toggle-switch">
+              <input
+                type="checkbox"
+                id="diag-dns-enabled"
+                name="enabled"
+                ${cfg.enabled ? 'checked' : ''}
+              >
+              <span class="toggle-slider"></span>
+            </span>
+            <span>
+              <strong>Включить прозрачный DNS-перехват (<span class="mono">dnsmasq</span> + <span class="mono">REDIRECT :53</span>)</strong>
+              <span class="cell-sub" style="display: block;">
+                Перенаправляет DNS-запросы клиентов (UDP/TCP :53) на локальный <span class="mono">dnsmasq</span> для наполнения динамических IP-списков.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="diag-dns-upstreams">
+              <span>Upstream DNS-серверы (IPv4)</span>
+              <span class="text-muted">через запятую или с новой строки</span>
+            </label>
+            <textarea
+              id="diag-dns-upstreams"
+              name="upstream_servers"
+              class="form-textarea mono"
+              rows="2"
+              style="min-height: 68px;"
+              placeholder="1.1.1.1, 8.8.8.8"
+            >${escapeHtml(upstreamsText)}</textarea>
+            <p class="form-hint">
+              Внешние IPv4 DNS-серверы, на которые <span class="mono">dnsmasq</span> пересылает запросы через таблицу <span class="mono">main</span>.
+            </p>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="diag-dns-port">
+              <span>Служебный порт <span class="mono">dnsmasq</span></span>
+              <span class="text-muted mono">${MIN_DNS_PORT}..${MAX_DNS_PORT}</span>
+            </label>
+            <input
+              id="diag-dns-port"
+              name="listen_port"
+              type="number"
+              class="form-input mono"
+              min="${MIN_DNS_PORT}"
+              max="${MAX_DNS_PORT}"
+              step="1"
+              value="${escapeHtml(cfg.listen_port)}"
+            >
+            <p class="form-hint">
+              Локальный порт внутри контейнера Amnezia (по умолчанию <span class="mono">5353</span>).
+            </p>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="checklist-item" for="diag-dns-block-doh" style="padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-canvas);">
+            <span class="checklist-item-left">
+              <input
+                type="checkbox"
+                id="diag-dns-block-doh"
+                name="block_doh_canaries"
+                ${cfg.block_doh_canaries ? 'checked' : ''}
+              >
+              <span>
+                <strong>Блокировать DoH canary-домены (<span class="mono">Firefox</span> / <span class="mono">Safari</span>)</strong>
+                <span class="cell-sub" style="display: block;">
+                  Возвращает <span class="mono">NXDOMAIN</span> для <span class="mono">use-application-dns.net</span>, <span class="mono">mask.icloud.com</span> и <span class="mono">mask-h2.icloud.com</span>, чтобы браузеры не обходили локальный DNS.
+                </span>
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div class="alert-banner alert-banner-info mb-3">
+          ${icon('info')}
+          <div>
+            <strong>Ограничение DoH / Private DNS на клиентах:</strong>
+            зашифрованный DNS в браузере (DoH :443), Android Private DNS (DoT :853) и iCloud Private Relay идут мимо порта 53 и не перехватываются <span class="mono">dnsmasq</span>. Для работы динамических IP-списков отключите DoH / Private DNS на клиентских устройствах.
+          </div>
+        </div>
+
+        <div id="diag-dns-error" class="alert-banner alert-banner-danger mb-3 hidden" role="alert"></div>
+
+        <div class="flex items-center gap-3 flex-wrap">
+          <button type="submit" id="btn-dns-save" class="btn btn-primary" ${savingDns ? 'disabled' : ''}>
+            ${savingDns ? '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>' : `${icon('check')}<span>Сохранить и применить</span>`}
+          </button>
+        </div>
+      </form>
+    `;
+  }
+
+  /**
+   * Формирует HTML-блок runtime-статуса dnsmasq.
+   * @param {Record<string, any>} rt
+   * @param {string} runtimeLabel
+   * @returns {string}
+   */
+  function buildDnsRuntimeHtml(rt, runtimeLabel) {
+    const domainsCount = Number(rt.domains_count ?? 0);
+    const setsCount = Number(rt.dynamic_ipsets_count ?? 0);
+    const errHtml = rt.last_error
+      ? `
+        <div class="alert-banner alert-banner-danger mt-3">
+          ${icon('alert')}
+          <div><strong>Ошибка dnsmasq:</strong> ${escapeHtml(rt.last_error)}</div>
+        </div>
+      `
+      : '';
+
+    return `
+      <div class="kv-grid">
+        <div class="kv-item">
+          <div class="kv-key">Статус dnsmasq</div>
+          <div class="kv-val mono">${escapeHtml(runtimeLabel)}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Привязанных доменов</div>
+          <div class="kv-val mono">${escapeHtml(domainsCount.toLocaleString('ru-RU'))}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Динамических IP-списков</div>
+          <div class="kv-val mono">${escapeHtml(setsCount.toLocaleString('ru-RU'))}</div>
+        </div>
+      </div>
+      ${errHtml}
+    `;
+  }
+
+  function showDnsFormError(message) {
+    const errEl = dnsBodyEl.querySelector('#diag-dns-error');
+    if (!errEl) {
+      return;
+    }
+    if (!message) {
+      errEl.classList.add('hidden');
+      errEl.innerHTML = '';
+      return;
+    }
+    errEl.innerHTML = `${icon('alert')}<span>${escapeHtml(message)}</span>`;
+    errEl.classList.remove('hidden');
+  }
+
+  async function loadDnsSettings({ silent = false } = {}) {
+    const seq = ++dnsSeq;
+    if (!silent && !dnsState) {
+      dnsLoading = true;
+      dnsError = null;
+      renderDnsSection();
+    }
+
+    try {
+      const res = await api.getDnsSettings();
+      if (unmounted || seq !== dnsSeq) {
+        return;
+      }
+      dnsState = extractDnsPayload(res);
+      dnsLoading = false;
+      dnsError = null;
+      renderDnsSection({ preserveFormValues: silent });
+    } catch (err) {
+      if (unmounted || seq !== dnsSeq) {
+        return;
+      }
+      const message = formatApiError(err);
+      dnsLoading = false;
+      dnsError = message;
+      if (silent && dnsState) {
+        showToast(message, 'error');
+      } else {
+        renderDnsSection();
+      }
+    }
+  }
+
+  async function handleDnsSubmit(event) {
+    event.preventDefault();
+    if (savingDns || unmounted) {
+      return;
+    }
+
+    showDnsFormError('');
+
+    const form = /** @type {HTMLFormElement | null} */ (
+      dnsBodyEl.querySelector('#diag-dns-form')
+    );
+    const enabledInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#diag-dns-enabled')
+    );
+    const upstreamsInput = /** @type {HTMLTextAreaElement | null} */ (
+      form?.querySelector('#diag-dns-upstreams')
+    );
+    const portInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#diag-dns-port')
+    );
+    const blockDohInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#diag-dns-block-doh')
+    );
+    const saveBtn = /** @type {HTMLButtonElement | null} */ (
+      form?.querySelector('#btn-dns-save')
+    );
+
+    const enabled = Boolean(enabledInput?.checked);
+    const upstreamServers = parseUpstreamServers(upstreamsInput?.value || '');
+    const portRaw = (portInput?.value || '').trim();
+    const listenPort = Number(portRaw);
+    const blockDohCanaries = Boolean(blockDohInput?.checked);
+
+    if (upstreamServers.length === 0) {
+      showDnsFormError('Укажите хотя бы один IPv4-адрес upstream DNS-сервера (например: 1.1.1.1, 8.8.8.8).');
+      upstreamsInput?.focus();
+      return;
+    }
+
+    for (const srv of upstreamServers) {
+      if (!isValidIpv4(srv)) {
+        showDnsFormError(`Некорректный IPv4-адрес upstream DNS-сервера: ${srv}`);
+        upstreamsInput?.focus();
+        return;
+      }
+    }
+
+    if (
+      !portRaw ||
+      !Number.isInteger(listenPort) ||
+      listenPort < MIN_DNS_PORT ||
+      listenPort > MAX_DNS_PORT
+    ) {
+      showDnsFormError(
+        `Служебный порт dnsmasq должен быть целым числом от ${MIN_DNS_PORT} до ${MAX_DNS_PORT}.`
+      );
+      portInput?.focus();
+      return;
+    }
+
+    savingDns = true;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML =
+        '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>';
+    }
+
+    try {
+      const res = await api.updateDnsSettings({
+        enabled,
+        upstream_servers: upstreamServers,
+        listen_port: listenPort,
+        block_doh_canaries: blockDohCanaries,
+      });
+      if (unmounted) {
+        return;
+      }
+
+      dnsDirty = false;
+      if (res && typeof res === 'object') {
+        dnsState = extractDnsPayload(res);
+      }
+
+      const applyErrors = Array.isArray(res?.apply?.errors) ? res.apply.errors.filter(Boolean) : [];
+      if (applyErrors.length > 0) {
+        showToast(
+          `Настройки DNS сохранены, но применение завершилось с ошибкой: ${applyErrors[0]}`,
+          'warning',
+          7500
+        );
+      } else {
+        showToast(
+          enabled
+            ? 'Настройки DNS-перехвата сохранены и применены.'
+            : 'DNS-перехват отключён, правила применены.',
+          'success'
+        );
+      }
+
+      renderDnsSection();
+
+      await Promise.all([
+        loadDnsSettings({ silent: true }),
+        loadStatus({ silent: true }),
+        loadDiagnostics({ silent: true }),
+      ]);
+      if (typeof ctx.refreshStatus === 'function') {
+        ctx.refreshStatus().catch(() => {});
+      }
+    } catch (err) {
+      if (!unmounted) {
+        const msg = formatApiError(err);
+        showDnsFormError(msg);
+        showToast(msg, 'error', 6500);
+      }
+    } finally {
+      savingDns = false;
+      if (!unmounted) {
+        const currentBtn = /** @type {HTMLButtonElement | null} */ (
+          dnsBodyEl.querySelector('#btn-dns-save')
+        );
+        if (currentBtn) {
+          currentBtn.disabled = false;
+          currentBtn.innerHTML = `${icon('check')}<span>Сохранить и применить</span>`;
+        }
+      }
+    }
+  }
+
   async function refreshAll({ silent = false } = {}) {
     if (refreshingAll || unmounted) {
       return;
@@ -748,6 +1269,7 @@ export function mountDiagnostics(container, ctx = {}) {
     try {
       await Promise.all([
         loadStatus({ silent }),
+        loadDnsSettings({ silent }),
         loadDiagnostics({ silent }),
       ]);
     } finally {
@@ -785,6 +1307,7 @@ export function mountDiagnostics(container, ctx = {}) {
       }
       await Promise.all([
         loadStatus({ silent: true }),
+        loadDnsSettings({ silent: true }),
         loadDiagnostics({ silent: true }),
       ]);
       if (typeof ctx.refreshStatus === 'function') {
@@ -953,11 +1476,37 @@ export function mountDiagnostics(container, ctx = {}) {
     }
   };
 
+  const onDnsBodySubmit = (event) => {
+    const target = event.target;
+    if (target instanceof HTMLFormElement && target.id === 'diag-dns-form') {
+      handleDnsSubmit(event);
+    }
+  };
+
+  const onDnsBodyClick = (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (target.closest('[data-action="reload-dns"]')) {
+      loadDnsSettings({ silent: false });
+    }
+  };
+
+  const onDnsBodyInput = () => {
+    dnsDirty = true;
+    showDnsFormError('');
+  };
+
   refreshAllBtn.addEventListener('click', onRefreshAllClick);
   applyBtn.addEventListener('click', handleApply);
   refreshTermBtn.addEventListener('click', onRefreshTerminalClick);
   copyBtn.addEventListener('click', onCopyClick);
   tabsEl.addEventListener('click', onTabsClick);
+  dnsBodyEl.addEventListener('submit', onDnsBodySubmit);
+  dnsBodyEl.addEventListener('click', onDnsBodyClick);
+  dnsBodyEl.addEventListener('input', onDnsBodyInput);
+  dnsBodyEl.addEventListener('change', onDnsBodyInput);
   passwordForm.addEventListener('submit', handlePasswordSubmit);
   passwordForm.addEventListener('click', onPasswordFormClick);
   currentPasswordInput.addEventListener('input', onPasswordInput);
@@ -966,6 +1515,7 @@ export function mountDiagnostics(container, ctx = {}) {
 
   // Первичная загрузка данных
   loadStatus({ silent: false });
+  loadDnsSettings({ silent: false });
   loadDiagnostics({ silent: false });
 
   return {
@@ -977,6 +1527,10 @@ export function mountDiagnostics(container, ctx = {}) {
       refreshTermBtn.removeEventListener('click', onRefreshTerminalClick);
       copyBtn.removeEventListener('click', onCopyClick);
       tabsEl.removeEventListener('click', onTabsClick);
+      dnsBodyEl.removeEventListener('submit', onDnsBodySubmit);
+      dnsBodyEl.removeEventListener('click', onDnsBodyClick);
+      dnsBodyEl.removeEventListener('input', onDnsBodyInput);
+      dnsBodyEl.removeEventListener('change', onDnsBodyInput);
       passwordForm.removeEventListener('submit', handlePasswordSubmit);
       passwordForm.removeEventListener('click', onPasswordFormClick);
       currentPasswordInput.removeEventListener('input', onPasswordInput);

@@ -7,6 +7,17 @@ from dataclasses import dataclass
 import ipaddress
 import logging
 import os
+import re
+
+from mynet.constants import (
+    DEFAULT_DNS_LISTEN_PORT,
+    DEFAULT_DNS_UPSTREAM_SERVERS,
+    DEFAULT_DYNAMIC_IPSET_TTL,
+    MAX_DNS_LISTEN_PORT,
+    MAX_DYNAMIC_IPSET_TTL,
+    MIN_DNS_LISTEN_PORT,
+    MIN_DYNAMIC_IPSET_TTL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +41,9 @@ class EnvConfig:
     healthcheck_ping_target: str = DEFAULT_HEALTHCHECK_PING_TARGET
     webui_port: int = DEFAULT_WEBUI_PORT
     session_ttl: int = DEFAULT_SESSION_TTL
+    dns_upstream_servers: tuple[str, ...] = DEFAULT_DNS_UPSTREAM_SERVERS
+    dns_listen_port: int = DEFAULT_DNS_LISTEN_PORT
+    dns_dynamic_default_ttl: int = DEFAULT_DYNAMIC_IPSET_TTL
 
     def to_env_dict(self) -> dict[str, int | str]:
         """Return uppercase environment variable mapping."""
@@ -41,6 +55,9 @@ class EnvConfig:
             "HEALTHCHECK_PING_TARGET": self.healthcheck_ping_target,
             "WEBUI_PORT": self.webui_port,
             "SESSION_TTL": self.session_ttl,
+            "DNS_UPSTREAM_SERVERS": ",".join(self.dns_upstream_servers),
+            "DNS_LISTEN_PORT": self.dns_listen_port,
+            "DNS_DYNAMIC_DEFAULT_TTL": self.dns_dynamic_default_ttl,
         }
 
 
@@ -113,6 +130,49 @@ def _parse_ipv4(
     return str(addr)
 
 
+def _parse_ipv4_list(
+    env: Mapping[str, str],
+    var_name: str,
+    default: tuple[str, ...],
+    *,
+    strict: bool,
+) -> tuple[str, ...]:
+    raw = env.get(var_name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    if not stripped:
+        return default
+
+    tokens = [tok for tok in re.split(r"[\s,]+", stripped) if tok]
+    if not tokens:
+        msg = f"Empty IPv4 list for {var_name}: {raw!r}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning("%s; falling back to default %r", msg, default)
+        return default
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        try:
+            normalized = str(ipaddress.IPv4Address(token))
+        except ValueError as exc:
+            msg = (
+                f"Invalid IPv4 address {token!r} in {var_name}: {raw!r} "
+                "(expected comma/space-separated IPv4 addresses without subnet masks)"
+            )
+            if strict:
+                raise ValueError(msg) from exc
+            logger.warning("%s; falling back to default %r", msg, default)
+            return default
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+
+    return tuple(result)
+
+
 def load_env_config(
     environ: Mapping[str, str] | None = None,
     *,
@@ -174,6 +234,28 @@ def load_env_config(
             "SESSION_TTL",
             DEFAULT_SESSION_TTL,
             min_value=60,
+            strict=strict,
+        ),
+        dns_upstream_servers=_parse_ipv4_list(
+            env,
+            "DNS_UPSTREAM_SERVERS",
+            DEFAULT_DNS_UPSTREAM_SERVERS,
+            strict=strict,
+        ),
+        dns_listen_port=_parse_int(
+            env,
+            "DNS_LISTEN_PORT",
+            DEFAULT_DNS_LISTEN_PORT,
+            min_value=MIN_DNS_LISTEN_PORT,
+            max_value=MAX_DNS_LISTEN_PORT,
+            strict=strict,
+        ),
+        dns_dynamic_default_ttl=_parse_int(
+            env,
+            "DNS_DYNAMIC_DEFAULT_TTL",
+            DEFAULT_DYNAMIC_IPSET_TTL,
+            min_value=MIN_DYNAMIC_IPSET_TTL,
+            max_value=MAX_DYNAMIC_IPSET_TTL,
             strict=strict,
         ),
     )

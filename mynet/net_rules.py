@@ -17,6 +17,7 @@ from mynet.constants import (
     DEFAULT_AMNEZIA_GATEWAY_IP,
     DEFAULT_AMNEZIA_INTERFACE,
     DEFAULT_AMNEZIA_SUBNET,
+    DEFAULT_DNS_LISTEN_PORT,
     DIR_DIRECT_MARK,
     DIR_LOCAL_MARK,
     DIR_ROUTE_MAX_INDEX,
@@ -1241,6 +1242,43 @@ def build_network_plan(
                 port_str,
                 "-j",
                 "MASQUERADE",
+            ]
+        )
+
+    dns_cfg = settings.get("dns")
+    if isinstance(dns_cfg, Mapping) and dns_cfg.get("enabled") is True:
+        listen_port = int(dns_cfg.get("listen_port") or DEFAULT_DNS_LISTEN_PORT)
+        listen_port_str = str(listen_port)
+        nat_rules.append(
+            [
+                "-A",
+                IPTABLES_NAT_PREROUTING_CHAIN,
+                "-i",
+                amz_iface,
+                "-p",
+                "udp",
+                "--dport",
+                "53",
+                "-j",
+                "REDIRECT",
+                "--to-ports",
+                listen_port_str,
+            ]
+        )
+        nat_rules.append(
+            [
+                "-A",
+                IPTABLES_NAT_PREROUTING_CHAIN,
+                "-i",
+                amz_iface,
+                "-p",
+                "tcp",
+                "--dport",
+                "53",
+                "-j",
+                "REDIRECT",
+                "--to-ports",
+                listen_port_str,
             ]
         )
 

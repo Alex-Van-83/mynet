@@ -27,8 +27,10 @@ from mynet.api import (
 )
 from mynet.apply_engine import ApplyEngine
 from mynet.auth import AuthManager
-from mynet.constants import DIR_DIRECT_MARK, DIR_LOCAL_MARK
+from mynet.constants import DIR_DIRECT_MARK, DIR_LOCAL_MARK, DNSMASQ_CONF_PATH, DNSMASQ_PID_PATH
+from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
+from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.healthcheck import HealthMonitor
 from mynet.ipset_manager import IPSetManager
@@ -110,6 +112,9 @@ class _MockDockerRunner:
             "AllowedIPs = 10.8.1.4/32\n"
         )
         self.commands: list[list[str]] = []
+        self.dnsmasq_pid: int | None = None
+        self.dnsmasq_conf: str = ""
+        self.ipset_counts: dict[str, int] = {"mynet_set_main": 0}
 
     def __call__(
         self,
@@ -229,9 +234,52 @@ class _MockDockerRunner:
         if inner[:2] == ["sh", "-c"] and "command -v ipset" in inner[2]:
             return CommandResult(0, "", "")
 
+        if inner[:2] == ["sh", "-c"] and "command -v dnsmasq" in inner[2]:
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["sh", "-c"] and "cat >" in inner[2] and DNSMASQ_CONF_PATH in inner[2]:
+            self.dnsmasq_conf = input_text or ""
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["sh", "-c"] and DNSMASQ_PID_PATH in inner[2] and "rm -f" in inner[2]:
+            self.dnsmasq_pid = None
+            self.dnsmasq_conf = ""
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["sh", "-c"] and DNSMASQ_PID_PATH in inner[2] and "kill -0" in inner[2]:
+            if self.dnsmasq_pid is not None:
+                return CommandResult(0, f"{self.dnsmasq_pid}\n", "")
+            return CommandResult(0, "", "")
+
+        if inner[0] == "dnsmasq":
+            self.dnsmasq_pid = 5678
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["ipset", "create"] and len(inner) >= 3:
+            self.ipset_counts.setdefault(inner[2], 0)
+            return CommandResult(0, "", "")
+
+        if inner[:2] == ["ipset", "flush"] and len(inner) >= 3:
+            self.ipset_counts[inner[2]] = 0
+            return CommandResult(0, "", "")
+
         if inner[:2] == ["ipset", "list"]:
             if "-n" in inner:
-                return CommandResult(0, "mynet_set_main\n", "")
+                return CommandResult(0, "\n".join(sorted(self.ipset_counts)) + "\n", "")
+            if "-t" in inner:
+                if len(inner) >= 4 and inner[2] != "-t":
+                    target = inner[2]
+                    cnt = self.ipset_counts.get(target, 0)
+                    return CommandResult(
+                        0,
+                        f"Name: {target}\nType: hash:net\nNumber of entries: {cnt}\n",
+                        "",
+                    )
+                blocks = [
+                    f"Name: {name}\nType: hash:net\nNumber of entries: {cnt}\n"
+                    for name, cnt in sorted(self.ipset_counts.items())
+                ]
+                return CommandResult(0, "\n".join(blocks), "")
             return CommandResult(0, "Name: mynet_set_main\nType: hash:net\n", "")
 
         if inner[:2] == ["ipset", "restore"]:
@@ -407,11 +455,24 @@ class TestMyNetAPI(unittest.TestCase):
             ipsets_dir=self.tmp_dir / "data" / "ipsets",
             env=self.env,
         )
+        self.dg_fetch_responses: dict[str, str] = {
+            "https://example.invalid/domains.txt": "*.googlevideo.com\nyoutu.be\n",
+            "https://example.invalid/domains_v2.txt": "youtube.com\nytimg.com\ngooglevideo.com\n",
+        }
+        self.domain_group_manager = DomainGroupManager(
+            groups_dir=self.tmp_dir / "data" / "domain_groups",
+            env=self.env,
+            fetcher=lambda url, timeout, max_bytes: self.dg_fetch_responses[url],
+            lock=self.store.lock,
+        )
+        self.dns_manager = DnsManager(self.docker)
         self.apply_engine = ApplyEngine(
             self.store,
             self.docker,
             self.ipset_manager,
             env=self.env,
+            domain_group_manager=self.domain_group_manager,
+            dns_manager=self.dns_manager,
             runtime_state_path=self.tmp_dir / "data" / "runtime_state.json",
         )
         self.metrics_db = MetricsDB(self.tmp_dir / "data" / "metrics.db")
@@ -1961,6 +2022,299 @@ class TestMyNetAPI(unittest.TestCase):
         # Configuration change remains safely saved in settings.json for the next apply
         saved_names = [r["name"] for r in self.store.list_routes()]
         self.assertIn("Persisted Offline Route", saved_names)
+
+    def test_domain_groups_crud_refresh_auth_and_conflict(self) -> None:
+        # 401 without session cookie
+        self.assertEqual(self._request("GET", "/api/domain-groups").status, 401)
+        self.assertEqual(
+            self._request("POST", "/api/domain-groups", json_body={"name": "NoAuth"}).status,
+            401,
+        )
+
+        _, cookie = self._login()
+
+        # GET /api/domain-groups initially empty with dns_enabled=False
+        list_empty = self._request("GET", "/api/domain-groups", cookie=cookie)
+        self.assertEqual(list_empty.status, 200)
+        self.assertEqual(list_empty.json()["domain_groups"], [])
+        self.assertFalse(list_empty.json()["dns_enabled"])
+
+        # POST /api/domain-groups -> 400 on invalid payload (no urls and no manual_domains)
+        bad_create = self._request(
+            "POST",
+            "/api/domain-groups",
+            json_body={"name": "Empty DG", "urls": [], "manual_domains": []},
+            cookie=cookie,
+        )
+        self.assertEqual(bad_create.status, 400)
+
+        # POST /api/domain-groups -> 201 Created with URL fetch + manual domains
+        created = self._request(
+            "POST",
+            "/api/domain-groups",
+            json_body={
+                "id": "dg_yt",
+                "name": "YouTube",
+                "urls": ["https://example.invalid/domains.txt"],
+                "manual_domains": ["youtube.com"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(created.status, 201)
+        created_body = created.json()
+        self.assertEqual(created_body["domain_group"]["id"], "dg_yt")
+        self.assertEqual(created_body["domain_group"]["domain_count"], 3)
+        self.assertIsNone(created_body["domain_group"]["last_error"])
+        self.assertTrue((self.domain_group_manager.groups_dir / "dg_yt.domains").exists())
+
+        # GET /api/domain-groups returns enriched runtime status
+        listed = self._request("GET", "/api/domain-groups", cookie=cookie)
+        self.assertEqual(listed.status, 200)
+        self.assertEqual(len(listed.json()["domain_groups"]), 1)
+        self.assertEqual(listed.json()["domain_groups"][0]["domain_count"], 3)
+
+        # PUT /api/domain-groups/{id} -> 200 OK and 404 for unknown
+        updated = self._request(
+            "PUT",
+            "/api/domain-groups/dg_yt",
+            json_body={
+                "name": "YouTube Updated",
+                "urls": ["https://example.invalid/domains_v2.txt"],
+                "manual_domains": ["music.youtube.com"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(updated.status, 200)
+        self.assertEqual(updated.json()["domain_group"]["name"], "YouTube Updated")
+        self.assertEqual(updated.json()["domain_group"]["domain_count"], 4)
+
+        self.assertEqual(
+            self._request(
+                "PUT",
+                "/api/domain-groups/nonexistent",
+                json_body={"name": "X", "manual_domains": ["a.com"]},
+                cookie=cookie,
+            ).status,
+            404,
+        )
+
+        # POST /api/domain-groups/{id}/refresh -> 200 OK (and 404 for unknown)
+        self.dg_fetch_responses["https://example.invalid/domains_v2.txt"] = "youtube.com\n"
+        refreshed = self._request(
+            "POST",
+            "/api/domain-groups/dg_yt/refresh",
+            cookie=cookie,
+        )
+        self.assertEqual(refreshed.status, 200)
+        self.assertEqual(refreshed.json()["domain_group"]["domain_count"], 2)
+        self.assertEqual(
+            self._request("POST", "/api/domain-groups/missing/refresh", cookie=cookie).status,
+            404,
+        )
+
+        # Bind dg_yt to a dynamic ipset -> DELETE must return 409 Conflict
+        dyn_resp = self._request(
+            "POST",
+            "/api/ipsets",
+            json_body={
+                "id": "yt_dyn",
+                "name": "YouTube Dyn",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_yt"],
+                "dynamic_ttl": 3600,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(dyn_resp.status, 201)
+
+        conflict_del = self._request("DELETE", "/api/domain-groups/dg_yt", cookie=cookie)
+        self.assertEqual(conflict_del.status, 409)
+        self.assertEqual(conflict_del.json()["code"], "ENTITY_IN_USE")
+
+        # Remove dynamic ipset, then DELETE /api/domain-groups/dg_yt succeeds and cleans cache files
+        self.assertEqual(self._request("DELETE", "/api/ipsets/yt_dyn", cookie=cookie).status, 200)
+        ok_del = self._request("DELETE", "/api/domain-groups/dg_yt", cookie=cookie)
+        self.assertEqual(ok_del.status, 200)
+        self.assertTrue(ok_del.json()["ok"])
+        self.assertEqual(ok_del.json()["deleted_id"], "dg_yt")
+        self.assertFalse((self.domain_group_manager.groups_dir / "dg_yt.domains").exists())
+        self.assertEqual(
+            self._request("DELETE", "/api/domain-groups/dg_yt", cookie=cookie).status,
+            404,
+        )
+
+    def test_dns_get_and_put_endpoints(self) -> None:
+        self.assertEqual(self._request("GET", "/api/dns").status, 401)
+        self.assertEqual(
+            self._request("PUT", "/api/dns", json_body={"enabled": True}).status,
+            401,
+        )
+
+        _, cookie = self._login()
+
+        # GET /api/dns default state
+        get_resp = self._request("GET", "/api/dns", cookie=cookie)
+        self.assertEqual(get_resp.status, 200)
+        get_body = get_resp.json()
+        self.assertFalse(get_body["dns"]["enabled"])
+        self.assertFalse(get_body["status"]["running"])
+
+        # PUT /api/dns validation error -> 400
+        bad_dns = self._request(
+            "PUT",
+            "/api/dns",
+            json_body={"listen_port": 80},
+            cookie=cookie,
+        )
+        self.assertEqual(bad_dns.status, 400)
+
+        # Create domain group + dynamic ipset, then enable DNS via PUT /api/dns
+        self._request(
+            "POST",
+            "/api/domain-groups",
+            json_body={
+                "id": "dg_ai",
+                "name": "AI",
+                "manual_domains": ["openai.com", "chatgpt.com"],
+            },
+            cookie=cookie,
+        )
+        self._request(
+            "POST",
+            "/api/ipsets",
+            json_body={
+                "id": "ai_dyn",
+                "name": "AI Dyn",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_ai"],
+                "dynamic_ttl": 7200,
+            },
+            cookie=cookie,
+        )
+
+        put_on = self._request(
+            "PUT",
+            "/api/dns",
+            json_body={
+                "enabled": True,
+                "upstream_servers": ["1.1.1.1", "9.9.9.9"],
+                "listen_port": 5353,
+                "block_doh_canaries": True,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(put_on.status, 200)
+        put_on_body = put_on.json()
+        self.assertTrue(put_on_body["dns"]["enabled"])
+        self.assertTrue(put_on_body["status"]["running"])
+        self.assertEqual(put_on_body["status"]["pid"], 5678)
+        self.assertEqual(put_on_body["status"]["bound_domains_count"], 2)
+        self.assertEqual(put_on_body["status"]["dynamic_ipsets_count"], 1)
+        self.assertTrue(put_on_body["apply"]["ok"])
+        self.assertIn("ipset=/chatgpt.com/openai.com/mynet_ai_dyn", self.runner.dnsmasq_conf)
+
+        # Updating domain group while dns.enabled=True rebuilds dnsmasq config automatically
+        self._request(
+            "PUT",
+            "/api/domain-groups/dg_ai",
+            json_body={"manual_domains": ["openai.com", "chatgpt.com", "claude.ai"]},
+            cookie=cookie,
+        )
+        self.assertIn("claude.ai", self.runner.dnsmasq_conf)
+
+        # Turn DNS off via PUT /api/dns
+        put_off = self._request(
+            "PUT",
+            "/api/dns",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(put_off.status, 200)
+        self.assertFalse(put_off.json()["dns"]["enabled"])
+        self.assertFalse(put_off.json()["status"]["running"])
+
+    def test_dynamic_ipsets_live_counts_refresh_rejected_and_flush(self) -> None:
+        self.assertEqual(self._request("POST", "/api/ipsets/any/flush").status, 401)
+
+        _, cookie = self._login()
+
+        # Create static ipset and domain group + dynamic ipset
+        static_resp = self._request(
+            "POST",
+            "/api/ipsets",
+            json_body={
+                "id": "static_one",
+                "name": "Static One",
+                "mode": "static",
+                "manual_entries": ["203.0.113.10"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(static_resp.status, 201)
+
+        self._request(
+            "POST",
+            "/api/domain-groups",
+            json_body={"id": "dg_soc", "name": "Social", "manual_domains": ["x.com"]},
+            cookie=cookie,
+        )
+        dyn_resp = self._request(
+            "POST",
+            "/api/ipsets",
+            json_body={
+                "id": "dyn_soc",
+                "name": "Dynamic Social",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_soc"],
+                "dynamic_ttl": 3600,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(dyn_resp.status, 201)
+        self.assertIn("apply", dyn_resp.json())
+
+        # Simulate kernel accumulating 17 IPs in mynet_dyn_soc
+        self.runner.ipset_counts["mynet_dyn_soc"] = 17
+
+        # GET /api/ipsets returns live kernel count for dynamic ipset
+        list_resp = self._request("GET", "/api/ipsets", cookie=cookie)
+        self.assertEqual(list_resp.status, 200)
+        by_id = {item["id"]: item for item in list_resp.json()["ipsets"]}
+        self.assertEqual(by_id["dyn_soc"]["entry_count"], 17)
+        self.assertEqual(by_id["static_one"]["entry_count"], 1)
+
+        # POST /api/ipsets/{id}/refresh on dynamic ipset -> 400 Bad Request
+        bad_refresh = self._request("POST", "/api/ipsets/dyn_soc/refresh", cookie=cookie)
+        self.assertEqual(bad_refresh.status, 400)
+        self.assertEqual(bad_refresh.json()["code"], "INVALID_IPSET_MODE")
+
+        # POST /api/ipsets/{id}/flush on static ipset -> 400 Bad Request
+        bad_flush = self._request("POST", "/api/ipsets/static_one/flush", cookie=cookie)
+        self.assertEqual(bad_flush.status, 400)
+        self.assertEqual(bad_flush.json()["code"], "INVALID_IPSET_MODE")
+
+        # POST /api/ipsets/{id}/flush on nonexistent -> 404 Not Found
+        self.assertEqual(
+            self._request("POST", "/api/ipsets/missing_set/flush", cookie=cookie).status,
+            404,
+        )
+
+        # POST /api/ipsets/{id}/flush on dynamic ipset -> 200 OK and resets kernel count to 0
+        ok_flush = self._request("POST", "/api/ipsets/dyn_soc/flush", cookie=cookie)
+        self.assertEqual(ok_flush.status, 200)
+        self.assertEqual(ok_flush.json()["ipset"]["entry_count"], 0)
+        self.assertEqual(self.runner.ipset_counts["mynet_dyn_soc"], 0)
+
+        # PUT /api/ipsets/{id} updates dynamic_ttl and triggers apply
+        upd_dyn = self._request(
+            "PUT",
+            "/api/ipsets/dyn_soc",
+            json_body={"dynamic_ttl": 14400},
+            cookie=cookie,
+        )
+        self.assertEqual(upd_dyn.status, 200)
+        self.assertEqual(upd_dyn.json()["ipset"]["dynamic_ttl"], 14400)
+        self.assertIn("apply", upd_dyn.json())
 
 
 if __name__ == "__main__":

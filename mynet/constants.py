@@ -35,6 +35,24 @@ IPSET_ID_MAX_LEN: int = 20
 IPSET_ID_REGEX: str = r"^[a-z0-9_]{1,20}$"
 IPSET_MIN_MAXELEM: int = 262144
 IPSET_MAXELEM_FACTOR: float = 1.5
+IPSET_MODES: tuple[str, ...] = ("static", "dynamic")
+DEFAULT_IPSET_MODE: str = "static"
+DEFAULT_DYNAMIC_IPSET_TTL: int = 86400
+MIN_DYNAMIC_IPSET_TTL: int = 60
+MAX_DYNAMIC_IPSET_TTL: int = 604800
+DOMAIN_GROUP_ID_MAX_LEN: int = 20
+DOMAIN_GROUP_ID_REGEX: str = r"^[a-z0-9_]{1,20}$"
+DEFAULT_DNS_UPSTREAM_SERVERS: tuple[str, ...] = ("1.1.1.1", "8.8.8.8")
+DEFAULT_DNS_LISTEN_PORT: int = 5353
+MIN_DNS_LISTEN_PORT: int = 1024
+MAX_DNS_LISTEN_PORT: int = 65535
+DNSMASQ_CONF_PATH: str = "/tmp/mynet-dnsmasq.conf"
+DNSMASQ_PID_PATH: str = "/tmp/mynet-dnsmasq.pid"
+DOH_CANARY_DOMAINS: tuple[str, ...] = (
+    "use-application-dns.net",
+    "mask.icloud.com",
+    "mask-h2.icloud.com",
+)
 ROUTE_TABLE_MIN: int = 100
 ROUTE_TABLE_MAX: int = 198
 BLACKHOLE_ROUTE_TABLE: int = 199
@@ -73,6 +91,8 @@ DEFAULT_SETTINGS_PATH: str = "configs/settings.json"
 DEFAULT_DATA_DIR: str = "data"
 DEFAULT_IPSETS_DIR: str = "data/ipsets"
 DEFAULT_IPSETS_STATUS_PATH: str = "data/ipsets/status.json"
+DEFAULT_DOMAIN_GROUPS_DIR: str = "data/domain_groups"
+DEFAULT_DOMAIN_GROUPS_STATUS_PATH: str = "data/domain_groups/status.json"
 DEFAULT_RUNTIME_STATE_PATH: str = "data/runtime_state.json"
 DEFAULT_METRICS_DB_PATH: str = "data/metrics.db"
 DEFAULT_AUTH_PATH: str = "data/auth.json"

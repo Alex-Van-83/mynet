@@ -16,6 +16,7 @@ from mynet.apply_engine import ApplyEngine
 from mynet.auth import AuthManager
 from mynet.constants import (
     DEFAULT_AUTH_PATH,
+    DEFAULT_DOMAIN_GROUPS_DIR,
     DEFAULT_INITIAL_PASSWORD_PATH,
     DEFAULT_IPSETS_DIR,
     DEFAULT_METRICS_DB_PATH,
@@ -24,7 +25,9 @@ from mynet.constants import (
     DEFAULT_UI_SECRET_PATH,
     MyNetError,
 )
+from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient
+from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig, load_env_config
 from mynet.healthcheck import HealthMonitor
 from mynet.ipset_manager import IPSetManager, UrlFetcher, default_url_fetcher
@@ -48,6 +51,7 @@ class AppPaths:
 
     settings_path: Path = Path(DEFAULT_SETTINGS_PATH)
     ipsets_dir: Path = Path(DEFAULT_IPSETS_DIR)
+    domain_groups_dir: Path = Path(DEFAULT_DOMAIN_GROUPS_DIR)
     runtime_state_path: Path = Path(DEFAULT_RUNTIME_STATE_PATH)
     metrics_db_path: Path = Path(DEFAULT_METRICS_DB_PATH)
     auth_path: Path = Path(DEFAULT_AUTH_PATH)
@@ -62,6 +66,7 @@ class AppPaths:
         return cls(
             settings_path=root / DEFAULT_SETTINGS_PATH,
             ipsets_dir=root / DEFAULT_IPSETS_DIR,
+            domain_groups_dir=root / DEFAULT_DOMAIN_GROUPS_DIR,
             runtime_state_path=root / DEFAULT_RUNTIME_STATE_PATH,
             metrics_db_path=root / DEFAULT_METRICS_DB_PATH,
             auth_path=root / DEFAULT_AUTH_PATH,
@@ -109,6 +114,13 @@ class MyNetApp:
             fetcher=ipset_fetcher if ipset_fetcher is not None else default_url_fetcher,
             lock=self.store.lock,
         )
+        self.domain_group_manager: DomainGroupManager = DomainGroupManager(
+            groups_dir=self.paths.domain_groups_dir,
+            env=self.env,
+            fetcher=ipset_fetcher if ipset_fetcher is not None else default_url_fetcher,
+            lock=self.store.lock,
+        )
+        self.dns_manager: DnsManager = DnsManager(self.docker)
         self.tunnel_manager: TunnelManager = TunnelManager(self.docker)
         self.rules_executor: NetRulesExecutor = NetRulesExecutor(self.docker)
         self.apply_engine: ApplyEngine = ApplyEngine(
@@ -118,6 +130,8 @@ class MyNetApp:
             env=self.env,
             tunnel_manager=self.tunnel_manager,
             rules_executor=self.rules_executor,
+            domain_group_manager=self.domain_group_manager,
+            dns_manager=self.dns_manager,
             runtime_state_path=self.paths.runtime_state_path,
             lock=self.store.lock,
             self_container=self.self_container,
@@ -142,6 +156,8 @@ class MyNetApp:
             self.store,
             self.ipset_manager,
             self.docker,
+            domain_group_manager=self.domain_group_manager,
+            dns_manager=self.dns_manager,
             env=self.env,
         )
         self.docker_watcher: DockerEventsWatcher = DockerEventsWatcher(
@@ -162,6 +178,8 @@ class MyNetApp:
             metrics_db=self.metrics_db,
             auth_manager=self.auth_manager,
             health_monitor=self.health_monitor,
+            domain_group_manager=self.domain_group_manager,
+            dns_manager=self.dns_manager,
             env=self.env,
             static_dir=self.paths.static_dir,
         )

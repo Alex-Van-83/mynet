@@ -420,9 +420,18 @@ class TestMyNetAppIntegration(unittest.TestCase):
                 enable_healthcheck=True,
             )
 
-            # Shared RLock invariant between store, ipset_manager, and apply_engine
+            # Shared RLock invariant and DomainGroupManager / DnsManager wiring across components
+            self.assertEqual(paths.domain_groups_dir, base / "data" / "domain_groups")
             self.assertIs(app.store.lock, app.apply_engine.lock)
             self.assertIs(app.store.lock, app.ipset_manager._lock)
+            self.assertIs(app.store.lock, app.domain_group_manager._lock)
+            self.assertEqual(app.domain_group_manager.groups_dir, paths.domain_groups_dir)
+            self.assertIs(app.apply_engine.domain_group_manager, app.domain_group_manager)
+            self.assertIs(app.apply_engine.dns_manager, app.dns_manager)
+            self.assertIs(app.ipset_updater._domain_group_manager, app.domain_group_manager)
+            self.assertIs(app.ipset_updater._dns_manager, app.dns_manager)
+            self.assertIs(app.api_service.domain_group_manager, app.domain_group_manager)
+            self.assertIs(app.api_service.dns_manager, app.dns_manager)
 
             try:
                 app.start()

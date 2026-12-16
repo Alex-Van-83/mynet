@@ -9,6 +9,7 @@ import unittest
 from mynet.constants import (
     ALL_AWG_PARAM_KEYS,
     DEFAULT_AMNEZIA_SUBNET,
+    DEFAULT_DYNAMIC_IPSET_TTL,
     FORCED_PERSISTENT_KEEPALIVE,
     IPSET_MIN_MAXELEM,
     SUGGESTED_ALT_SUBNET,
@@ -16,12 +17,18 @@ from mynet.constants import (
     ConflictError,
 )
 from mynet.validation import (
+    check_domain_group_not_in_use,
     check_interface_not_in_use,
     check_ipset_not_in_use,
     check_table_not_in_use,
     compute_ipset_maxelem,
+    normalize_domain_entry,
     normalize_ipv4_entry,
+    parse_domain_entries,
     parse_ipset_entries,
+    validate_dns_payload,
+    validate_domain_group_id,
+    validate_domain_group_payload,
     validate_interface_payload,
     validate_ipset_id,
     validate_ipset_payload,
@@ -555,6 +562,7 @@ class IpsetValidationTests(unittest.TestCase):
             {
                 "id": "set_services",
                 "name": "Целевые сервисы",
+                "mode": "static",
                 "urls": [
                     "https://example.invalid/list1.txt",
                     "http://198.51.100.10:8080/list2.txt",
@@ -563,6 +571,8 @@ class IpsetValidationTests(unittest.TestCase):
                     "198.51.100.0/24",
                     "203.0.113.5",
                 ],
+                "domain_group_ids": [],
+                "dynamic_ttl": DEFAULT_DYNAMIC_IPSET_TTL,
             },
         )
 
@@ -603,6 +613,147 @@ class IpsetValidationTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.http_status, 400)
         self.assertEqual(ctx.exception.code, "EMPTY_IPSET_SOURCES")
+
+    def test_validate_ipset_payload_dict_static_and_dynamic(self) -> None:
+        dgs = [
+            {"id": "dg_youtube", "name": "YouTube"},
+            {"id": "dg_openai", "name": "OpenAI"},
+        ]
+
+        # Mapping without mode defaults to static
+        static_res = validate_ipset_payload(
+            {
+                "name": "Статический",
+                "manual_entries": ["203.0.113.10"],
+            },
+            domain_groups=dgs,
+        )
+        self.assertEqual(static_res["mode"], "static")
+        self.assertEqual(static_res["domain_group_ids"], [])
+        self.assertEqual(static_res["dynamic_ttl"], DEFAULT_DYNAMIC_IPSET_TTL)
+
+        # mode=None also defaults to static
+        static_none = validate_ipset_payload(
+            {
+                "name": "Статический None",
+                "mode": None,
+                "manual_entries": ["203.0.113.11"],
+            }
+        )
+        self.assertEqual(static_none["mode"], "static")
+
+        # Static with non-empty domain_group_ids rejected
+        with self.assertRaises(BadRequestError) as ctx_static_dg:
+            validate_ipset_payload(
+                {
+                    "name": "Смешанный",
+                    "mode": "static",
+                    "manual_entries": ["203.0.113.10"],
+                    "domain_group_ids": ["dg_youtube"],
+                },
+                domain_groups=dgs,
+            )
+        self.assertEqual(ctx_static_dg.exception.http_status, 400)
+
+        # Valid dynamic ipset
+        dyn_res = validate_ipset_payload(
+            {
+                "id": "set_yt_dyn",
+                "name": "  YouTube Dynamic  ",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_youtube", "dg_openai"],
+                "dynamic_ttl": 3600,
+            },
+            domain_groups=dgs,
+        )
+        self.assertEqual(
+            dyn_res,
+            {
+                "id": "set_yt_dyn",
+                "name": "YouTube Dynamic",
+                "mode": "dynamic",
+                "urls": [],
+                "manual_entries": [],
+                "domain_group_ids": ["dg_youtube", "dg_openai"],
+                "dynamic_ttl": 3600,
+            },
+        )
+
+        # Dynamic with default TTL
+        dyn_default_ttl = validate_ipset_payload(
+            {
+                "name": "Default TTL",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_youtube"],
+            },
+            domain_groups=dgs,
+        )
+        self.assertEqual(dyn_default_ttl["dynamic_ttl"], DEFAULT_DYNAMIC_IPSET_TTL)
+
+        # Dynamic with urls or manual_entries rejected
+        for bad_static in (
+            {"urls": ["https://example.invalid/a.txt"]},
+            {"manual_entries": ["203.0.113.1"]},
+        ):
+            with self.subTest(bad_static=bad_static):
+                with self.assertRaises(BadRequestError):
+                    validate_ipset_payload(
+                        {
+                            "name": "Bad Dyn",
+                            "mode": "dynamic",
+                            "domain_group_ids": ["dg_youtube"],
+                            **bad_static,
+                        },
+                        domain_groups=dgs,
+                    )
+
+        # Dynamic with empty domain_group_ids rejected
+        with self.assertRaises(BadRequestError):
+            validate_ipset_payload(
+                {
+                    "name": "Empty DG",
+                    "mode": "dynamic",
+                    "domain_group_ids": [],
+                },
+                domain_groups=dgs,
+            )
+
+        # Dynamic with unknown domain_group_id rejected
+        with self.assertRaises(BadRequestError) as ctx_unknown:
+            validate_ipset_payload(
+                {
+                    "name": "Unknown DG",
+                    "mode": "dynamic",
+                    "domain_group_ids": ["dg_missing"],
+                },
+                domain_groups=dgs,
+            )
+        self.assertEqual(ctx_unknown.exception.code, "UNKNOWN_DOMAIN_GROUP")
+        self.assertEqual(ctx_unknown.exception.details["unknown_ids"], ["dg_missing"])
+
+        # Dynamic with invalid TTL or invalid mode rejected
+        for bad_ttl in (59, 604801, True, "3600"):
+            with self.subTest(dynamic_ttl=bad_ttl):
+                with self.assertRaises(BadRequestError):
+                    validate_ipset_payload(
+                        {
+                            "name": "Bad TTL",
+                            "mode": "dynamic",
+                            "domain_group_ids": ["dg_youtube"],
+                            "dynamic_ttl": bad_ttl,
+                        },
+                        domain_groups=dgs,
+                    )
+
+        with self.assertRaises(BadRequestError) as ctx_mode:
+            validate_ipset_payload(
+                {
+                    "name": "Bad Mode",
+                    "mode": "hybrid",
+                    "manual_entries": ["203.0.113.1"],
+                }
+            )
+        self.assertEqual(ctx_mode.exception.code, "INVALID_IPSET_MODE")
 
 
 class RouteValidationTests(unittest.TestCase):
@@ -870,6 +1021,210 @@ class ReferentialIntegrityTests(unittest.TestCase):
             },
         )
         self.assertIn("Правило 1", err.message)
+
+    def test_check_domain_group_not_in_use(self) -> None:
+        ipsets = [
+            {
+                "id": "set_yt",
+                "name": "YouTube Dynamic",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_youtube", "dg_google"],
+            },
+            {
+                "id": "set_static",
+                "name": "Static",
+                "mode": "static",
+                "domain_group_ids": [],
+            },
+        ]
+        check_domain_group_not_in_use("dg_unused", ipsets)
+
+        with self.assertRaises(ConflictError) as ctx:
+            check_domain_group_not_in_use("dg_youtube", ipsets)
+        err = ctx.exception
+        self.assertEqual(err.http_status, 409)
+        self.assertEqual(err.code, "ENTITY_IN_USE")
+        self.assertEqual(
+            err.details,
+            {
+                "used_by": ["set_yt"],
+                "used_by_names": ["YouTube Dynamic"],
+            },
+        )
+
+
+class DomainGroupAndDnsValidationTests(unittest.TestCase):
+    """Tests for domain normalization, domain groups, and DNS validation."""
+
+    def test_normalize_domain_entry_valid_cases(self) -> None:
+        cases = [
+            ("youtube.com", "youtube.com"),
+            ("  YouTube.COM.  ", "youtube.com"),
+            ("*.googlevideo.com", "googlevideo.com"),
+            (".ytimg.com", "ytimg.com"),
+            ("domain:youtu.be", "youtu.be"),
+            ("DOMAIN:API.OpenAI.com.", "api.openai.com"),
+            ("full:www.example.org # inline comment", "www.example.org"),
+            ("FULL:*.sub-1.example-test.io", "sub-1.example-test.io"),
+            ("a.b.c.d.co", "a.b.c.d.co"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_domain_entry(raw), expected)
+
+    def test_normalize_domain_entry_invalid_cases(self) -> None:
+        invalid_entries: list[Any] = [
+            "",
+            "   ",
+            "# just comment",
+            None,
+            123,
+            "localhost",
+            "regexp:.*youtube.*",
+            "keyword:google",
+            "include:other-list",
+            "https://youtube.com",
+            "youtube.com/watch",
+            "youtube.com:443",
+            "bad domain.com",
+            "1.1.1.1",
+            "192.168.1.1",
+            "2001:db8::1",
+            "example.123",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad_underscore.example.com",
+            "example..com",
+            "example.com..",
+            "a" * 64 + ".com",
+            ("a." * 127) + "com",  # > 253 chars
+            "пример.рф",
+        ]
+        for bad in invalid_entries:
+            with self.subTest(entry=bad):
+                with self.assertRaises(ValueError):
+                    normalize_domain_entry(bad)
+
+    def test_parse_domain_entries_strict_and_non_strict(self) -> None:
+        lines = [
+            "# header",
+            "   ",
+            "*.YouTube.com",
+            "domain:youtube.com # duplicate after normalization",
+            "full:googlevideo.com.",
+            ".ytimg.com",
+        ]
+        self.assertEqual(
+            parse_domain_entries(lines, strict_syntax=True),
+            ["youtube.com", "googlevideo.com", "ytimg.com"],
+        )
+
+        with self.assertRaises(BadRequestError) as ctx:
+            parse_domain_entries(["youtube.com", "regexp:^foo$"], strict_syntax=True)
+        self.assertEqual(ctx.exception.http_status, 400)
+        self.assertEqual(ctx.exception.code, "INVALID_DOMAIN_ENTRY")
+
+        mixed: list[Any] = [
+            "youtube.com",
+            "regexp:^foo$",
+            "1.1.1.1",
+            "https://example.com/path",
+            None,
+            "*.openai.com # ok",
+        ]
+        self.assertEqual(
+            parse_domain_entries(mixed, strict_syntax=False),
+            ["youtube.com", "openai.com"],
+        )
+
+    def test_validate_domain_group_id_and_payload(self) -> None:
+        self.assertEqual(validate_domain_group_id("dg_youtube"), "dg_youtube")
+        self.assertEqual(validate_domain_group_id("a" * 20), "a" * 20)
+
+        for bad_id in ("", "a" * 21, "DG_Upper", "dg-dash", "dg 1", None, 42):
+            with self.subTest(dg_id=bad_id):
+                with self.assertRaises(BadRequestError) as ctx:
+                    validate_domain_group_id(bad_id)
+                self.assertEqual(ctx.exception.code, "INVALID_DOMAIN_GROUP_ID")
+
+        valid = validate_domain_group_payload(
+            {
+                "id": "dg_youtube",
+                "name": "  YouTube  ",
+                "urls": [
+                    "https://example.invalid/yt.txt",
+                    "https://example.invalid/yt.txt",
+                    "",
+                ],
+                "manual_domains": ["*.youtube.com", "domain:youtu.be"],
+            }
+        )
+        self.assertEqual(
+            valid,
+            {
+                "id": "dg_youtube",
+                "name": "YouTube",
+                "urls": ["https://example.invalid/yt.txt"],
+                "manual_domains": ["youtube.com", "youtu.be"],
+            },
+        )
+
+        with self.assertRaises(BadRequestError) as ctx_empty:
+            validate_domain_group_payload(
+                {
+                    "name": "Пустая",
+                    "urls": [],
+                    "manual_domains": ["# only comment"],
+                }
+            )
+        self.assertEqual(ctx_empty.exception.code, "EMPTY_DOMAIN_GROUP_SOURCES")
+
+    def test_validate_dns_payload(self) -> None:
+        defaults = validate_dns_payload({})
+        self.assertEqual(
+            defaults,
+            {
+                "enabled": False,
+                "upstream_servers": ["1.1.1.1", "8.8.8.8"],
+                "listen_port": 5353,
+                "block_doh_canaries": True,
+            },
+        )
+
+        custom = validate_dns_payload(
+            {
+                "enabled": True,
+                "upstream_servers": [" 9.9.9.9 ", "1.0.0.1", "9.9.9.9"],
+                "listen_port": 1053,
+                "block_doh_canaries": False,
+            }
+        )
+        self.assertEqual(
+            custom,
+            {
+                "enabled": True,
+                "upstream_servers": ["9.9.9.9", "1.0.0.1"],
+                "listen_port": 1053,
+                "block_doh_canaries": False,
+            },
+        )
+
+        invalid_payloads: list[dict[str, Any]] = [
+            {"enabled": "yes"},
+            {"upstream_servers": []},
+            {"upstream_servers": ["2606:4700:4700::1111"]},
+            {"upstream_servers": ["1.1.1.1/32"]},
+            {"upstream_servers": ["not-an-ip"]},
+            {"upstream_servers": "1.1.1.1"},
+            {"listen_port": 53},
+            {"listen_port": 65536},
+            {"listen_port": True},
+            {"block_doh_canaries": 1},
+        ]
+        for bad in invalid_payloads:
+            with self.subTest(payload=bad):
+                with self.assertRaises(BadRequestError):
+                    validate_dns_payload(bad)
 
 
 if __name__ == "__main__":
