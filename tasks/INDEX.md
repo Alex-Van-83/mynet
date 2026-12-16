@@ -1,9 +1,31 @@
 # Реестр спринтов и задач
 
-Текущий спринт: `8`
+Текущий спринт: `10`
+
+## Спринт 10: Автоматическое ожидание готовности `awg0` и синхронизация при смене подсети Amnezia
+Статус спринта: `in_progress`
+Краткая цель: Реализовать ADR-002 из `docs/specification.md`: исключить гонку при пересоздании контейнера `amnezia-awg*` с новой подсетью за счёт ожидания готовности живого интерфейса `awg0`/`wg0` в `DockerEventsWatcher` и фоновой детекции смены `gateway_ip`/`subnet` в `HealthMonitor` с автоматическим полным переприменением правил.
+
+| ID       | Файл                   | Краткое описание                                                                                                               | Изменяемые файлы (Scope)                                                                                     | Depends on | Статус        |
+| :------- | :--------------------- | :----------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- | :--------- | :------------ |
+| `10_1_1` | `tasks/task-10_1_1.md` | Добавить `probe_live_gateway_and_subnet` и `wait_for_amnezia_interface` в `AmneziaDockerClient` + unit-тесты                   | `mynet/docker_amnezia.py`, `tests/test_docker_amnezia.py`                                                    | нет        | `done`        |
+| `10_2_1` | `tasks/task-10_2_1.md` | Ожидание готовности `awg0` в `DockerEventsWatcher.recover_amnezia` и детекция смены подсети в `HealthMonitor` + unit-тесты     | `mynet/watchers.py`, `mynet/healthcheck.py`, `tests/test_watchers.py`, `tests/test_healthcheck.py`           | `10_1_1`   | `done`        |
+| `10_3_1` | `tasks/task-10_3_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (`setup-webui.sh --update`)          | Git / `Server1`                                                                                              | `10_2_1`   | `in_progress` |
+
+---
+
+## Спринт 9: `read-only` диагностика недоступности MyNet (`10.8.1.0:8080`) на `Server1`
+Статус спринта: `done`
+Краткая цель: Провести строго `read-only` диагностику контейнеров `mynet` и `amnezia-*`, Docker-сетей, логов `mynet`, правил `iptables`/`ip rule`/`ip route` и доступности Web-UI (`10.8.1.0:8080`) на `Server1` после обновления конфигурации Amnezia.
+
+| ID      | Файл                  | Краткое описание                                                                                                       | Изменяемые файлы (Scope)                    | Depends on | Статус |
+| :------ | :-------------------- | :--------------------------------------------------------------------------------------------------------------------- | :------------------------------------------ | :--------- | :----- |
+| `9_1_1` | `tasks/task-9_1_1.md` | `read-only` диагностика `mynet`, `amnezia-*`, Docker-сетей, логов и правил `iptables` на `Server1`                     | `tasks/task-9_1_1.md` (`Server1` read-only) | нет        | `done` |
+
+---
 
 ## Спринт 8: Динамические IP-списки по доменным группам (`dnsmasq` + `ipset`)
-Статус спринта: `in_progress`
+Статус спринта: `done`
 Краткая цель: Реализовать архитектурное решение `v1.1 / ADR-001` из `docs/specification.md`: сущность `domain_groups` (ручные домены + URL с нормализацией), режимы `mode: "static" | "dynamic"` (`dynamic_ttl`, `flush`, живой счётчик из ядра) для `ipsets`, изолированный `dnsmasq` и прозрачный `REDIRECT :53` с глобальным тумблером `dns.enabled` (по умолчанию `false`), REST API, вкладку «Доменные группы» и настройки DNS в Web-UI, покрыть unit-тестами и развернуть на `Server1`.
 
 | ID      | Файл                  | Краткое описание                                                                                                       | Изменяемые файлы (Scope)                                                                                                      | Depends on                | Статус        |
@@ -15,7 +37,7 @@
 | `8_5_1` | `tasks/task-8_5_1.md` | Интеграция в `ApplyEngine`, `watchers.py` (`IPSetUpdater`), REST API (`api.py`) и `MyNetApp` (`app.py`) + unit-тесты   | `mynet/apply_engine.py`, `mynet/watchers.py`, `mynet/api.py`, `mynet/app.py`, `tests/test_apply_engine.py`, `tests/test_watchers.py`, `tests/test_api.py`, `tests/test_app.py` | `8_3_1`, `8_4_1`          | `done`        |
 | `8_6_1` | `tasks/task-8_6_1.md` | Web-UI ч.1: API-клиент (`/api/domain-groups*`, `/api/dns`, `flush`), навигация (`index.html`, `main.js`) и `domain_groups.js` | `webui/index.html`, `webui/js/api.js`, `webui/js/main.js`, `webui/js/views/domain_groups.js`                                  | нет                       | `done`        |
 | `8_7_1` | `tasks/task-8_7_1.md` | Web-UI ч.2: режимы Статический/Динамический и «Очистить IP» в `ipsets.js`, блок DNS с тумблером в `diagnostics.js`, тесты | `webui/js/views/ipsets.js`, `webui/js/views/diagnostics.js`, `tests/test_webui.py`                                            | `8_6_1`                   | `done`        |
-| `8_8_1` | `tasks/task-8_8_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (`setup-webui.sh --update`)  | Git / `Server1`                                                                                                               | `8_2_1`, `8_5_1`, `8_7_1` | `in_progress` |
+| `8_8_1` | `tasks/task-8_8_1.md` | Полный прогон unit-тестов, аудит безопасности, `git commit`/`push` и обновление `Server1` (`setup-webui.sh --update`)  | Git / `Server1`                                                                                                               | `8_2_1`, `8_5_1`, `8_7_1` | `done`        |
 
 ---
 

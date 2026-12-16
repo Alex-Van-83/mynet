@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import json
 import re
 import sys
+import threading
 import unittest
 
 from mynet.constants import (
@@ -1105,6 +1106,333 @@ class TestStdinIpsetGatewayAndConstants(unittest.TestCase):
 
         self.assertTrue(DEFAULT_IPSETS_STATUS_PATH.startswith(f"{DEFAULT_DATA_DIR}/"))
         self.assertTrue(DEFAULT_RUNTIME_STATE_PATH.startswith(f"{DEFAULT_DATA_DIR}/"))
+
+
+class TestLiveProbeAndWaitForAmneziaInterface(unittest.TestCase):
+    """Tests for `probe_live_gateway_and_subnet` and `wait_for_amnezia_interface`."""
+
+    def test_probe_live_awg0_single_exec_when_interface_passed(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): CommandResult(
+                    returncode=0,
+                    stdout="5: awg0    inet 10.8.3.1/24 scope global awg0\\       valid_lft forever\n",
+                    stderr="",
+                ),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        result = client.probe_live_gateway_and_subnet("amnezia-awg2", interface="awg0")
+        self.assertEqual(result, ("awg0", "10.8.3.1", "10.8.3.0/24"))
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_probe_live_returns_none_when_awg0_missing_without_default_fallback(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): CommandResult(
+                    returncode=1,
+                    stdout="",
+                    stderr='Device "awg0" does not exist.\n',
+                ),
+                ("docker", "exec", "amnezia-awg2", "awg", "show", "interfaces"): CommandResult(
+                    returncode=0,
+                    stdout="mynet0\n",
+                    stderr="",
+                ),
+                ("docker", "exec", "amnezia-awg2", "wg", "show", "interfaces"): CommandResult(
+                    returncode=1,
+                    stdout="",
+                    stderr="wg: not found",
+                ),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "wg0",
+                ): CommandResult(
+                    returncode=1,
+                    stdout="",
+                    stderr='Device "wg0" does not exist.\n',
+                ),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        result = client.probe_live_gateway_and_subnet("amnezia-awg2", interface="awg0")
+        self.assertIsNone(result)
+        # Must not read `.conf` or probe `mynet0`.
+        for cmd, _ in runner.calls:
+            self.assertNotIn("cat", cmd)
+            self.assertNotIn("mynet0", cmd)
+
+    def test_probe_live_discovers_wg0_and_strictly_ignores_mynet0(self) -> None:
+        runner = FakeRunner(
+            {
+                ("docker", "exec", "amnezia-awg2", "awg", "show", "interfaces"): CommandResult(
+                    returncode=0,
+                    stdout="mynet0 mynet1\n",
+                    stderr="",
+                ),
+                ("docker", "exec", "amnezia-awg2", "wg", "show", "interfaces"): CommandResult(
+                    returncode=0,
+                    stdout="mynet0 wg0\n",
+                    stderr="",
+                ),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "wg0",
+                ): CommandResult(
+                    returncode=0,
+                    stdout="6: wg0    inet 10.15.0.1/24 scope global wg0\n",
+                    stderr="",
+                ),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        # Passing `interface="mynet0"` must also be strictly ignored.
+        result = client.probe_live_gateway_and_subnet("amnezia-awg2", interface="mynet0")
+        self.assertEqual(result, ("wg0", "10.15.0.1", "10.15.0.0/24"))
+        for cmd, _ in runner.calls:
+            self.assertNotIn("mynet0", cmd)
+            self.assertNotIn("mynet1", cmd)
+
+    def test_probe_live_parses_10_8_2_0_slash_24(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): CommandResult(
+                    returncode=0,
+                    stdout="4: awg0    inet 10.8.2.0/24 scope global awg0\n",
+                    stderr="",
+                ),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        self.assertEqual(
+            client.probe_live_gateway_and_subnet("amnezia-awg2", interface="awg0"),
+            ("awg0", "10.8.2.0", "10.8.2.0/24"),
+        )
+
+    def test_wait_for_amnezia_interface_returns_immediately_without_sleep(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): CommandResult(
+                    returncode=0,
+                    stdout="4: awg0    inet 10.8.3.0/24 scope global awg0\n",
+                    stderr="",
+                ),
+            }
+        )
+        sleeps: list[float] = []
+        client = AmneziaDockerClient(runner=runner)
+        found = client.wait_for_amnezia_interface(
+            "amnezia-awg2",
+            interface="awg0",
+            timeout=10.0,
+            poll_interval=2.0,
+            monotonic_fn=lambda: 100.0,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(found, ("awg0", "10.8.3.0", "10.8.3.0/24"))
+        self.assertEqual(sleeps, [])
+
+    def test_wait_for_amnezia_interface_succeeds_on_third_attempt(self) -> None:
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            now[0] += delay
+
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "awg0",
+                ): [
+                    CommandResult(1, "", 'Device "awg0" does not exist.\n'),
+                    CommandResult(1, "", 'Device "awg0" does not exist.\n'),
+                    CommandResult(0, "4: awg0    inet 10.8.3.1/24 scope global awg0\n", ""),
+                ],
+                ("docker", "exec", "amnezia-awg2", "awg", "show", "interfaces"): CommandResult(
+                    1, "", ""
+                ),
+                ("docker", "exec", "amnezia-awg2", "wg", "show", "interfaces"): CommandResult(
+                    1, "", ""
+                ),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "ip",
+                    "-4",
+                    "-o",
+                    "addr",
+                    "show",
+                    "dev",
+                    "wg0",
+                ): CommandResult(1, "", 'Device "wg0" does not exist.\n'),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        found = client.wait_for_amnezia_interface(
+            "amnezia-awg2",
+            interface="awg0",
+            timeout=10.0,
+            poll_interval=2.0,
+            monotonic_fn=lambda: now[0],
+            sleep_fn=fake_sleep,
+        )
+        self.assertEqual(found, ("awg0", "10.8.3.1", "10.8.3.0/24"))
+        self.assertEqual(sleeps, [2.0, 2.0])
+
+    def test_wait_for_amnezia_interface_returns_none_on_timeout(self) -> None:
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            now[0] += delay
+
+        runner = FakeRunner({})
+        client = AmneziaDockerClient(runner=runner)
+        found = client.wait_for_amnezia_interface(
+            "amnezia-awg2",
+            interface="awg0",
+            timeout=5.0,
+            poll_interval=2.0,
+            monotonic_fn=lambda: now[0],
+            sleep_fn=fake_sleep,
+        )
+        self.assertIsNone(found)
+        self.assertEqual(sleeps, [2.0, 2.0, 1.0])
+
+    def test_wait_for_amnezia_interface_interrupts_on_stop_event(self) -> None:
+        # 1. Already set stop_event -> immediate None without probing.
+        runner = FakeRunner({})
+        client = AmneziaDockerClient(runner=runner)
+        already_stopped = threading.Event()
+        already_stopped.set()
+        found = client.wait_for_amnezia_interface(
+            "amnezia-awg2",
+            interface="awg0",
+            timeout=30.0,
+            poll_interval=2.0,
+            stop_event=already_stopped,
+        )
+        self.assertIsNone(found)
+        self.assertEqual(runner.calls, [])
+
+        # 2. stop_event triggered during wait -> immediate None.
+        stop_during_wait = threading.Event()
+
+        def trigger_after_probe(cmd: Sequence[str], timeout: float = 15.0) -> CommandResult:
+            if tuple(cmd[-2:]) == ("dev", "wg0"):
+                stop_during_wait.set()
+            return CommandResult(1, "", "not ready")
+
+        client2 = AmneziaDockerClient(runner=trigger_after_probe)
+        found2 = client2.wait_for_amnezia_interface(
+            "amnezia-awg2",
+            interface="awg0",
+            timeout=30.0,
+            poll_interval=5.0,
+            stop_event=stop_during_wait,
+        )
+        self.assertIsNone(found2)
+
+    def test_wait_for_amnezia_interface_timeout_zero_probes_once_without_sleep(self) -> None:
+        sleeps: list[float] = []
+        probe_count = 0
+
+        def counting_runner(cmd: Sequence[str], timeout: float = 15.0) -> CommandResult:
+            nonlocal probe_count
+            if tuple(cmd[-2:]) == ("dev", "awg0"):
+                probe_count += 1
+            return CommandResult(1, "", "not ready")
+
+        client = AmneziaDockerClient(runner=counting_runner)
+        found = client.wait_for_amnezia_interface(
+            "amnezia-awg2",
+            interface="awg0",
+            timeout=0.0,
+            poll_interval=2.0,
+            sleep_fn=sleeps.append,
+        )
+        self.assertIsNone(found)
+        self.assertEqual(probe_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_wait_for_amnezia_interface_validates_timeout_and_poll_interval(self) -> None:
+        client = AmneziaDockerClient(runner=FakeRunner({}))
+        with self.assertRaises(ValueError):
+            client.wait_for_amnezia_interface("amnezia-awg2", timeout=-1.0)
+        with self.assertRaises(ValueError):
+            client.wait_for_amnezia_interface("amnezia-awg2", timeout=5.0, poll_interval=0.0)
 
 
 if __name__ == "__main__":

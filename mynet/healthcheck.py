@@ -808,6 +808,84 @@ class HealthMonitor:
 
         return snapshot_entries
 
+    def _sync_amnezia_network_if_drifted(
+        self,
+        target_container: str,
+        settings: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """Detect live Amnezia interface/gateway/subnet drift and trigger full sync + apply."""
+        probe_fn = getattr(self._docker, "probe_live_gateway_and_subnet", None)
+        if not callable(probe_fn):
+            return settings, None
+
+        amnezia_cfg = settings.get("amnezia")
+        if isinstance(amnezia_cfg, Mapping):
+            saved_iface = (
+                str(amnezia_cfg.get("interface") or DEFAULT_AMNEZIA_INTERFACE).strip()
+                or DEFAULT_AMNEZIA_INTERFACE
+            )
+            saved_gw = str(amnezia_cfg.get("gateway_ip") or "").strip()
+            saved_subnet = str(amnezia_cfg.get("subnet") or "").strip()
+        else:
+            saved_iface = DEFAULT_AMNEZIA_INTERFACE
+            saved_gw = ""
+            saved_subnet = ""
+
+        try:
+            live = probe_fn(target_container, interface=saved_iface)
+        except MyNetError as exc:
+            logger.warning(
+                "Не удалось проверить живой интерфейс Amnezia в контейнере '%s': %s",
+                target_container,
+                exc.message,
+            )
+            return settings, None
+
+        if live is None:
+            return settings, None
+
+        live_iface, live_gw, live_subnet = live
+        if (
+            live_iface == saved_iface
+            and live_gw == saved_gw
+            and live_subnet == saved_subnet
+        ):
+            return settings, None
+
+        logger.info(
+            "Обнаружена смена сетевых параметров Amnezia в '%s': "
+            "(%s, %s, %s) -> (%s, %s, %s); запускаю синхронизацию и переприменение правил",
+            target_container,
+            saved_iface,
+            saved_gw,
+            saved_subnet,
+            live_iface,
+            live_gw,
+            live_subnet,
+        )
+
+        error_msg: str | None = None
+        try:
+            with self._apply_engine.lock:
+                existing_clients = self._store.list_clients()
+                amnezia_params, merged_clients = self._docker.sync_with_amnezia(
+                    existing_clients,
+                    container_name=target_container,
+                )
+                self._store.update_amnezia_and_clients(amnezia_params, merged_clients)
+                self._apply_engine.apply(
+                    tunnel_online_map=self.get_tunnel_online_map(),
+                    on_before_iptables_flush=self.handle_pre_flush_stats,
+                    container_name=target_container,
+                )
+        except Exception as exc:
+            error_msg = str(exc)
+            logger.exception(
+                "Ошибка автоматической синхронизации и переприменения правил после смены подсети Amnezia"
+            )
+
+        return self._store.get_snapshot(), error_msg
+
     def run_once(self, *, container_name: str | None = None) -> dict[str, Any]:
         """Execute one complete healthcheck, failover, metrics, and pruning cycle."""
         settings = self._store.get_snapshot()
@@ -851,6 +929,14 @@ class HealthMonitor:
                 )
 
             if container_available:
+                # Step A2: Detect Amnezia interface/gateway/subnet drift and auto-sync
+                settings, drift_error = self._sync_amnezia_network_if_drifted(
+                    target_container,
+                    settings,
+                )
+                if drift_error is not None:
+                    reapply_error = drift_error
+
                 # Step B: Upstream tunnels healthcheck & state machine
                 raw_interfaces = settings.get("interfaces") or ()
                 seen_iface_ids: list[str] = []

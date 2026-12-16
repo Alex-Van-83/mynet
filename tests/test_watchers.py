@@ -807,6 +807,151 @@ class TestDockerEventsWatcher(unittest.TestCase):
         self.assertTrue(procs[0].killed)
         self.assertTrue(procs[0].stdout.closed)
 
+    def test_recover_amnezia_waits_for_interface_before_acquiring_lock(self) -> None:
+        call_log: list[str] = []
+        apply_lock = threading.RLock()
+        lock_free_during_wait: list[bool] = []
+        wait_kwargs_seen: dict[str, Any] = {}
+
+        docker = mock.MagicMock()
+
+        def fake_wait(
+            container_name: str,
+            *,
+            timeout: float = 45.0,
+            poll_interval: float = 2.0,
+            stop_event: threading.Event | None = None,
+        ) -> tuple[str, str, str]:
+            can_acquire: list[bool] = []
+
+            def probe() -> None:
+                acquired = apply_lock.acquire(blocking=False)
+                if acquired:
+                    apply_lock.release()
+                can_acquire.append(acquired)
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2.0)
+            lock_free_during_wait.append(can_acquire[0])
+            wait_kwargs_seen.update(
+                {
+                    "container_name": container_name,
+                    "timeout": timeout,
+                    "poll_interval": poll_interval,
+                    "stop_event": stop_event,
+                }
+            )
+            call_log.append(f"wait_for_amnezia_interface:{container_name}")
+            return ("awg0", "10.8.3.0", "10.8.3.0/24")
+
+        def fake_ensure_shared_network(target: str, self_c: str) -> dict[str, Any]:
+            call_log.append(f"ensure_shared_network:{target}")
+            return {"network_name": "amnezia-dns-net", "mynet_docker_ip": "172.29.172.10"}
+
+        docker.wait_for_amnezia_interface.side_effect = fake_wait
+        docker.ensure_shared_network.side_effect = fake_ensure_shared_network
+        docker.sync_with_amnezia.return_value = (
+            {
+                "container_name": "amnezia-awg2",
+                "interface": "awg0",
+                "gateway_ip": "10.8.3.0",
+                "subnet": "10.8.3.0/24",
+                "dns_ip": "10.8.3.0",
+                "config_dir": "/opt/amnezia/awg",
+                "last_sync_at": "2026-01-01T02:00:00Z",
+            },
+            [],
+        )
+
+        apply_engine = mock.MagicMock()
+        apply_engine.lock = apply_lock
+        apply_engine.apply.return_value = _make_apply_result("amnezia-awg2")
+
+        watcher = DockerEventsWatcher(
+            self.store,
+            docker,
+            apply_engine,
+            interface_ready_timeout=12.0,
+            interface_ready_poll_interval=0.5,
+        )
+
+        result = watcher.recover_amnezia("amnezia-awg2")
+
+        self.assertTrue(result.ok)
+        self.assertEqual(lock_free_during_wait, [True])
+        self.assertEqual(
+            call_log[:2],
+            [
+                "wait_for_amnezia_interface:amnezia-awg2",
+                "ensure_shared_network:amnezia-awg2",
+            ],
+        )
+        self.assertEqual(wait_kwargs_seen["container_name"], "amnezia-awg2")
+        self.assertEqual(wait_kwargs_seen["timeout"], 12.0)
+        self.assertEqual(wait_kwargs_seen["poll_interval"], 0.5)
+        self.assertIsInstance(wait_kwargs_seen["stop_event"], threading.Event)
+
+    def test_recover_amnezia_continues_gracefully_when_wait_times_out(self) -> None:
+        docker = mock.MagicMock()
+        docker.wait_for_amnezia_interface.return_value = None
+        docker.sync_with_amnezia.return_value = (
+            {
+                "container_name": "amnezia-awg2",
+                "interface": "awg0",
+                "gateway_ip": "10.8.1.0",
+                "subnet": "10.8.1.0/24",
+                "dns_ip": "10.8.1.0",
+                "config_dir": "/opt/amnezia/awg",
+                "last_sync_at": "2026-01-01T02:00:00Z",
+            },
+            [],
+        )
+
+        apply_engine = mock.MagicMock()
+        apply_engine.lock = threading.RLock()
+        apply_engine.apply.return_value = _make_apply_result("amnezia-awg2")
+
+        watcher = DockerEventsWatcher(
+            self.store,
+            docker,
+            apply_engine,
+            interface_ready_timeout=5.0,
+            interface_ready_poll_interval=1.0,
+        )
+
+        with self.assertLogs("mynet.watchers", level="WARNING") as logs:
+            result = watcher.recover_amnezia("amnezia-awg2")
+
+        self.assertTrue(result.ok)
+        self.assertEqual(watcher.recovery_count, 1)
+        docker.wait_for_amnezia_interface.assert_called_once()
+        apply_engine.apply.assert_called_once()
+        self.assertTrue(any("не появился" in msg for msg in logs.output))
+
+    def test_interface_ready_parameter_validation(self) -> None:
+        docker = mock.MagicMock()
+        apply_engine = mock.MagicMock()
+        apply_engine.lock = threading.RLock()
+
+        for bad_timeout in (-1, -0.1, True, False):
+            with self.assertRaises(ValueError):
+                DockerEventsWatcher(
+                    self.store,
+                    docker,
+                    apply_engine,
+                    interface_ready_timeout=bad_timeout,  # type: ignore[arg-type]
+                )
+
+        for bad_poll in (0, -0.5, True, False):
+            with self.assertRaises(ValueError):
+                DockerEventsWatcher(
+                    self.store,
+                    docker,
+                    apply_engine,
+                    interface_ready_poll_interval=bad_poll,  # type: ignore[arg-type]
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,8 @@ import ipaddress
 import json
 import re
 import subprocess
+import threading
+import time
 from typing import Any
 
 from mynet.constants import (
@@ -901,6 +903,110 @@ class AmneziaDockerClient:
                 return parsed
 
         return DEFAULT_AMNEZIA_GATEWAY_IP, DEFAULT_AMNEZIA_SUBNET
+
+    def probe_live_gateway_and_subnet(
+        self,
+        container_name: str,
+        interface: str | None = None,
+    ) -> tuple[str, str, str] | None:
+        """Probe live local VPN interface (`awg0`/`wg0`) IPv4 without falling back to defaults."""
+        checked: set[str] = set()
+
+        def _try_candidate(candidate: str) -> tuple[str, str, str] | None:
+            name = candidate.strip()
+            if not name or name.startswith(INTERFACE_PREFIX) or name in checked:
+                return None
+            checked.add(name)
+            addr_res = self.exec_in_container(
+                container_name,
+                ["ip", "-4", "-o", "addr", "show", "dev", name],
+                check=False,
+            )
+            if addr_res.returncode == 0 and addr_res.stdout.strip():
+                parsed = _parse_ip_addr_output(addr_res.stdout)
+                if parsed is not None:
+                    return name, parsed[0], parsed[1]
+            return None
+
+        if isinstance(interface, str) and interface.strip():
+            found = _try_candidate(interface)
+            if found is not None:
+                return found
+
+        for binary in ("awg", "wg"):
+            res = self.exec_in_container(
+                container_name,
+                [binary, "show", "interfaces"],
+                check=False,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                continue
+            local_ifaces = [
+                token.strip()
+                for token in res.stdout.split()
+                if token.strip() and not token.strip().startswith(INTERFACE_PREFIX)
+            ]
+            prioritized: list[str] = []
+            for preferred in ("awg0", "wg0"):
+                if preferred in local_ifaces:
+                    prioritized.append(preferred)
+            for iface_name in local_ifaces:
+                if iface_name not in prioritized:
+                    prioritized.append(iface_name)
+            for candidate in prioritized:
+                found = _try_candidate(candidate)
+                if found is not None:
+                    return found
+
+        for candidate in ("awg0", "wg0"):
+            found = _try_candidate(candidate)
+            if found is not None:
+                return found
+
+        return None
+
+    def wait_for_amnezia_interface(
+        self,
+        container_name: str,
+        *,
+        interface: str | None = None,
+        timeout: float = 45.0,
+        poll_interval: float = 2.0,
+        stop_event: threading.Event | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> tuple[str, str, str] | None:
+        """Wait until a live Amnezia local interface with IPv4 appears or timeout expires."""
+        if timeout < 0:
+            raise ValueError("timeout must be >= 0")
+        if timeout > 0 and poll_interval <= 0:
+            raise ValueError("poll_interval must be > 0")
+
+        clock = monotonic_fn or time.monotonic
+        deadline = clock() + timeout
+        sleeper = sleep_fn or time.sleep
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return None
+
+            found = self.probe_live_gateway_and_subnet(container_name, interface=interface)
+            if found is not None:
+                return found
+
+            if timeout == 0:
+                return None
+
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return None
+
+            delay = min(poll_interval, remaining)
+            if stop_event is not None:
+                if stop_event.wait(timeout=delay):
+                    return None
+            else:
+                sleeper(delay)
 
     def _discover_dns_ip(self, container_name: str, gateway_ip: str) -> str:
         """Detect internal DNS IPv4 (`amnezia-dns` container, NAT port-53 DNAT target, or `gateway_ip`)."""

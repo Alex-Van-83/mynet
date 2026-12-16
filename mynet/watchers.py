@@ -376,6 +376,8 @@ class DockerEventsWatcher:
         debounce_seconds: float = 1.5,
         reconnect_backoff_base: float = 1.0,
         reconnect_backoff_max: float = 30.0,
+        interface_ready_timeout: float = 45.0,
+        interface_ready_poll_interval: float = 2.0,
         process_factory: Callable[[Sequence[str]], Any] | None = None,
     ) -> None:
         if isinstance(debounce_seconds, bool) or not isinstance(debounce_seconds, (int, float)) or debounce_seconds < 0:
@@ -397,6 +399,22 @@ class DockerEventsWatcher:
                 f"reconnect_backoff_max ({reconnect_backoff_max!r}) must be >= "
                 f"reconnect_backoff_base ({reconnect_backoff_base!r})"
             )
+        if (
+            isinstance(interface_ready_timeout, bool)
+            or not isinstance(interface_ready_timeout, (int, float))
+            or interface_ready_timeout < 0
+        ):
+            raise ValueError(
+                f"interface_ready_timeout must be >= 0, got {interface_ready_timeout!r}"
+            )
+        if (
+            isinstance(interface_ready_poll_interval, bool)
+            or not isinstance(interface_ready_poll_interval, (int, float))
+            or interface_ready_poll_interval <= 0
+        ):
+            raise ValueError(
+                f"interface_ready_poll_interval must be > 0, got {interface_ready_poll_interval!r}"
+            )
 
         self._store: SettingsStore = store
         self._docker: AmneziaDockerClient = docker
@@ -410,6 +428,8 @@ class DockerEventsWatcher:
         self._debounce_seconds: float = float(debounce_seconds)
         self._reconnect_backoff_base: float = float(reconnect_backoff_base)
         self._reconnect_backoff_max: float = float(reconnect_backoff_max)
+        self._interface_ready_timeout: float = float(interface_ready_timeout)
+        self._interface_ready_poll_interval: float = float(interface_ready_poll_interval)
         self._process_factory: Callable[[Sequence[str]], Any] = (
             process_factory if process_factory is not None else _default_process_factory
         )
@@ -434,13 +454,40 @@ class DockerEventsWatcher:
 
     def recover_amnezia(self, container_name: str | None = None) -> ApplyResult:
         """Run the full serialized Amnezia recovery pipeline under ``apply_engine.lock``."""
-        with self._apply_engine.lock:
-            target_container = (
-                container_name.strip()
-                if isinstance(container_name, str) and container_name.strip()
-                else self._docker.find_amnezia_container()
-            )
+        target_container = (
+            container_name.strip()
+            if isinstance(container_name, str) and container_name.strip()
+            else self._docker.find_amnezia_container()
+        )
 
+        if self._interface_ready_timeout > 0:
+            wait_fn = getattr(self._docker, "wait_for_amnezia_interface", None)
+            if callable(wait_fn):
+                ready = wait_fn(
+                    target_container,
+                    timeout=self._interface_ready_timeout,
+                    poll_interval=self._interface_ready_poll_interval,
+                    stop_event=self._stop_event,
+                )
+                if ready is None:
+                    if not self._stop_event.is_set():
+                        logger.warning(
+                            "Локальный интерфейс Amnezia в контейнере '%s' не появился за %.1f с; "
+                            "восстановление продолжится, а при появлении интерфейса сработает фоновая синхронизация HealthMonitor",
+                            target_container,
+                            self._interface_ready_timeout,
+                        )
+                elif isinstance(ready, tuple) and len(ready) == 3:
+                    live_iface, live_gw, live_subnet = ready
+                    logger.info(
+                        "Интерфейс Amnezia '%s' в контейнере '%s' готов (gateway=%s, subnet=%s)",
+                        live_iface,
+                        target_container,
+                        live_gw,
+                        live_subnet,
+                    )
+
+        with self._apply_engine.lock:
             try:
                 self._docker.ensure_shared_network(target_container, self._self_container)
             except MyNetError as exc:

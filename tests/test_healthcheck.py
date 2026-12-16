@@ -109,11 +109,35 @@ class FakeApplyEngine:
         self.fail_apply = fail_apply
         self.pre_flush_counters_fn = pre_flush_counters_fn
         self.calls: list[dict[str, Any]] = []
+        self.full_apply_calls: list[dict[str, Any]] = []
 
     def get_last_apply_result(self) -> dict[str, Any] | None:
         if not self.direction_marks:
             return None
         return {"direction_marks": dict(self.direction_marks)}
+
+    def apply(
+        self,
+        *,
+        tunnel_online_map: dict[str, bool] | None = None,
+        mynet_docker_ip: str | None = None,
+        on_before_iptables_flush: Any = None,
+        container_name: str | None = None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            self.full_apply_calls.append(
+                {
+                    "tunnel_online_map": dict(tunnel_online_map or {}),
+                    "mynet_docker_ip": mynet_docker_ip,
+                    "has_callback": on_before_iptables_flush is not None,
+                    "container_name": container_name,
+                }
+            )
+            if on_before_iptables_flush is not None and self.pre_flush_counters_fn is not None:
+                on_before_iptables_flush(self.pre_flush_counters_fn())
+            if self.fail_apply:
+                raise RuntimeError("simulated full apply failure")
+            return {"ok": True}
 
     def apply_routing_only(
         self,
@@ -921,6 +945,106 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         self.assertTrue(tick_event.wait(timeout=3.0))
         self.monitor.stop(timeout=3.0)
         self.assertFalse(self.monitor.is_running)
+
+    def test_amnezia_subnet_drift_triggers_sync_and_full_apply(self) -> None:
+        # Store currently has gateway_ip="10.8.1.0", subnet="10.8.1.0/24"
+        snap = self.store.get_snapshot()
+        snap["amnezia"]["gateway_ip"] = "10.8.1.0"
+        snap["amnezia"]["subnet"] = "10.8.1.0/24"
+        self.store.update_amnezia_and_clients(snap["amnezia"], snap["clients"])
+
+        sync_calls: list[tuple[list[dict[str, Any]], str | None]] = []
+
+        def fake_probe(container: str, interface: str | None = None) -> tuple[str, str, str]:
+            return ("awg0", "10.8.3.0", "10.8.3.0/24")
+
+        def fake_sync(
+            existing_clients: Any,
+            *,
+            container_name: str | None = None,
+        ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            sync_calls.append((list(existing_clients), container_name))
+            return (
+                {
+                    "container_name": container_name or "amnezia-awg2",
+                    "interface": "awg0",
+                    "gateway_ip": "10.8.3.0",
+                    "subnet": "10.8.3.0/24",
+                    "dns_ip": "10.8.3.0",
+                    "config_dir": "/opt/amnezia/awg",
+                    "last_sync_at": "2026-06-15T12:01:00Z",
+                },
+                [
+                    {
+                        "id": "cli_phone",
+                        "public_key": "CLIENT_PHONE_PUBKEY",
+                        "name": "Смартфон",
+                        "ip": "10.8.3.2",
+                        "present_in_amnezia": True,
+                    },
+                ],
+            )
+
+        self.docker.probe_live_gateway_and_subnet = fake_probe  # type: ignore[method-assign]
+        self.docker.sync_with_amnezia = fake_sync  # type: ignore[method-assign]
+
+        res = self.monitor.run_once()
+
+        self.assertIsNone(res["reapply_error"])
+        self.assertEqual(len(sync_calls), 1)
+        self.assertEqual(sync_calls[0][1], "amnezia-awg2")
+        self.assertEqual(len(self.apply_engine.full_apply_calls), 1)
+        self.assertEqual(self.apply_engine.full_apply_calls[0]["container_name"], "amnezia-awg2")
+        self.assertTrue(self.apply_engine.full_apply_calls[0]["has_callback"])
+
+        updated_amz = self.store.get_amnezia()
+        self.assertEqual(updated_amz["gateway_ip"], "10.8.3.0")
+        self.assertEqual(updated_amz["subnet"], "10.8.3.0/24")
+        # Step D on the same tick used refreshed client list from updated settings
+        clients_by_id = {c["id"]: c for c in res["clients"]}
+        self.assertEqual(clients_by_id["cli_phone"]["ip"], "10.8.3.2")
+
+    def test_amnezia_no_drift_skips_sync_and_full_apply(self) -> None:
+        sync_called = False
+
+        def fake_probe(container: str, interface: str | None = None) -> tuple[str, str, str]:
+            return ("awg0", "10.8.1.1", "10.8.1.0/24")
+
+        def fake_sync(*args: Any, **kwargs: Any) -> Any:
+            nonlocal sync_called
+            sync_called = True
+            raise AssertionError("sync_with_amnezia should not be called when subnet matches")
+
+        self.docker.probe_live_gateway_and_subnet = fake_probe  # type: ignore[method-assign]
+        self.docker.sync_with_amnezia = fake_sync  # type: ignore[method-assign]
+
+        res = self.monitor.run_once()
+
+        self.assertIsNone(res["reapply_error"])
+        self.assertFalse(sync_called)
+        self.assertEqual(len(self.apply_engine.full_apply_calls), 0)
+
+    def test_amnezia_probe_none_does_not_overwrite_settings_or_apply(self) -> None:
+        sync_called = False
+        before_amz = self.store.get_amnezia()
+
+        def fake_probe(container: str, interface: str | None = None) -> None:
+            return None
+
+        def fake_sync(*args: Any, **kwargs: Any) -> Any:
+            nonlocal sync_called
+            sync_called = True
+            raise AssertionError("sync_with_amnezia should not be called when probe returns None")
+
+        self.docker.probe_live_gateway_and_subnet = fake_probe  # type: ignore[method-assign]
+        self.docker.sync_with_amnezia = fake_sync  # type: ignore[method-assign]
+
+        res = self.monitor.run_once()
+
+        self.assertIsNone(res["reapply_error"])
+        self.assertFalse(sync_called)
+        self.assertEqual(len(self.apply_engine.full_apply_calls), 0)
+        self.assertEqual(self.store.get_amnezia(), before_amz)
 
 
 if __name__ == "__main__":

@@ -1014,3 +1014,20 @@ IP-список (`ipset`) — именованная коллекция IPv4-а�
 - **Известные ограничения**:
   - Клиентский зашифрованный DNS (DoH на порту `443`, Android Private DNS / DoT на порту `853`, iCloud Private Relay) идёт мимо порта `53` и не перехватывается `dnsmasq`; на таких устройствах для работы динамических списков DoH/Private DNS должен быть отключён.
   - Локальный DNS-кэш ОС/браузера клиента: если сайт был открыт до включения правила, его IP попадёт в `ipset` после истечения TTL кэша клиента или нового DNS-запроса.
+
+---
+
+### История архитектурных решений — v1.2 / ADR-002: Автоматическое ожидание готовности `awg0` и детекция смены подсети Amnezia
+
+- **Контекст проблемы**:
+  - При пересоздании сервера в Amnezia Desktop (например, при смене клиентской подсети `10.8.1.0/24` → `10.8.2.0/24` → `10.8.3.0/24`) сначала запускается пустой контейнер `amnezia-awg*` (`docker start`), и лишь спустя несколько секунд Amnezia копирует `awg0.conf` и запускает `/opt/amnezia/start.sh`, поднимая интерфейс `awg0`.
+  - Если `DockerEventsWatcher.recover_amnezia()` запускает `sync_with_amnezia()` сразу после `docker start` (до появления `awg0`), `_discover_gateway_and_subnet()` откатывается на значения по умолчанию (`10.8.1.1` / `10.8.1.0/24`), и правила `iptables` / `ip rule` / DNAT Web-UI остаются привязанными к старой подсети.
+- **Принятое решение**:
+  1. **Разделение live-проверки и фоллбека в `AmneziaDockerClient`**:
+     - Добавляется метод `probe_live_gateway_and_subnet(container_name, interface=None) -> tuple[str, str, str] | None`, возвращающий `(interface, gateway_ip, subnet)` строго по фактическому состоянию живого интерфейса `awg0`/`wg0` (`ip -4 -o addr show dev <iface>`) без фоллбека на дефолтные значения (`None`, если интерфейс ещё не поднят или не имеет IPv4).
+     - Добавляется метод `wait_for_amnezia_interface(container_name, *, timeout=45.0, poll_interval=2.0, stop_event=None) -> tuple[str, str, str] | None`, ожидающий появления живого `awg0`/`wg0` с IPv4 перед синхронизацией (прерывается по `stop_event`).
+  2. **Ожидание готовности `awg0` в `DockerEventsWatcher.recover_amnezia()`**:
+     - До захвата `apply_engine.lock` (чтобы не блокировать API и `HealthMonitor`) вызывается `wait_for_amnezia_interface(...)`. Только после появления `awg0` (или по таймауту с предупреждением в лог) выполняется `sync_with_amnezia()` + `update_amnezia_and_clients()` + `apply_engine.apply()`.
+  3. **Фоновая детекция дрейфа (`drift detection`) в `HealthMonitor.run_once()`**:
+     - В каждом тике `HealthMonitor` при доступном контейнере Amnezia проверяется фактический `(interface, gateway_ip, subnet)` через `probe_live_gateway_and_subnet()`.
+     - Если реальный `gateway_ip` или `subnet` (или имя локального интерфейса) отличается от сохранённых в `configs/settings.json`, под `apply_engine.lock` автоматически выполняются `sync_with_amnezia()`, `update_amnezia_and_clients()` и полный `apply_engine.apply()` — старые правила прошлой подсети удаляются через `effective_cleanup_subnet`, а новые правила (включая `MYNET_CLASSIFY`, `ip rule` и DNAT Web-UI) пересоздаются под актуальную подсеть.
