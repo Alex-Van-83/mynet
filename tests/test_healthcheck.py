@@ -11,10 +11,11 @@ import time
 from typing import Any
 import unittest
 
-from mynet.constants import MyNetError
+from mynet.constants import CLIENT_OTHER_ID, MyNetError
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
 from mynet.env import EnvConfig
 from mynet.healthcheck import (
+    CLIENT_NAME_SYNC_INTERVAL_SECONDS,
     CLIENT_ONLINE_THRESHOLD_SECONDS,
     GRACE_PERIOD_SECONDS,
     HANDSHAKE_TIMEOUT_SECONDS,
@@ -29,7 +30,13 @@ from mynet.healthcheck import (
     parse_proc_meminfo,
 )
 from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps
-from mynet.net_rules import NetRulesExecutor, TrafficCounter, allocate_direction_marks
+from mynet.net_rules import (
+    ClientRouteCounter,
+    NetRulesExecutor,
+    StatsSnapshot,
+    TrafficCounter,
+    allocate_direction_marks,
+)
 from mynet.store import SettingsStore
 
 
@@ -101,20 +108,27 @@ class FakeApplyEngine:
         self,
         *,
         direction_marks: dict[str, int] | None = None,
+        client_stats_map: dict[str, str] | None = None,
         fail_apply: bool = False,
         pre_flush_counters_fn: Any = None,
     ) -> None:
         self.lock = threading.RLock()
         self.direction_marks = dict(direction_marks) if direction_marks else {}
+        self.client_stats_map = dict(client_stats_map) if client_stats_map else {}
         self.fail_apply = fail_apply
         self.pre_flush_counters_fn = pre_flush_counters_fn
         self.calls: list[dict[str, Any]] = []
         self.full_apply_calls: list[dict[str, Any]] = []
 
     def get_last_apply_result(self) -> dict[str, Any] | None:
-        if not self.direction_marks:
+        if not self.direction_marks and not self.client_stats_map:
             return None
-        return {"direction_marks": dict(self.direction_marks)}
+        result: dict[str, Any] = {}
+        if self.direction_marks:
+            result["direction_marks"] = dict(self.direction_marks)
+        if self.client_stats_map:
+            result["client_stats_map"] = dict(self.client_stats_map)
+        return result
 
     def apply(
         self,
@@ -175,6 +189,44 @@ def _make_mynet_stats_output(
             f"{pkts:>8d} {byte_count:>10d}            all  --  *      *       0.0.0.0/0            "
             f"0.0.0.0/0            connmark match  0x{mark:08x}/0xffff0000"
         )
+    return "\n".join(lines) + "\n"
+
+
+def _make_mangle_tree_stats_output(
+    direction_marks: dict[str, int],
+    client_stats_map: dict[str, str],
+    cr_counters: dict[tuple[str, str], tuple[int, int, int, int]],
+) -> str:
+    """Build two-level MYNET_SCI_*/MYNET_SCO_* iptables -t mangle -L -vnx output.
+
+    Each value in ``cr_counters`` is ``(rx_pkts, rx_bytes, tx_pkts, tx_bytes)``.
+    """
+    cid_to_idx = {cid: idx for idx, cid in client_stats_map.items()}
+    chains: dict[str, list[tuple[str, int, int]]] = {}
+    for (cid, did), (rx_p, rx_b, tx_p, tx_b) in cr_counters.items():
+        if cid == CLIENT_OTHER_ID:
+            in_chain = "MYNET_SCI_OTHER"
+            out_chain = "MYNET_SCO_OTHER"
+        else:
+            idx = cid_to_idx[cid]
+            in_chain = f"MYNET_SCI_{idx}"
+            out_chain = f"MYNET_SCO_{idx}"
+        chains.setdefault(in_chain, []).append((did, rx_p, rx_b))
+        chains.setdefault(out_chain, []).append((did, tx_p, tx_b))
+
+    lines: list[str] = []
+    for chain_name in sorted(chains):
+        lines.append(f"Chain {chain_name} (1 references)")
+        lines.append(
+            "    pkts      bytes target     prot opt in     out     source               destination"
+        )
+        for did, pkts, byte_count in chains[chain_name]:
+            mark = direction_marks[did]
+            lines.append(
+                f"{pkts:>8d} {byte_count:>10d} RETURN     all  --  *      *       0.0.0.0/0            "
+                f"0.0.0.0/0            connmark match  0x{mark:08x}/0xffff0000"
+            )
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
@@ -477,6 +529,8 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
             "direct": (5, 5_000),
             "local": (2, 2_000),
         }
+        self.mock_mangle_stdout: str | None = None
+        self.mock_awg_client_rows: list[tuple[str, str, int, int, int]] | None = None
         self.mock_conntrack_stdout = "412\n65536\n"
         self.executed_cmds: list[list[str]] = []
 
@@ -486,19 +540,50 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
             if len(cmd) >= 4 and cmd[0] == "docker" and cmd[1] == "exec":
                 args = cmd[3:]
                 if args[:4] == ["awg", "show", "all", "dump"]:
-                    stdout = "\n".join(
+                    lines = ["awg0\tPRIV_A\tPUB_A\t51820\toff"]
+                    if self.mock_awg_client_rows is not None:
+                        for pub, allowed, hs, rx_b, tx_b in self.mock_awg_client_rows:
+                            lines.append(
+                                f"awg0\t{pub}\t(none)\t198.51.100.1:1234\t{allowed}\t{hs}\t{rx_b}\t{tx_b}\toff"
+                            )
+                    else:
+                        lines.extend(
+                            [
+                                f"awg0\tCLIENT_PHONE_PUBKEY\t(none)\t198.51.100.1:1234\t10.8.1.2/32\t{int(self.clock.now) - 10}\t{self.mock_client_phone_rx}\t{self.mock_client_phone_tx}\toff",
+                                f"awg0\tCLIENT_LAPTOP_PUBKEY\t(none)\t198.51.100.2:1234\t10.8.1.3/32\t{int(self.clock.now) - 300}\t50000\t25000\toff",
+                            ]
+                        )
+                    lines.extend(
                         [
-                            "awg0\tPRIV_A\tPUB_A\t51820\toff",
-                            f"awg0\tCLIENT_PHONE_PUBKEY\t(none)\t198.51.100.1:1234\t10.8.1.2/32\t{int(self.clock.now) - 10}\t{self.mock_client_phone_rx}\t{self.mock_client_phone_tx}\toff",
-                            f"awg0\tCLIENT_LAPTOP_PUBKEY\t(none)\t198.51.100.2:1234\t10.8.1.3/32\t{int(self.clock.now) - 300}\t50000\t25000\toff",
                             "mynet0\tPRIV_0\tPUB_0\t0\toff",
                             f"mynet0\tPEER_EU_1_PUBKEY\t(none)\t203.0.113.10:51820\t0.0.0.0/0\t{self.mock_awg_handshake}\t{self.mock_awg_rx}\t{self.mock_awg_tx}\t25",
                         ]
                     )
-                    return CommandResult(0, stdout + "\n", "")
+                    return CommandResult(0, "\n".join(lines) + "\n", "")
+                if args == ["awg", "show", "awg0", "dump"]:
+                    return CommandResult(
+                        0,
+                        "PRIV_A\tPUB_A\t51820\toff\n"
+                        f"CLIENT_PHONE_PUBKEY\t(none)\t198.51.100.1:1234\t10.8.1.2/32\t{int(self.clock.now) - 10}\t{self.mock_client_phone_rx}\t{self.mock_client_phone_tx}\toff\n"
+                        f"CLIENT_LAPTOP_PUBKEY\t(none)\t198.51.100.2:1234\t10.8.1.3/32\t{int(self.clock.now) - 300}\t50000\t25000\toff\n",
+                        "",
+                    )
+                if args[:1] == ["cat"] and len(args) >= 2 and args[1].endswith("/clientsTable"):
+                    return CommandResult(
+                        0,
+                        json.dumps(
+                            [
+                                {"clientId": "CLIENT_PHONE_PUBKEY", "userData": {"clientName": "Смартфон"}},
+                                {"clientId": "CLIENT_LAPTOP_PUBKEY", "userData": {"clientName": "Ноутбук"}},
+                            ]
+                        ),
+                        "",
+                    )
                 if args[0] == "ping":
                     return CommandResult(self.mock_ping_rc, self.mock_ping_stdout, "")
-                if args[0] == "iptables" and "MYNET_STATS" in args:
+                if args[0] == "iptables" and "-L" in args and "mangle" in args:
+                    if self.mock_mangle_stdout is not None:
+                        return CommandResult(0, self.mock_mangle_stdout, "")
                     return CommandResult(
                         0,
                         _make_mynet_stats_output(self.direction_marks, self.mock_stats),
@@ -1045,6 +1130,364 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         self.assertFalse(sync_called)
         self.assertEqual(len(self.apply_engine.full_apply_calls), 0)
         self.assertEqual(self.store.get_amnezia(), before_amz)
+
+    def test_client_auto_sync_on_add_delete_and_ip_change(self) -> None:
+        sync_calls: list[list[dict[str, Any]]] = []
+        target_synced_clients: list[dict[str, Any]] = []
+
+        def fake_sync(
+            existing_clients: Any,
+            *,
+            container_name: str | None = None,
+        ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            sync_calls.append(list(existing_clients))
+            return (
+                dict(self.store.get_amnezia()),
+                list(target_synced_clients),
+            )
+
+        self.docker.sync_with_amnezia = fake_sync  # type: ignore[method-assign]
+
+        # Tick 1: peers match saved_active -> 0 sync calls, 0 apply_routing_only calls
+        self.monitor.run_once()
+        self.assertEqual(len(sync_calls), 0)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # Case 1: New client appears in awg show all dump
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_awg_client_rows = [
+            ("CLIENT_PHONE_PUBKEY", "10.8.1.2/32", int(self.clock.now) - 5, 1000, 1000),
+            ("CLIENT_LAPTOP_PUBKEY", "10.8.1.3/32", int(self.clock.now) - 5, 1000, 1000),
+            ("CLIENT_TABLET_PUBKEY", "10.8.1.4/32, fd00::4/128", int(self.clock.now) - 5, 500, 500),
+        ]
+        target_synced_clients = [
+            {
+                "id": "cli_phone",
+                "public_key": "CLIENT_PHONE_PUBKEY",
+                "name": "Смартфон",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+            },
+            {
+                "id": "cli_laptop",
+                "public_key": "CLIENT_LAPTOP_PUBKEY",
+                "name": "Ноутбук",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": True,
+            },
+            {
+                "id": "cli_tablet",
+                "public_key": "CLIENT_TABLET_PUBKEY",
+                "name": "Планшет",
+                "ip": "10.8.1.4",
+                "present_in_amnezia": True,
+            },
+        ]
+        res_add = self.monitor.run_once()
+        self.assertEqual(len(sync_calls), 1)
+        self.assertEqual(len(self.apply_engine.calls), 1)
+        self.assertTrue(self.apply_engine.calls[-1]["has_callback"])
+        self.assertIn("cli_tablet", {c["id"] for c in res_add["clients"]})
+
+        # Case 2: Client removed in awg show all dump
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_awg_client_rows = [
+            ("CLIENT_PHONE_PUBKEY", "10.8.1.2/32", int(self.clock.now) - 5, 1000, 1000),
+            ("CLIENT_TABLET_PUBKEY", "10.8.1.4/32", int(self.clock.now) - 5, 500, 500),
+        ]
+        target_synced_clients = [
+            {
+                "id": "cli_phone",
+                "public_key": "CLIENT_PHONE_PUBKEY",
+                "name": "Смартфон",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+            },
+            {
+                "id": "cli_laptop",
+                "public_key": "CLIENT_LAPTOP_PUBKEY",
+                "name": "Ноутбук",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": False,
+            },
+            {
+                "id": "cli_tablet",
+                "public_key": "CLIENT_TABLET_PUBKEY",
+                "name": "Планшет",
+                "ip": "10.8.1.4",
+                "present_in_amnezia": True,
+            },
+        ]
+        self.monitor.run_once()
+        self.assertEqual(len(sync_calls), 2)
+        self.assertEqual(len(self.apply_engine.calls), 2)
+        by_id_after_del = {c["id"]: c for c in self.store.list_clients()}
+        self.assertFalse(by_id_after_del["cli_laptop"]["present_in_amnezia"])
+
+        # Case 3: Client IP changed in awg show all dump
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_awg_client_rows = [
+            ("CLIENT_PHONE_PUBKEY", "10.8.1.2/32", int(self.clock.now) - 5, 1000, 1000),
+            ("CLIENT_TABLET_PUBKEY", "10.8.1.44/32", int(self.clock.now) - 5, 500, 500),
+        ]
+        target_synced_clients[2] = {
+            **target_synced_clients[2],
+            "ip": "10.8.1.44",
+        }
+        self.monitor.run_once()
+        self.assertEqual(len(sync_calls), 3)
+        self.assertEqual(len(self.apply_engine.calls), 3)
+        by_id_after_ip = {c["id"]: c for c in self.store.list_clients()}
+        self.assertEqual(by_id_after_ip["cli_tablet"]["ip"], "10.8.1.44")
+
+        # Next tick with unchanged peers: no extra sync_with_amnezia or apply_routing_only
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.monitor.run_once()
+        self.assertEqual(len(sync_calls), 3)
+        self.assertEqual(len(self.apply_engine.calls), 3)
+
+    def test_client_periodic_rename_sync_after_300s_without_iptables_reapply(self) -> None:
+        sync_calls = 0
+
+        def fake_sync(
+            existing_clients: Any,
+            *,
+            container_name: str | None = None,
+        ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            nonlocal sync_calls
+            sync_calls += 1
+            return (
+                dict(self.store.get_amnezia()),
+                [
+                    {
+                        "id": "cli_phone",
+                        "public_key": "CLIENT_PHONE_PUBKEY",
+                        "name": "iPhone Александра",
+                        "ip": "10.8.1.2",
+                        "present_in_amnezia": True,
+                    },
+                    {
+                        "id": "cli_laptop",
+                        "public_key": "CLIENT_LAPTOP_PUBKEY",
+                        "name": "Ноутбук",
+                        "ip": "10.8.1.3",
+                        "present_in_amnezia": True,
+                    },
+                ],
+            )
+
+        self.docker.sync_with_amnezia = fake_sync  # type: ignore[method-assign]
+
+        # Tick 1 (t=0): peers unchanged -> 0 sync calls
+        self.monitor.run_once()
+        self.assertEqual(sync_calls, 0)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # Tick 2 (t=150s < 300s): still 0 sync calls
+        self.clock.advance(150)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        self.monitor.run_once()
+        self.assertEqual(sync_calls, 0)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+        # Tick 3 (t=300s >= CLIENT_NAME_SYNC_INTERVAL_SECONDS): picks up rename WITHOUT apply_routing_only
+        self.clock.advance(CLIENT_NAME_SYNC_INTERVAL_SECONDS - 150)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        res = self.monitor.run_once()
+        self.assertEqual(sync_calls, 1)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+        clients_by_id = {c["id"]: c for c in self.store.list_clients()}
+        self.assertEqual(clients_by_id["cli_phone"]["name"], "iPhone Александра")
+        snap_by_id = {c["id"]: c for c in res["clients"]}
+        self.assertEqual(snap_by_id["cli_phone"]["name"], "iPhone Александра")
+
+        # Tick 4 (t=315s): does not call sync_with_amnezia again until next 300s window
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 5
+        self.monitor.run_once()
+        self.assertEqual(sync_calls, 1)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+
+    def test_client_routes_matrix_collection_and_pre_flush_without_doubling(self) -> None:
+        self.apply_engine.client_stats_map = {"0": "cli_phone", "1": "cli_laptop"}
+
+        # Tick 1: baseline counters in tree chains
+        self.mock_mangle_stdout = _make_mangle_tree_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            {
+                ("cli_phone", "route_main"): (10, 10_000, 5, 4_000),
+                ("cli_phone", "direct"): (2, 2_000, 1, 1_000),
+                ("cli_laptop", "route_main"): (4, 8_000, 2, 2_000),
+                (CLIENT_OTHER_ID, "local"): (1, 500, 1, 500),
+            },
+        )
+        self.monitor.run_once()
+        # Tick 1 only establishes baseline -> no client_route totals in DB yet
+        self.assertEqual(
+            self.db.get_client_route_totals(now_ts=int(self.clock.now)),
+            [],
+        )
+
+        # Pre-flush at t+5s: cli_phone accumulated +20_000 RX / +6_000 TX on route_main
+        self.clock.advance(5)
+        pre_flush_snap = StatsSnapshot(
+            {
+                "route_main": TrafficCounter(packets=40, bytes=44_000),
+                "direct": TrafficCounter(packets=3, bytes=3_000),
+                "local": TrafficCounter(packets=2, bytes=1_000),
+            },
+            client_routes={
+                ("cli_phone", "route_main"): ClientRouteCounter(
+                    rx_packets=25, rx_bytes=30_000, tx_packets=11, tx_bytes=10_000
+                ),
+                ("cli_phone", "direct"): ClientRouteCounter(
+                    rx_packets=2, rx_bytes=2_000, tx_packets=1, tx_bytes=1_000
+                ),
+                ("cli_laptop", "route_main"): ClientRouteCounter(
+                    rx_packets=4, rx_bytes=8_000, tx_packets=2, tx_bytes=2_000
+                ),
+                (CLIENT_OTHER_ID, "local"): ClientRouteCounter(
+                    rx_packets=1, rx_bytes=500, tx_packets=1, tx_bytes=500
+                ),
+            },
+        )
+        self.monitor.handle_pre_flush_stats(pre_flush_snap)
+
+        # Daily totals immediately reflect pre-flush delta; no raw points yet
+        mid_totals = self.db.get_client_route_totals(
+            client_id="cli_phone",
+            now_ts=int(self.clock.now),
+        )
+        self.assertEqual(len(mid_totals), 1)
+        self.assertEqual(mid_totals[0]["direction_id"], "route_main")
+        self.assertEqual(mid_totals[0]["rx_bytes"], 20_000)
+        self.assertEqual(mid_totals[0]["tx_bytes"], 6_000)
+        self.assertEqual(mid_totals[0]["total_bytes"], 26_000)
+        gran_mid, pts_mid = self.db.get_client_route_history(
+            client_id="cli_phone",
+            granularity="raw",
+            now_ts=int(self.clock.now),
+        )
+        self.assertEqual(gran_mid, "raw")
+        self.assertEqual(pts_mid, [])
+
+        # Flush resets kernel counters to 0; post-flush traffic arrives before Tick 2 (elapsed = 15s)
+        self.clock.advance(10)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_mangle_stdout = _make_mangle_tree_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            {
+                ("cli_phone", "route_main"): (10, 10_000, 4, 4_000),  # +10k RX, +4k TX
+                ("cli_phone", "direct"): (3, 3_000, 1, 1_500),        # +3k RX, +1.5k TX
+                ("cli_laptop", "route_main"): (6, 12_000, 3, 6_000),  # +12k RX, +6k TX
+                (CLIENT_OTHER_ID, "local"): (0, 0, 0, 0),
+            },
+        )
+        self.monitor.run_once()
+
+        # Verify totals: pre-flush (20k/6k) + post-flush (10k/4k) = 30k RX / 10k TX (no doubling!)
+        phone_snap = {
+            item["direction_id"]: item
+            for item in self.monitor.get_client_routes_snapshot(client_id="cli_phone", days=30)
+        }
+        self.assertIn("route_main", phone_snap)
+        self.assertIn("direct", phone_snap)
+        self.assertIn("local", phone_snap)
+        self.assertEqual(phone_snap["route_main"]["rx_bytes"], 30_000)
+        self.assertEqual(phone_snap["route_main"]["tx_bytes"], 10_000)
+        self.assertEqual(phone_snap["route_main"]["total_bytes"], 40_000)
+        self.assertEqual(phone_snap["route_main"]["rx_mbps"], bytes_delta_to_mbps(30_000, 15.0))
+        self.assertEqual(phone_snap["route_main"]["tx_mbps"], bytes_delta_to_mbps(10_000, 15.0))
+        self.assertEqual(phone_snap["route_main"]["direction_name"], "Весь трафик")
+        self.assertEqual(phone_snap["route_main"]["kind"], "route")
+        self.assertEqual(phone_snap["route_main"]["action"], "table")
+        self.assertEqual(phone_snap["direct"]["rx_bytes"], 3_000)
+        self.assertEqual(phone_snap["direct"]["tx_bytes"], 1_500)
+
+        # Full matrix (client_id=None) contains both clients with client_name
+        full_matrix = self.monitor.get_client_routes_snapshot(client_id=None, days=30)
+        by_pair = {(item["client_id"], item["direction_id"]): item for item in full_matrix}
+        self.assertEqual(by_pair[("cli_phone", "route_main")]["client_name"], "Смартфон")
+        self.assertEqual(by_pair[("cli_laptop", "route_main")]["client_name"], "Ноутбук")
+        self.assertEqual(by_pair[("cli_laptop", "route_main")]["rx_bytes"], 12_000)
+        self.assertEqual(by_pair[("cli_laptop", "route_main")]["tx_bytes"], 6_000)
+
+        # Tick 3: steady post-flush traffic (+5k RX, +2k TX)
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_mangle_stdout = _make_mangle_tree_stats_output(
+            self.direction_marks,
+            self.apply_engine.client_stats_map,
+            {
+                ("cli_phone", "route_main"): (15, 15_000, 6, 6_000),
+                ("cli_phone", "direct"): (3, 3_000, 1, 1_500),
+                ("cli_laptop", "route_main"): (6, 12_000, 3, 6_000),
+                (CLIENT_OTHER_ID, "local"): (0, 0, 0, 0),
+            },
+        )
+        self.monitor.run_once()
+        phone_t3 = {
+            item["direction_id"]: item
+            for item in self.monitor.get_client_routes_snapshot(client_id="cli_phone", days=30)
+        }
+        self.assertEqual(phone_t3["route_main"]["rx_bytes"], 35_000)
+        self.assertEqual(phone_t3["route_main"]["tx_bytes"], 12_000)
+        self.assertEqual(phone_t3["route_main"]["rx_mbps"], bytes_delta_to_mbps(5_000, 15.0))
+        self.assertEqual(phone_t3["route_main"]["tx_mbps"], bytes_delta_to_mbps(2_000, 15.0))
+
+    def test_get_clients_snapshot_respects_days_window(self) -> None:
+        now_ts = int(self.clock.now)
+        # Today: 1000 RX / 500 TX; 10 days ago: 5000 RX / 2500 TX
+        self.db.record_client_sample(
+            now_ts,
+            "cli_phone",
+            online=True,
+            handshake_age_sec=5,
+            rx_bytes_delta=1_000,
+            tx_bytes_delta=500,
+        )
+        self.db.record_client_sample(
+            now_ts - 10 * 86400,
+            "cli_phone",
+            online=True,
+            handshake_age_sec=5,
+            rx_bytes_delta=5_000,
+            tx_bytes_delta=2_500,
+        )
+
+        snap_1d = {c["id"]: c for c in self.monitor.get_clients_snapshot(days=1)}
+        snap_30d = {c["id"]: c for c in self.monitor.get_clients_snapshot(days=30)}
+        self.assertEqual(snap_1d["cli_phone"]["total_rx_bytes"], 1_000)
+        self.assertEqual(snap_1d["cli_phone"]["total_tx_bytes"], 500)
+        self.assertEqual(snap_30d["cli_phone"]["total_rx_bytes"], 6_000)
+        self.assertEqual(snap_30d["cli_phone"]["total_tx_bytes"], 3_000)
+
+    def test_client_auto_sync_skips_when_local_iface_missing_from_awg_dump(self) -> None:
+        sync_called = False
+
+        def fake_sync(*args: Any, **kwargs: Any) -> Any:
+            nonlocal sync_called
+            sync_called = True
+            raise AssertionError("sync_with_amnezia must not run when awg0 is absent from awg_dump")
+
+        self.docker.sync_with_amnezia = fake_sync  # type: ignore[method-assign]
+        settings = self.store.get_snapshot()
+        updated_settings, err = self.monitor._sync_clients_if_drifted(
+            "amnezia-awg2",
+            settings,
+            {},  # empty awg_dump
+            self.clock.now,
+        )
+        self.assertIsNone(err)
+        self.assertFalse(sync_called)
+        self.assertEqual(len(self.apply_engine.calls), 0)
+        self.assertEqual(updated_settings, settings)
 
 
 if __name__ == "__main__":

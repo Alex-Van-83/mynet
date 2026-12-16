@@ -97,7 +97,7 @@ function ensureBaseStyles() {
   pointer-events: none;
   display: none;
   min-width: 150px;
-  max-width: 280px;
+  max-width: 320px;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid ${THEME.border};
@@ -142,6 +142,22 @@ function ensureBaseStyles() {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   white-space: nowrap;
+  color: #F9FAFB;
+}
+.mynet-chart .chart-tooltip-sub {
+  font-size: 11px;
+  color: ${THEME.textMuted};
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  margin-top: 1px;
+  margin-bottom: 3px;
+  line-height: 1.3;
+}
+.mynet-chart .chart-tooltip-total {
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid ${THEME.border};
+  font-weight: 600;
   color: #F9FAFB;
 }
 .chart-empty {
@@ -488,7 +504,93 @@ function findNearestIndex(sortedArray, target) {
   return lo;
 }
 
-function lookupSeriesValueAt(seriesItem, tsMs, toleranceMs) {
+function formatByteAxisTick(bytes) {
+  const num = toFiniteNumber(bytes);
+  if (num === null || num <= 0) return '0';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let idx = 0;
+  let val = num;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  if (idx === 0) return `${Math.round(val)} ${units[0]}`;
+  const digits = val < 10 ? 2 : val < 100 ? 1 : 0;
+  const numStr = val.toFixed(digits).replace(/\.?0+$/, '');
+  return `${numStr} ${units[idx]}`;
+}
+
+function computeByteYScale(maxBytes) {
+  const safeMax = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
+  if (safeMax <= 0) {
+    return {
+      min: 0,
+      max: 1024,
+      ticks: [0, 256, 512, 768, 1024],
+    };
+  }
+
+  const paddedMax = safeMax * 1.12;
+  let unitIdx = 0;
+  let unitSize = 1;
+  while (paddedMax / (unitSize * 1024) >= 1 && unitIdx < 4) {
+    unitSize *= 1024;
+    unitIdx += 1;
+  }
+
+  const calc = () => {
+    const valInUnit = paddedMax / unitSize;
+    let stepInUnit = niceStep(valInUnit / 4);
+    if (unitIdx === 0 && stepInUnit < 1) {
+      stepInUnit = 1;
+    }
+    let count = Math.max(1, Math.ceil(valInUnit / stepInUnit));
+    while (count > 5) {
+      stepInUnit = niceStep(stepInUnit * 1.5);
+      count = Math.max(1, Math.ceil(valInUnit / stepInUnit));
+    }
+    return { stepInUnit, count };
+  };
+
+  let { stepInUnit, count } = calc();
+  if (unitIdx < 4 && count * stepInUnit >= 1024) {
+    unitSize *= 1024;
+    unitIdx += 1;
+    ({ stepInUnit, count } = calc());
+  }
+
+  const scaleMax = count * stepInUnit * unitSize;
+  const ticks = [];
+  for (let i = 0; i <= count; i += 1) {
+    ticks.push(i * stepInUnit * unitSize);
+  }
+  return {
+    min: 0,
+    max: scaleMax > 0 ? scaleMax : 1024,
+    ticks,
+  };
+}
+
+function roundedTopRectPath(x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, w / 2, h));
+  if (radius <= 0.2) {
+    return `M${x.toFixed(2)},${y.toFixed(2)}h${w.toFixed(2)}v${h.toFixed(2)}h${(-w).toFixed(2)}Z`;
+  }
+  const x1 = x;
+  const y1 = y;
+  const x2 = x + w;
+  const y2 = y + h;
+  return (
+    `M${x1.toFixed(2)},${y2.toFixed(2)}` +
+    `L${x1.toFixed(2)},${(y1 + radius).toFixed(2)}` +
+    `Q${x1.toFixed(2)},${y1.toFixed(2)} ${(x1 + radius).toFixed(2)},${y1.toFixed(2)}` +
+    `L${(x2 - radius).toFixed(2)},${y1.toFixed(2)}` +
+    `Q${x2.toFixed(2)},${y1.toFixed(2)} ${x2.toFixed(2)},${(y1 + radius).toFixed(2)}` +
+    `L${x2.toFixed(2)},${y2.toFixed(2)}Z`
+  );
+}
+
+function lookupSeriesPointAt(seriesItem, tsMs, toleranceMs) {
   const pts = seriesItem.points;
   if (!pts.length) return null;
   let lo = 0;
@@ -503,9 +605,14 @@ function lookupSeriesValueAt(seriesItem, tsMs, toleranceMs) {
     best = pts[lo - 1];
   }
   if (Math.abs(best.ts - tsMs) <= toleranceMs) {
-    return best.value;
+    return best;
   }
   return null;
+}
+
+function lookupSeriesValueAt(seriesItem, tsMs, toleranceMs) {
+  const best = lookupSeriesPointAt(seriesItem, tsMs, toleranceMs);
+  return best ? best.value : null;
 }
 
 /**
@@ -542,7 +649,8 @@ export function renderLineChart(containerEl, options = {}) {
       const ts = normalizeTsMs(p.ts);
       if (ts === null) continue;
       const value = toFiniteNumber(p.value);
-      points.push({ ts, value });
+      const detail = typeof p.detail === 'string' && p.detail.trim() ? p.detail.trim() : '';
+      points.push({ ts, value, detail });
     }
     points.sort((a, b) => a.ts - b.ts);
     return { idx, name, color, points };
@@ -851,7 +959,9 @@ export function renderLineChart(containerEl, options = {}) {
       const rowsHtml = [];
       for (let i = 0; i < visibleSeries.length; i += 1) {
         const s = visibleSeries[i];
-        const val = lookupSeriesValueAt(s, targetTs, snapToleranceMs);
+        const pt = lookupSeriesPointAt(s, targetTs, snapToleranceMs);
+        const val = pt ? pt.value : null;
+        const detail = pt && pt.detail ? pt.detail : '';
         const dot = dotByIdx.get(s.idx);
         if (dot) {
           if (val !== null) {
@@ -869,7 +979,8 @@ export function renderLineChart(containerEl, options = {}) {
               `<span>${escapeHtml(s.name)}</span>` +
             `</span>` +
             `<span class="chart-tooltip-val">${escapeHtml(formatTooltipValue(val, decimals, yUnit))}</span>` +
-          `</div>`
+          `</div>` +
+          (detail ? `<div class="chart-tooltip-sub">${escapeHtml(detail)}</div>` : '')
         );
       }
 
@@ -930,6 +1041,484 @@ export function renderLineChart(containerEl, options = {}) {
   }
 
   // Toggle series visibility via legend clicks
+  legendEl.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.chart-legend-item') : null;
+    if (!btn) return;
+    const idx = Number(btn.getAttribute('data-series-idx'));
+    if (!Number.isInteger(idx)) return;
+    if (hiddenSeries.has(idx)) {
+      hiddenSeries.delete(idx);
+      btn.classList.remove('is-hidden');
+      btn.setAttribute('aria-pressed', 'true');
+    } else {
+      hiddenSeries.add(idx);
+      btn.classList.add('is-hidden');
+      btn.setAttribute('aria-pressed', 'false');
+    }
+    draw();
+  });
+
+  draw();
+
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(() => {
+      const nextWidth = Math.max(240, Math.round(containerEl.clientWidth || 0));
+      if (!nextWidth || Math.abs(nextWidth - lastRenderedWidth) < 4) return;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        draw();
+      }, 60);
+    });
+    resizeObserver.observe(containerEl);
+  }
+
+  containerEl._mynetChartCleanup = () => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    if (resizeObserver) resizeObserver.disconnect();
+  };
+
+  return {
+    redraw: draw,
+    destroy: () => cleanupContainer(containerEl),
+  };
+}
+
+/**
+ * Отрисовка адаптивного вертикального стекового столбчатого SVG-графика объёма трафика (в байтах).
+ */
+export function renderVolumeBarChart(containerEl, options = {}) {
+  if (!containerEl) return null;
+  ensureBaseStyles();
+  cleanupContainer(containerEl);
+
+  const height = Number.isFinite(Number(options.height)) && Number(options.height) >= 80
+    ? Number(options.height)
+    : 230;
+  const timeFormatOpt = options.timeFormat || null;
+  const emptyText = typeof options.emptyText === 'string' && options.emptyText
+    ? options.emptyText
+    : 'Нет данных за выбранный период';
+  const stacked = options.stacked === undefined ? true : Boolean(options.stacked);
+
+  const rawSeries = Array.isArray(options.series) ? options.series : [];
+  const normalizedSeries = rawSeries.map((s, idx) => {
+    const fallbackColor = CHART_PALETTE[idx % CHART_PALETTE.length];
+    const color = sanitizeColor(s && s.color, fallbackColor);
+    const name = s && s.name !== undefined && s.name !== null ? String(s.name) : `Серия ${idx + 1}`;
+    const rawPoints = Array.isArray(s && s.points) ? s.points : [];
+    const byTs = new Map();
+    for (let i = 0; i < rawPoints.length; i += 1) {
+      const p = rawPoints[i];
+      if (!p || typeof p !== 'object') continue;
+      const ts = normalizeTsMs(p.ts);
+      if (ts === null) continue;
+      const rawVal = toFiniteNumber(p.value);
+      const value = rawVal === null ? null : Math.max(0, rawVal);
+      const detail = typeof p.detail === 'string' && p.detail.trim() ? p.detail.trim() : '';
+      const prev = byTs.get(ts);
+      if (!prev) {
+        byTs.set(ts, { ts, value, detail });
+      } else {
+        const mergedVal =
+          prev.value === null && value === null
+            ? null
+            : (prev.value || 0) + (value || 0);
+        byTs.set(ts, { ts, value: mergedVal, detail: detail || prev.detail });
+      }
+    }
+    const points = Array.from(byTs.values()).sort((a, b) => a.ts - b.ts);
+    return { idx, name, color, points, byTs };
+  });
+
+  const hasAnyValidPoint = normalizedSeries.some((s) => s.points.some((p) => p.value !== null));
+  if (!normalizedSeries.length || !hasAnyValidPoint) {
+    renderEmptyState(containerEl, emptyText, height);
+    return null;
+  }
+
+  const hiddenSeries = new Set();
+
+  const root = document.createElement('div');
+  root.className = 'mynet-chart';
+
+  const legendEl = document.createElement('div');
+  legendEl.className = 'chart-legend';
+  legendEl.innerHTML = normalizedSeries
+    .map(
+      (s) =>
+        `<button type="button" class="chart-legend-item" data-series-idx="${s.idx}" aria-pressed="true">` +
+        `<span class="chart-legend-swatch" style="background:${s.color}"></span>` +
+        `<span>${escapeHtml(s.name)}</span>` +
+        `</button>`
+    )
+    .join('');
+
+  const stageEl = document.createElement('div');
+  stageEl.className = 'chart-stage';
+
+  root.appendChild(legendEl);
+  root.appendChild(stageEl);
+  containerEl.innerHTML = '';
+  containerEl.appendChild(root);
+
+  let lastRenderedWidth = 0;
+  let resizeTimer = null;
+  let resizeObserver = null;
+
+  function draw() {
+    const rectWidth = containerEl.clientWidth || (containerEl.getBoundingClientRect && containerEl.getBoundingClientRect().width) || 0;
+    const width = Math.max(240, Math.round(rectWidth || 640));
+    lastRenderedWidth = width;
+
+    const visibleSeries = normalizedSeries.filter((s) => !hiddenSeries.has(s.idx));
+    if (!visibleSeries.length) {
+      stageEl.innerHTML =
+        `<div class="chart-empty" style="min-height:${Math.round(height)}px">` +
+        `Все серии скрыты — нажмите на элемент легенды выше` +
+        `</div>`;
+      return;
+    }
+
+    const tsSet = new Set();
+    let hasVisibleFinite = false;
+    for (let i = 0; i < visibleSeries.length; i += 1) {
+      const pts = visibleSeries[i].points;
+      for (let j = 0; j < pts.length; j += 1) {
+        tsSet.add(pts[j].ts);
+        if (pts[j].value !== null) {
+          hasVisibleFinite = true;
+        }
+      }
+    }
+
+    const buckets = Array.from(tsSet).sort((a, b) => a - b);
+    if (!buckets.length || !hasVisibleFinite) {
+      stageEl.innerHTML = `<div class="chart-empty" style="min-height:${Math.round(height)}px">${escapeHtml(emptyText)}</div>`;
+      return;
+    }
+
+    const xMin = buckets[0];
+    const xMax = buckets[buckets.length - 1];
+    const xSpan = xMax - xMin;
+
+    let resolvedTimeFormat = timeFormatOpt;
+    if (!resolvedTimeFormat) {
+      let minStep = Infinity;
+      for (let i = 1; i < buckets.length; i += 1) {
+        const diff = buckets[i] - buckets[i - 1];
+        if (diff > 0 && diff < minStep) minStep = diff;
+      }
+      if (Number.isFinite(minStep) && minStep >= 20 * 3600 * 1000) {
+        resolvedTimeFormat = 'date';
+      } else if (xSpan > 0 && xSpan <= 36 * 3600 * 1000) {
+        resolvedTimeFormat = 'time';
+      } else if (xSpan > 14 * 24 * 3600 * 1000) {
+        resolvedTimeFormat = 'date';
+      } else {
+        resolvedTimeFormat = 'datetime';
+      }
+    }
+
+    let maxVal = 0;
+    for (let b = 0; b < buckets.length; b += 1) {
+      const ts = buckets[b];
+      if (stacked) {
+        let sum = 0;
+        for (let i = 0; i < visibleSeries.length; i += 1) {
+          const pt = visibleSeries[i].byTs.get(ts);
+          if (pt && pt.value !== null && pt.value > 0) {
+            sum += pt.value;
+          }
+        }
+        if (sum > maxVal) maxVal = sum;
+      } else {
+        for (let i = 0; i < visibleSeries.length; i += 1) {
+          const pt = visibleSeries[i].byTs.get(ts);
+          if (pt && pt.value !== null && pt.value > maxVal) {
+            maxVal = pt.value;
+          }
+        }
+      }
+    }
+
+    const yScale = computeByteYScale(maxVal);
+    const yTickLabels = yScale.ticks.map((t) => formatByteAxisTick(t));
+    const maxYLabelChars = yTickLabels.reduce((m, s) => Math.max(m, s.length), 3);
+
+    const padTop = 14;
+    const padRight = 14;
+    const padBottom = 28;
+    const padLeft = Math.max(52, Math.min(92, Math.ceil(maxYLabelChars * 6.8 + 14)));
+    const plotW = Math.max(80, width - padLeft - padRight);
+    const plotH = Math.max(60, height - padTop - padBottom);
+    const baselineY = padTop + plotH;
+
+    const ySpan = yScale.max - yScale.min || 1;
+    const mapY = (val) => {
+      const ratio = Math.max(0, Math.min(1, (val - yScale.min) / ySpan));
+      return padTop + plotH - ratio * plotH;
+    };
+
+    const bucketCount = buckets.length;
+    const slotW = plotW / bucketCount;
+    const barW = bucketCount === 1
+      ? Math.min(56, Math.max(12, slotW * 0.4))
+      : Math.max(2, Math.min(48, slotW * 0.72));
+
+    // Horizontal grid & Y axis labels
+    const gridParts = [];
+    for (let i = 0; i < yScale.ticks.length; i += 1) {
+      const tickVal = yScale.ticks[i];
+      const y = mapY(tickVal);
+      if (y < padTop - 2 || y > baselineY + 2) continue;
+      const isBase = i === 0;
+      gridParts.push(
+        `<line x1="${padLeft}" y1="${y.toFixed(1)}" x2="${(padLeft + plotW).toFixed(1)}" y2="${y.toFixed(1)}" ` +
+          `stroke="${THEME.border}" stroke-width="1"${isBase ? '' : ' stroke-dasharray="3 3"'}/>` +
+        `<text x="${(padLeft - 8).toFixed(1)}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" ` +
+          `fill="${THEME.textMuted}" font-size="11">${escapeHtml(yTickLabels[i])}</text>`
+      );
+    }
+
+    // X axis labels aligned to buckets
+    const xAxisParts = [];
+    const desiredTicks = Math.max(2, Math.min(7, Math.floor(plotW / 95) + 1));
+    const tickIndices = [];
+    if (bucketCount <= desiredTicks) {
+      for (let i = 0; i < bucketCount; i += 1) tickIndices.push(i);
+    } else {
+      for (let i = 0; i < desiredTicks; i += 1) {
+        const idx = Math.round((i / (desiredTicks - 1)) * (bucketCount - 1));
+        if (!tickIndices.length || tickIndices[tickIndices.length - 1] !== idx) {
+          tickIndices.push(idx);
+        }
+      }
+    }
+
+    for (let i = 0; i < tickIndices.length; i += 1) {
+      const bIdx = tickIndices[i];
+      const tsVal = buckets[bIdx];
+      const cx = padLeft + (bIdx + 0.5) * slotW;
+      let anchor = 'middle';
+      if (tickIndices.length > 1) {
+        if (i === 0 && cx - padLeft < 28) anchor = 'start';
+        else if (i === tickIndices.length - 1 && (padLeft + plotW) - cx < 28) anchor = 'end';
+      }
+      xAxisParts.push(
+        `<line x1="${cx.toFixed(1)}" y1="${baselineY.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${(baselineY + 4).toFixed(1)}" stroke="${THEME.border}" stroke-width="1"/>` +
+        `<text x="${cx.toFixed(1)}" y="${(baselineY + 18).toFixed(1)}" text-anchor="${anchor}" ` +
+          `fill="${THEME.textMuted}" font-size="11">${escapeHtml(formatTimeAxis(tsVal, resolvedTimeFormat))}</text>`
+      );
+    }
+
+    // Render stacked or grouped bars
+    const barParts = [];
+    for (let bIdx = 0; bIdx < bucketCount; bIdx += 1) {
+      const ts = buckets[bIdx];
+      const cx = padLeft + (bIdx + 0.5) * slotW;
+
+      if (stacked) {
+        const barX = cx - barW / 2;
+        const activeSegs = [];
+        for (let i = 0; i < visibleSeries.length; i += 1) {
+          const s = visibleSeries[i];
+          const pt = s.byTs.get(ts);
+          if (pt && pt.value !== null && pt.value > 0) {
+            activeSegs.push({ series: s, value: pt.value });
+          }
+        }
+
+        let accVal = 0;
+        let currentBottomY = baselineY;
+        for (let k = 0; k < activeSegs.length; k += 1) {
+          const seg = activeSegs[k];
+          const nextVal = accVal + seg.value;
+          const targetTopY = mapY(nextVal);
+          const segH = Math.max(1, currentBottomY - targetTopY);
+          const drawY = Math.max(padTop, currentBottomY - segH);
+          const drawH = Math.max(0.5, currentBottomY - drawY);
+          const isTop = k === activeSegs.length - 1;
+
+          if (isTop) {
+            barParts.push(
+              `<path d="${roundedTopRectPath(barX, drawY, barW, drawH, 2.5)}" fill="${seg.series.color}"/>`
+            );
+          } else {
+            barParts.push(
+              `<rect x="${barX.toFixed(2)}" y="${drawY.toFixed(2)}" width="${barW.toFixed(2)}" height="${drawH.toFixed(2)}" fill="${seg.series.color}"/>`
+            );
+          }
+
+          accVal = nextVal;
+          currentBottomY = drawY;
+        }
+      } else {
+        const seriesCount = visibleSeries.length;
+        const groupW = bucketCount === 1
+          ? Math.min(84, Math.max(16, slotW * 0.5))
+          : Math.max(4, Math.min(56, slotW * 0.78));
+        const subGap = seriesCount > 1 && groupW / seriesCount > 4 ? 1.5 : 0;
+        const subW = Math.max(1.5, (groupW - subGap * (seriesCount - 1)) / seriesCount);
+        const startX = cx - groupW / 2;
+
+        for (let i = 0; i < seriesCount; i += 1) {
+          const s = visibleSeries[i];
+          const pt = s.byTs.get(ts);
+          if (!pt || pt.value === null || pt.value <= 0) continue;
+          const targetTopY = mapY(pt.value);
+          const segH = Math.max(1, baselineY - targetTopY);
+          const drawY = Math.max(padTop, baselineY - segH);
+          const drawH = Math.max(0.5, baselineY - drawY);
+          const bx = startX + i * (subW + subGap);
+          barParts.push(
+            `<path d="${roundedTopRectPath(bx, drawY, subW, drawH, 2.5)}" fill="${s.color}"/>`
+          );
+        }
+      }
+    }
+
+    stageEl.innerHTML =
+      `<svg class="chart-svg" viewBox="0 0 ${width} ${height}" width="100%" height="${height}" role="img">` +
+        `<g class="chart-grid">${gridParts.join('')}</g>` +
+        `<g class="chart-x-axis">${xAxisParts.join('')}</g>` +
+        `<rect class="chart-bar-hover-band" x="0" y="${padTop}" width="${slotW.toFixed(2)}" height="${plotH.toFixed(2)}" fill="rgba(148, 163, 184, 0.1)" style="display:none"/>` +
+        `<g class="chart-volume-bars">${barParts.join('')}</g>` +
+        `<rect class="chart-hit-area" x="${padLeft}" y="${padTop}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"/>` +
+      `</svg>` +
+      `<div class="chart-tooltip"></div>`;
+
+    const svgEl = stageEl.querySelector('.chart-svg');
+    const hitArea = stageEl.querySelector('.chart-hit-area');
+    const hoverBandEl = stageEl.querySelector('.chart-bar-hover-band');
+    const tooltipEl = stageEl.querySelector('.chart-tooltip');
+
+    function hideHover() {
+      if (hoverBandEl) hoverBandEl.style.display = 'none';
+      if (tooltipEl) tooltipEl.style.display = 'none';
+    }
+
+    function handlePointer(clientX, clientY) {
+      if (!svgEl || !tooltipEl || !bucketCount) return;
+      const svgRect = svgEl.getBoundingClientRect();
+      if (!svgRect.width || !svgRect.height) return;
+
+      const scaleX = width / svgRect.width;
+      const svgX = (clientX - svgRect.left) * scaleX;
+      const clampedPlotX = Math.max(padLeft, Math.min(padLeft + plotW - 1e-4, svgX));
+      const bIdx = Math.max(0, Math.min(bucketCount - 1, Math.floor((clampedPlotX - padLeft) / slotW)));
+      const targetTs = buckets[bIdx];
+      const slotX = padLeft + bIdx * slotW;
+      const cx = slotX + slotW / 2;
+
+      if (hoverBandEl) {
+        hoverBandEl.setAttribute('x', slotX.toFixed(2));
+        hoverBandEl.setAttribute('width', slotW.toFixed(2));
+        hoverBandEl.style.display = '';
+      }
+
+      let bucketSum = 0;
+      const entries = [];
+      for (let i = 0; i < visibleSeries.length; i += 1) {
+        const s = visibleSeries[i];
+        const pt = s.byTs.get(targetTs);
+        const val = pt ? pt.value : null;
+        const detail = pt && pt.detail ? pt.detail : '';
+        if (val !== null && val > 0) {
+          bucketSum += val;
+        }
+        entries.push({ series: s, val, detail });
+      }
+
+      const displayEntries =
+        entries.length > 12 && bucketSum > 0
+          ? entries.filter((e) => e.val !== null && e.val > 0)
+          : entries;
+      const hiddenZeroCount = entries.length - displayEntries.length;
+
+      const rowsHtml = [
+        `<div class="chart-tooltip-row chart-tooltip-total">` +
+          `<span>Всего</span>` +
+          `<span class="chart-tooltip-val">${escapeHtml(formatBytes(bucketSum))}</span>` +
+        `</div>`,
+      ];
+
+      for (let i = 0; i < displayEntries.length; i += 1) {
+        const { series: s, val, detail } = displayEntries[i];
+        const valText = val === null ? '—' : formatBytes(val);
+        rowsHtml.push(
+          `<div class="chart-tooltip-row">` +
+            `<span class="chart-tooltip-name">` +
+              `<span class="chart-tooltip-dot" style="background:${s.color}"></span>` +
+              `<span>${escapeHtml(s.name)}</span>` +
+            `</span>` +
+            `<span class="chart-tooltip-val">${escapeHtml(valText)}</span>` +
+          `</div>` +
+          (detail ? `<div class="chart-tooltip-sub">${escapeHtml(detail)}</div>` : '')
+        );
+      }
+
+      if (hiddenZeroCount > 0) {
+        rowsHtml.push(
+          `<div class="chart-tooltip-sub">+ ещё ${hiddenZeroCount} (0 Б)</div>`
+        );
+      }
+
+      tooltipEl.innerHTML =
+        `<div class="chart-tooltip-time">${escapeHtml(formatTooltipTime(targetTs, resolvedTimeFormat))}</div>` +
+        rowsHtml.join('');
+      tooltipEl.style.display = 'block';
+
+      const stageRect = stageEl.getBoundingClientRect();
+      const relX = (cx / width) * stageRect.width;
+      const relY = clientY - stageRect.top;
+      const tipW = tooltipEl.offsetWidth || 160;
+      const tipH = tooltipEl.offsetHeight || 60;
+      const margin = 8;
+
+      let left = relX + 12;
+      if (left + tipW > stageRect.width - margin) {
+        left = relX - 12 - tipW;
+      }
+      left = Math.max(margin, Math.min(stageRect.width - tipW - margin, left));
+
+      let top = relY - tipH / 2;
+      if (!Number.isFinite(top)) top = margin;
+      top = Math.max(margin, Math.min(Math.max(margin, stageRect.height - tipH - margin), top));
+
+      tooltipEl.style.left = `${Math.round(left)}px`;
+      tooltipEl.style.top = `${Math.round(top)}px`;
+    }
+
+    if (hitArea) {
+      hitArea.addEventListener('pointermove', (ev) => {
+        handlePointer(ev.clientX, ev.clientY);
+      });
+      hitArea.addEventListener('pointerdown', (ev) => {
+        handlePointer(ev.clientX, ev.clientY);
+      });
+      hitArea.addEventListener('pointerleave', hideHover);
+      hitArea.addEventListener('mouseleave', hideHover);
+      hitArea.addEventListener(
+        'touchstart',
+        (ev) => {
+          if (ev.touches && ev.touches[0]) {
+            handlePointer(ev.touches[0].clientX, ev.touches[0].clientY);
+          }
+        },
+        { passive: true }
+      );
+      hitArea.addEventListener(
+        'touchmove',
+        (ev) => {
+          if (ev.touches && ev.touches[0]) {
+            handlePointer(ev.touches[0].clientX, ev.touches[0].clientY);
+          }
+        },
+        { passive: true }
+      );
+    }
+  }
+
   legendEl.addEventListener('click', (ev) => {
     const btn = ev.target && ev.target.closest ? ev.target.closest('.chart-legend-item') : null;
     if (!btn) return;

@@ -618,6 +618,7 @@ class TestMyNetAPI(unittest.TestCase):
             ("GET", "/api/metrics/tunnels"),
             ("GET", "/api/metrics/clients"),
             ("GET", "/api/metrics/routes"),
+            ("GET", "/api/metrics/client-routes"),
             ("GET", "/api/metrics/system"),
             ("GET", "/api/metrics/history"),
             ("GET", "/api/clients"),
@@ -2315,6 +2316,317 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(upd_dyn.status, 200)
         self.assertEqual(upd_dyn.json()["ipset"]["dynamic_ttl"], 14400)
         self.assertIn("apply", upd_dyn.json())
+
+    # ------------------------------------------------------------------
+    # Sprint 12: Client x Route matrix, history, ?days=, and sync auto-apply
+    # ------------------------------------------------------------------
+
+    def test_metrics_client_routes_endpoint_and_validation(self) -> None:
+        _, cookie = self._login()
+
+        # Seed client x route traffic across today and 10 days ago
+        self.metrics_db.record_client_route_sample(
+            self.now_ts - 120,
+            "cli_alice",
+            "direct",
+            rx_bytes_delta=10_000,
+            tx_bytes_delta=4_000,
+            rx_mbps=1.2,
+            tx_mbps=0.4,
+        )
+        self.metrics_db.record_client_route_sample(
+            self.now_ts - 10 * 86400,
+            "cli_alice",
+            "direct",
+            rx_bytes_delta=50_000,
+            tx_bytes_delta=20_000,
+            rx_mbps=2.5,
+            tx_mbps=0.9,
+        )
+        self.metrics_db.record_client_route_sample(
+            self.now_ts - 120,
+            "cli_removed",
+            "local",
+            rx_bytes_delta=2_000,
+            tx_bytes_delta=1_000,
+            rx_mbps=0.1,
+            tx_mbps=0.05,
+        )
+
+        # Filtered by client_id + days=7 (excludes 10-day-old sample)
+        r_7d = self._request(
+            "GET",
+            "/api/metrics/client-routes?client_id=cli_alice&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(r_7d.status, 200)
+        body_7d = r_7d.json()
+        self.assertEqual(body_7d["client_id"], "cli_alice")
+        self.assertEqual(body_7d["days"], 7)
+        by_dir_7d = {item["direction_id"]: item for item in body_7d["items"]}
+        self.assertIn("direct", by_dir_7d)
+        self.assertIn("local", by_dir_7d)
+        self.assertEqual(by_dir_7d["direct"]["rx_bytes"], 10_000)
+        self.assertEqual(by_dir_7d["direct"]["tx_bytes"], 4_000)
+        self.assertEqual(by_dir_7d["direct"]["total_bytes"], 14_000)
+        self.assertEqual(by_dir_7d["direct"]["kind"], "direct")
+
+        # Clamping days=999 -> 90 (includes both samples)
+        r_90d = self._request(
+            "GET",
+            "/api/metrics/client-routes?client_id=cli_alice&days=999",
+            cookie=cookie,
+        )
+        self.assertEqual(r_90d.status, 200)
+        self.assertEqual(r_90d.json()["days"], 90)
+        by_dir_90d = {item["direction_id"]: item for item in r_90d.json()["items"]}
+        self.assertEqual(by_dir_90d["direct"]["rx_bytes"], 60_000)
+        self.assertEqual(by_dir_90d["direct"]["tx_bytes"], 24_000)
+
+        # Clamping days=0 -> 1
+        r_1d = self._request(
+            "GET",
+            "/api/metrics/client-routes?days=0",
+            cookie=cookie,
+        )
+        self.assertEqual(r_1d.status, 200)
+        self.assertIsNone(r_1d.json()["client_id"])
+        self.assertEqual(r_1d.json()["days"], 1)
+        by_pair = {
+            (item["client_id"], item["direction_id"]): item
+            for item in r_1d.json()["items"]
+        }
+        self.assertEqual(by_pair[("cli_alice", "direct")]["client_name"], "Phone Alice")
+        self.assertEqual(by_pair[("cli_removed", "local")]["client_name"], "Old Tablet")
+
+        # Invalid days -> 400 INVALID_QUERY_PARAM
+        r_bad = self._request(
+            "GET",
+            "/api/metrics/client-routes?days=invalid",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad.status, 400)
+        self.assertEqual(r_bad.json()["code"], "INVALID_QUERY_PARAM")
+
+    def test_metrics_history_client_routes_granularities_and_validation(self) -> None:
+        _, cookie = self._login()
+
+        self.metrics_db.record_client_route_sample(
+            self.now_ts - 600,
+            "cli_alice",
+            "direct",
+            rx_bytes_delta=12_000,
+            tx_bytes_delta=3_000,
+            rx_mbps=0.8,
+            tx_mbps=0.2,
+        )
+        self.metrics_db.record_client_route_sample(
+            self.now_ts - 5 * 86400,
+            "cli_alice",
+            "direct",
+            rx_bytes_delta=40_000,
+            tx_bytes_delta=10_000,
+            rx_mbps=1.5,
+            tx_mbps=0.5,
+        )
+        self.metrics_db.record_client_route_sample(
+            self.now_ts - 40 * 86400,
+            "cli_alice",
+            "local",
+            rx_bytes_delta=8_000,
+            tx_bytes_delta=2_000,
+            rx_mbps=0.3,
+            tx_mbps=0.1,
+        )
+
+        # Default / hours <= 48 -> auto selects raw
+        r_raw = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&client_id=cli_alice&direction_id=direct&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(r_raw.status, 200)
+        body_raw = r_raw.json()
+        self.assertEqual(body_raw["type"], "client_routes")
+        self.assertEqual(body_raw["client_id"], "cli_alice")
+        self.assertEqual(body_raw["direction_id"], "direct")
+        self.assertEqual(body_raw["hours"], 24)
+        self.assertIsNone(body_raw["days"])
+        self.assertEqual(body_raw["granularity"], "raw")
+        self.assertEqual(len(body_raw["items"]), 1)
+        self.assertEqual(body_raw["items"][0]["rx_bytes"], 12_000)
+
+        # entity_id alias + days=7 -> auto selects hourly
+        r_hourly = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&entity_id=cli_alice&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(r_hourly.status, 200)
+        body_hourly = r_hourly.json()
+        self.assertEqual(body_hourly["client_id"], "cli_alice")
+        self.assertEqual(body_hourly["days"], 7)
+        self.assertEqual(body_hourly["granularity"], "hourly")
+        self.assertEqual(len(body_hourly["items"]), 2)
+
+        # days=999 clamped to 90 -> auto selects daily
+        r_daily = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&client_id=cli_alice&days=999",
+            cookie=cookie,
+        )
+        self.assertEqual(r_daily.status, 200)
+        body_daily = r_daily.json()
+        self.assertEqual(body_daily["days"], 90)
+        self.assertEqual(body_daily["granularity"], "daily")
+        self.assertEqual(len(body_daily["items"]), 3)
+
+        # hours clamped to 2160 + explicit granularity=hourly
+        r_clamp_hours = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&hours=9999&granularity=hourly",
+            cookie=cookie,
+        )
+        self.assertEqual(r_clamp_hours.status, 200)
+        self.assertEqual(r_clamp_hours.json()["hours"], 2160)
+        self.assertEqual(r_clamp_hours.json()["granularity"], "hourly")
+
+        # Invalid granularity -> 400 INVALID_QUERY_PARAM
+        r_bad_gran = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&granularity=weekly",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad_gran.status, 400)
+        self.assertEqual(r_bad_gran.json()["code"], "INVALID_QUERY_PARAM")
+
+        # Invalid days -> 400 INVALID_QUERY_PARAM
+        r_bad_days = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&days=nope",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad_days.status, 400)
+        self.assertEqual(r_bad_days.json()["code"], "INVALID_QUERY_PARAM")
+
+    def test_clients_and_metrics_clients_days_parameter(self) -> None:
+        _, cookie = self._login()
+        self.health_monitor.run_once()
+
+        self.metrics_db.record_client_sample(
+            self.now_ts - 60,
+            "cli_alice",
+            online=True,
+            handshake_age_sec=10,
+            rx_bytes_delta=1_500,
+            tx_bytes_delta=500,
+        )
+        self.metrics_db.record_client_sample(
+            self.now_ts - 10 * 86400,
+            "cli_alice",
+            online=True,
+            handshake_age_sec=10,
+            rx_bytes_delta=8_500,
+            tx_bytes_delta=3_500,
+        )
+
+        # /api/clients?days=1 vs days=30
+        c_1d = self._request("GET", "/api/clients?days=1", cookie=cookie)
+        self.assertEqual(c_1d.status, 200)
+        alice_1d = {c["id"]: c for c in c_1d.json()["clients"]}["cli_alice"]
+        self.assertEqual(alice_1d["total_rx_bytes"], 1_500)
+        self.assertEqual(alice_1d["total_tx_bytes"], 500)
+
+        c_30d = self._request("GET", "/api/clients?days=30", cookie=cookie)
+        self.assertEqual(c_30d.status, 200)
+        alice_30d = {c["id"]: c for c in c_30d.json()["clients"]}["cli_alice"]
+        self.assertEqual(alice_30d["total_rx_bytes"], 10_000)
+        self.assertEqual(alice_30d["total_tx_bytes"], 4_000)
+
+        # /api/metrics/clients?days=1 vs days=30
+        mc_1d = self._request("GET", "/api/metrics/clients?days=1", cookie=cookie)
+        self.assertEqual(mc_1d.status, 200)
+        malice_1d = {c["id"]: c for c in mc_1d.json()["clients"]}["cli_alice"]
+        self.assertEqual(malice_1d["total_rx_bytes"], 1_500)
+
+        mc_30d = self._request("GET", "/api/metrics/clients?days=30", cookie=cookie)
+        self.assertEqual(mc_30d.status, 200)
+        malice_30d = {c["id"]: c for c in mc_30d.json()["clients"]}["cli_alice"]
+        self.assertEqual(malice_30d["total_rx_bytes"], 10_000)
+
+        # Invalid days -> 400
+        self.assertEqual(
+            self._request("GET", "/api/clients?days=bad", cookie=cookie).status,
+            400,
+        )
+        self.assertEqual(
+            self._request("GET", "/api/metrics/clients?days=bad", cookie=cookie).status,
+            400,
+        )
+
+    def test_clients_sync_apply_routing_only_and_warning_handling(self) -> None:
+        _, cookie = self._login()
+
+        with mock.patch.object(
+            self.apply_engine,
+            "apply_routing_only",
+            wraps=self.apply_engine.apply_routing_only,
+        ) as spy_apply:
+            # 1. Topology changes (Laptop Bob added) -> triggers apply_routing_only
+            r1 = self._request("POST", "/api/clients/sync", cookie=cookie)
+            self.assertEqual(r1.status, 200)
+            self.assertTrue(r1.json()["ok"])
+            self.assertNotIn("apply_warning", r1.json())
+            self.assertEqual(spy_apply.call_count, 1)
+
+            # 2. Repeat with no changes -> does NOT trigger apply_routing_only
+            r2 = self._request("POST", "/api/clients/sync", cookie=cookie)
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(spy_apply.call_count, 1)
+
+            # 3. Rename only -> updates name, does NOT trigger apply_routing_only
+            self.runner.clients_table_json = json.dumps(
+                [
+                    {
+                        "clientId": self.runner.client1_pubkey,
+                        "userData": {"clientName": "Phone Alice Renamed"},
+                    },
+                    {
+                        "clientId": self.runner.client3_pubkey,
+                        "userData": {"clientName": "Laptop Bob"},
+                    },
+                ]
+            )
+            r3 = self._request("POST", "/api/clients/sync", cookie=cookie)
+            self.assertEqual(r3.status, 200)
+            names_r3 = {c["public_key"]: c["name"] for c in r3.json()["clients"]}
+            self.assertEqual(names_r3[self.runner.client1_pubkey], "Phone Alice Renamed")
+            self.assertEqual(spy_apply.call_count, 1)
+
+        # 4. IP change + apply_routing_only raises -> 200 OK with apply_warning
+        self.runner.server_conf = (
+            "[Interface]\n"
+            "Address = 10.8.1.1/24\n"
+            "[Peer]\n"
+            f"PublicKey = {self.runner.client1_pubkey}\n"
+            "AllowedIPs = 10.8.1.2/32\n"
+            "[Peer]\n"
+            f"PublicKey = {self.runner.client3_pubkey}\n"
+            "AllowedIPs = 10.8.1.44/32\n"
+        )
+        with mock.patch.object(
+            self.apply_engine,
+            "apply_routing_only",
+            side_effect=RuntimeError("iptables lock timeout"),
+        ):
+            r4 = self._request("POST", "/api/clients/sync", cookie=cookie)
+        self.assertEqual(r4.status, 200)
+        body4 = r4.json()
+        self.assertTrue(body4["ok"])
+        self.assertIn("apply_warning", body4)
+        self.assertIn("iptables lock timeout", body4["apply_warning"])
+        ips_r4 = {c["public_key"]: c["ip"] for c in body4["clients"]}
+        self.assertEqual(ips_r4[self.runner.client3_pubkey], "10.8.1.44")
 
 
 if __name__ == "__main__":

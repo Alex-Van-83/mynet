@@ -12,6 +12,8 @@ import {
   debounce,
   escapeHtml,
   formatApiError,
+  formatBytes,
+  formatMbps,
   openModal,
   renderEmptyState,
   renderLoadingState,
@@ -117,12 +119,15 @@ export function mountRoutes(container, ctx = {}) {
   let tables = [];
   let ipsets = [];
   let clients = [];
+  let routeMetrics = [];
   /** @type {Map<string, Record<string, any>>} */
   let tablesById = new Map();
   /** @type {Map<string, Record<string, any>>} */
   let ipsetsById = new Map();
   /** @type {Map<string, Record<string, any>>} */
   let clientsById = new Map();
+  /** @type {Map<string, Record<string, any>>} */
+  let routeMetricsById = new Map();
 
   let searchQuery = '';
   let activeFilter = 'all';
@@ -198,6 +203,11 @@ export function mountRoutes(container, ctx = {}) {
     tablesById = new Map(tables.map((t) => [String(t.id), t]));
     ipsetsById = new Map(ipsets.map((s) => [String(s.id), s]));
     clientsById = new Map(clients.map((c) => [String(c.id), c]));
+    routeMetricsById = new Map(
+      routeMetrics
+        .filter((m) => m && m.id !== undefined && m.id !== null)
+        .map((m) => [String(m.id), m])
+    );
   }
 
   function findRouteById(id) {
@@ -370,7 +380,21 @@ export function mountRoutes(container, ctx = {}) {
     return `<span class="badge badge-neutral">${escapeHtml(action || '—')}</span>`;
   }
 
+  function renderTrafficCell(metric, { enabled = true } = {}) {
+    if (!enabled || !metric || typeof metric !== 'object') {
+      return '<span class="text-muted">—</span>';
+    }
+    const totalBytes = Math.max(Number(metric.total_bytes) || 0, Number(metric.bytes) || 0);
+    const mbps = Number(metric.mbps);
+    const safeMbps = Number.isFinite(mbps) && mbps >= 0 ? mbps : 0;
+    return `
+      <div class="cell-primary mono">${escapeHtml(formatBytes(totalBytes))}</div>
+      <div class="cell-sub mono">${escapeHtml(formatMbps(safeMbps))}</div>
+    `;
+  }
+
   function renderSystemDefaultRow() {
+    const directMetric = routeMetricsById.get('direct');
     return `
       <tr class="row-system-default">
         <td>
@@ -392,6 +416,7 @@ export function mountRoutes(container, ctx = {}) {
             <span class="text-secondary">Напрямую (через входной сервер)</span>
           </div>
         </td>
+        <td>${renderTrafficCell(directMetric, { enabled: true })}</td>
         <td>
           <span class="badge badge-neutral">Всегда</span>
         </td>
@@ -479,6 +504,7 @@ export function mountRoutes(container, ctx = {}) {
               <td>${renderClientsCell(route)}</td>
               <td>${renderIpsetsCell(route)}</td>
               <td>${renderActionCell(route)}</td>
+              <td>${renderTrafficCell(routeMetricsById.get(id), { enabled: isEnabled })}</td>
               <td>
                 <label class="toggle-switch" title="${isEnabled ? 'Выключить правило' : 'Включить правило'}">
                   <input
@@ -523,7 +549,7 @@ export function mountRoutes(container, ctx = {}) {
     } else if (hasActiveFilter) {
       userRowsHtml = `
         <tr>
-          <td colspan="7" class="text-center text-secondary" style="padding: 26px 16px;">
+          <td colspan="8" class="text-center text-secondary" style="padding: 26px 16px;">
             По заданному фильтру пользовательских маршрутов не найдено.
             <button type="button" class="btn btn-secondary btn-sm" style="margin-left: 10px;" data-action="reset-filters">
               Сбросить фильтры
@@ -534,7 +560,7 @@ export function mountRoutes(container, ctx = {}) {
     } else {
       userRowsHtml = `
         <tr>
-          <td colspan="7" class="text-center text-secondary" style="padding: 24px 16px;">
+          <td colspan="8" class="text-center text-secondary" style="padding: 24px 16px;">
             Пользовательских маршрутов пока нет — весь трафик обрабатывается правилом по умолчанию ниже.
           </td>
         </tr>
@@ -551,6 +577,7 @@ export function mountRoutes(container, ctx = {}) {
               <th>Клиенты</th>
               <th>IP-списки</th>
               <th>Действие / Назначение</th>
+              <th>Трафик (30д)</th>
               <th>Вкл</th>
               <th class="text-right">Действия</th>
             </tr>
@@ -581,11 +608,12 @@ export function mountRoutes(container, ctx = {}) {
     }
 
     try {
-      const [routesRes, tablesRes, ipsetsRes, clientsRes] = await Promise.all([
+      const [routesRes, tablesRes, ipsetsRes, clientsRes, routeMetricsRes] = await Promise.all([
         api.listRoutes(),
         api.listTables(),
         api.listIpsets(),
         api.listClients(),
+        api.getMetricsRoutes().catch(() => ({ routes: [] })),
       ]);
 
       if (unmounted || seq !== loadSeq) {
@@ -596,6 +624,7 @@ export function mountRoutes(container, ctx = {}) {
       tables = Array.isArray(tablesRes?.tables) ? tablesRes.tables : [];
       ipsets = Array.isArray(ipsetsRes?.ipsets) ? ipsetsRes.ipsets : [];
       clients = Array.isArray(clientsRes?.clients) ? clientsRes.clients : [];
+      routeMetrics = Array.isArray(routeMetricsRes?.routes) ? routeMetricsRes.routes : [];
       rebuildLookups();
 
       loading = false;

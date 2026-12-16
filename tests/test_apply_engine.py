@@ -14,9 +14,10 @@ from typing import Any
 import unittest
 from unittest import mock
 
-from mynet.apply_engine import ApplyEngine, ApplyResult, UninstallResult, main
+from mynet.apply_engine import ApplyEngine, ApplyResult, RuntimeState, UninstallResult, main
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
+    CLIENT_OTHER_ID,
     DIR_DIRECT_MARK,
     DIR_LOCAL_MARK,
     DNSMASQ_CONF_PATH,
@@ -29,7 +30,7 @@ from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
 from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.ipset_manager import IPSetManager
-from mynet.net_rules import TrafficCounter
+from mynet.net_rules import ClientRouteCounter, StatsSnapshot, TrafficCounter
 from mynet.store import SettingsStore
 from mynet.tunnels import TunnelManager
 
@@ -143,6 +144,8 @@ class FakeAmneziaEnvironment:
         }
         # Counters keyed by connmark hex (e.g., "0x00010000") -> (packets, bytes)
         self.stats_counters: dict[str, tuple[int, int]] = {}
+        # Counters keyed by (chain_name, connmark_hex) -> (packets, bytes)
+        self.chain_stats_counters: dict[tuple[str, str], tuple[int, int]] = {}
         self.tmp_files: dict[str, str] = {}
         self.awg_confs: dict[str, str] = {}
         self.sysctls: dict[str, str] = {}
@@ -152,6 +155,15 @@ class FakeAmneziaEnvironment:
 
     def set_stats_counter(self, mark_int: int, packets: int, byte_count: int) -> None:
         self.stats_counters[f"0x{mark_int:08x}"] = (packets, byte_count)
+
+    def set_chain_stats_counter(
+        self,
+        chain_name: str,
+        mark_int: int,
+        packets: int,
+        byte_count: int,
+    ) -> None:
+        self.chain_stats_counters[(chain_name, f"0x{mark_int:08x}")] = (packets, byte_count)
 
     def __call__(
         self,
@@ -548,14 +560,37 @@ class FakeAmneziaEnvironment:
                     chain_headers.append((parts[1], f"Chain {parts[1]} (1 references)"))
 
             out_blocks: list[str] = []
+            consumed_legacy_marks: set[str] = set()
             for chain_name, header in chain_headers:
                 block = [
                     header,
                     " pkts bytes target     prot opt in     out     source               destination",
                 ]
                 prefix = f"-A {chain_name} "
+                is_stats_leaf = chain_name.startswith(("MYNET_SCI_", "MYNET_SCO_")) or (
+                    chain_name == IPTABLES_STATS_CHAIN
+                )
                 for line in lines:
-                    if line.startswith(prefix):
+                    if not line.startswith(prefix):
+                        continue
+                    m = re.search(r"--mark\s+0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+)", line)
+                    if m is not None and is_stats_leaf:
+                        mark_hex = f"0x{int(m.group(1), 16):08x}"
+                        mask_hex = f"0x{int(m.group(2), 16):08x}"
+                        if (chain_name, mark_hex) in self.chain_stats_counters:
+                            pkts, nbytes = self.chain_stats_counters[(chain_name, mark_hex)]
+                        elif mark_hex in self.stats_counters and mark_hex not in consumed_legacy_marks:
+                            pkts, nbytes = self.stats_counters[mark_hex]
+                            consumed_legacy_marks.add(mark_hex)
+                        else:
+                            pkts, nbytes = (0, 0)
+                        target_match = re.search(r"-j\s+(\S+)", line)
+                        target_name = target_match.group(1) if target_match else ""
+                        block.append(
+                            f"    {pkts:4d}     {nbytes:6d} {target_name:<10s} 0    --  *      *       "
+                            f"0.0.0.0/0            0.0.0.0/0            connmark match  {mark_hex}/{mask_hex}"
+                        )
+                    else:
                         block.append(f"    0     0 {line[len(prefix):]}")
                 out_blocks.append("\n".join(block))
             return CommandResult(0, "\n\n".join(out_blocks) + ("\n" if out_blocks else ""), "")
@@ -751,7 +786,7 @@ class TestApplyEngineIntegration(unittest.TestCase):
         idx_ipset_restore = find_cmd_idx(lambda c: "ipset" in c and "restore" in c)
         idx_tunnel_up = find_cmd_idx(lambda c: "awg" in c and "setconf" in c)
         idx_stats_snapshot = find_cmd_idx(
-            lambda c: "iptables" in c and IPTABLES_STATS_CHAIN in c and "-L" in c
+            lambda c: "iptables" in c and "-t" in c and "mangle" in c and "-L" in c and "-vnx" in c
         )
         idx_iptables_cleanup = find_cmd_idx(
             lambda c: "iptables" in c and "-t" in c and "mangle" in c and "-S" in c
@@ -812,6 +847,9 @@ class TestApplyEngineIntegration(unittest.TestCase):
         self.assertEqual(saved_state["direction_marks"]["local"], DIR_LOCAL_MARK)
         self.assertEqual(saved_state["direction_marks"]["direct"], DIR_DIRECT_MARK)
         self.assertIn(self.route_table["id"], saved_state["direction_marks"])
+        self.assertEqual(result.client_stats_map, {"0": "cli_live"})
+        self.assertEqual(result.to_dict()["client_stats_map"], {"0": "cli_live"})
+        self.assertEqual(saved_state["client_stats_map"], {"0": "cli_live"})
         self.assertEqual(saved_state["last_apply_result"], result.to_dict())
         self.assertEqual(self.engine.get_last_apply_result(), result.to_dict())
 
@@ -1322,6 +1360,117 @@ class TestApplyEngineIntegration(unittest.TestCase):
         self.assertTrue(any("DNS (dnsmasq)" in e for e in res_fail.errors))
         self.assertIsNone(self.fake_env.dnsmasq_pid)
         self.assertNotIn(DNSMASQ_CONF_PATH, self.fake_env.tmp_files)
+
+    def test_runtime_state_client_stats_map_serialization_and_validation(self) -> None:
+        state = RuntimeState(
+            direction_marks={"local": DIR_LOCAL_MARK},
+            client_stats_map={"0": "cli_a", "2": "cli_b"},
+            ip_rule_base_priority=10000,
+        )
+        as_dict = state.to_dict()
+        self.assertEqual(as_dict["client_stats_map"], {"0": "cli_a", "2": "cli_b"})
+
+        # Valid + invalid entries in raw JSON payload
+        raw_payload: dict[str, Any] = {
+            "direction_marks": {"local": DIR_LOCAL_MARK},
+            "client_stats_map": {
+                " 0 ": " cli_a ",
+                "1": "cli_b",
+                "": "empty_key",
+                "2": "   ",
+                "3": 12345,
+                4: "non_str_key",
+            },
+        }
+        restored = RuntimeState.from_dict(raw_payload)
+        self.assertEqual(restored.client_stats_map, {"0": "cli_a", "1": "cli_b"})
+
+        # Missing or non-mapping client_stats_map gracefully defaults to empty dict
+        self.assertEqual(RuntimeState.from_dict({}).client_stats_map, {})
+        self.assertEqual(RuntimeState.from_dict({"client_stats_map": ["bad"]}).client_stats_map, {})
+
+    def test_client_stats_map_persistence_and_stats_snapshot_pre_flush(self) -> None:
+        first = self.engine.apply()
+        self.assertTrue(first.ok)
+        self.assertEqual(first.client_stats_map, {"0": "cli_live"})
+        route_mark = first.direction_marks[self.route_table["id"]]
+
+        # Populate per-chain RX/TX counters for cli_live (idx 0) and OTHER
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_0", route_mark, 100, 500000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_0", route_mark, 25, 25000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_OTHER", DIR_DIRECT_MARK, 10, 4000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_OTHER", DIR_DIRECT_MARK, 5, 1000)
+
+        # Add a second live client and recreate engine from disk to verify persistence + stability
+        self.store.update_amnezia_and_clients(
+            self.store.get_snapshot()["amnezia"],
+            [
+                {
+                    "id": "cli_live",
+                    "public_key": _valid_awg_key("L"),
+                    "name": "Laptop",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "cli_second",
+                    "public_key": _valid_awg_key("S"),
+                    "name": "Phone",
+                    "ip": "10.8.1.5",
+                    "present_in_amnezia": True,
+                },
+            ],
+        )
+        reloaded_engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+
+        captured: list[StatsSnapshot] = []
+        second = reloaded_engine.apply(on_before_iptables_flush=lambda snap: captured.append(snap))
+        self.assertTrue(second.ok)
+        self.assertEqual(second.client_stats_map, {"0": "cli_live", "1": "cli_second"})
+        self.assertEqual(len(captured), 1)
+
+        snap = captured[0]
+        self.assertIsInstance(snap, StatsSnapshot)
+        self.assertEqual(
+            snap.client_routes[("cli_live", self.route_table["id"])],
+            ClientRouteCounter(rx_packets=100, rx_bytes=500000, tx_packets=25, tx_bytes=25000),
+        )
+        self.assertEqual(
+            snap.client_routes[(CLIENT_OTHER_ID, "direct")],
+            ClientRouteCounter(rx_packets=10, rx_bytes=4000, tx_packets=5, tx_bytes=1000),
+        )
+        self.assertEqual(snap[self.route_table["id"]], TrafficCounter(125, 525000))
+        self.assertEqual(snap["direct"], TrafficCounter(15, 5000))
+        self.assertEqual(
+            second.pre_flush_stats[self.route_table["id"]],
+            {"packets": 125, "bytes": 525000},
+        )
+
+        # Verify uninstall also passes client_stats_map to snapshot_stats and delivers StatsSnapshot
+        self.fake_env.chain_stats_counters.clear()
+        self.fake_env.set_chain_stats_counter("MYNET_SCI_1", DIR_DIRECT_MARK, 40, 80000)
+        self.fake_env.set_chain_stats_counter("MYNET_SCO_1", DIR_DIRECT_MARK, 10, 5000)
+
+        uninstall_captured: list[StatsSnapshot] = []
+        unres = reloaded_engine.uninstall(
+            on_before_iptables_flush=lambda snap: uninstall_captured.append(snap)
+        )
+        self.assertTrue(unres.ok)
+        self.assertEqual(len(uninstall_captured), 1)
+        un_snap = uninstall_captured[0]
+        self.assertIsInstance(un_snap, StatsSnapshot)
+        self.assertEqual(
+            un_snap.client_routes[("cli_second", "direct")],
+            ClientRouteCounter(rx_packets=40, rx_bytes=80000, tx_packets=10, tx_bytes=5000),
+        )
+        self.assertEqual(un_snap["direct"], TrafficCounter(50, 85000))
 
 
 if __name__ == "__main__":

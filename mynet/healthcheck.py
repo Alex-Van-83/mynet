@@ -14,11 +14,17 @@ import time
 from typing import Any
 
 from mynet.apply_engine import ApplyEngine
-from mynet.constants import DEFAULT_AMNEZIA_INTERFACE, MyNetError
-from mynet.docker_amnezia import AmneziaDockerClient
+from mynet.constants import CLIENT_OTHER_ID, DEFAULT_AMNEZIA_INTERFACE, MyNetError
+from mynet.docker_amnezia import AmneziaDockerClient, _extract_first_ipv4
 from mynet.env import EnvConfig
 from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps, compute_counter_delta
-from mynet.net_rules import NetRulesExecutor, TrafficCounter, allocate_direction_marks
+from mynet.net_rules import (
+    ClientRouteCounter,
+    NetRulesExecutor,
+    StatsSnapshot,
+    TrafficCounter,
+    allocate_direction_marks,
+)
 from mynet.store import SettingsStore
 
 logger = logging.getLogger(__name__)
@@ -27,6 +33,7 @@ GRACE_PERIOD_SECONDS: int = 30
 HANDSHAKE_TIMEOUT_SECONDS: int = 180
 OFFLINE_CONSECUTIVE_PING_FAILURES: int = 3
 CLIENT_ONLINE_THRESHOLD_SECONDS: int = 180
+CLIENT_NAME_SYNC_INTERVAL_SECONDS: int = 300
 PING_COUNT: int = 3
 PING_TIMEOUT_SECONDS: int = 2
 PING_LOSS_WINDOW_SIZE: int = 20
@@ -37,6 +44,7 @@ __all__ = [
     "HANDSHAKE_TIMEOUT_SECONDS",
     "OFFLINE_CONSECUTIVE_PING_FAILURES",
     "CLIENT_ONLINE_THRESHOLD_SECONDS",
+    "CLIENT_NAME_SYNC_INTERVAL_SECONDS",
     "PING_COUNT",
     "PING_TIMEOUT_SECONDS",
     "PING_LOSS_WINDOW_SIZE",
@@ -333,6 +341,12 @@ class HealthMonitor:
         self._route_stats_flushed: bool = False
         self._routes_snapshot: list[dict[str, Any]] = []
 
+        self._prev_client_route_counters: dict[tuple[str, str], ClientRouteCounter] = {}
+        self._pending_cr_pre_flush_deltas: dict[tuple[str, str], tuple[int, int]] = {}
+        self._client_route_stats_flushed: bool = False
+        self._client_routes_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+        self._last_client_name_sync_ts: float | None = None
+
         self._system_snapshot: dict[str, Any] = {}
 
     @property
@@ -472,6 +486,44 @@ class HealthMonitor:
                 )
             self._route_stats_flushed = True
 
+            cr_map = getattr(counters, "client_routes", None)
+            if isinstance(cr_map, Mapping):
+                all_cr_keys = set(self._prev_client_route_counters.keys()) | set(cr_map.keys())
+                cr_batch: list[tuple[int, str, str, int, int, float, float]] = []
+                for key, cr_counter in cr_map.items():
+                    if not (isinstance(key, tuple) and len(key) == 2):
+                        continue
+                    prev_cr = self._prev_client_route_counters.get(key)
+                    rx_delta = compute_counter_delta(
+                        prev_cr.rx_bytes if prev_cr is not None else None,
+                        cr_counter.rx_bytes,
+                        first_as_delta=True,
+                    )
+                    tx_delta = compute_counter_delta(
+                        prev_cr.tx_bytes if prev_cr is not None else None,
+                        cr_counter.tx_bytes,
+                        first_as_delta=True,
+                    )
+                    if rx_delta > 0 or tx_delta > 0:
+                        client_id, direction_id = str(key[0]), str(key[1])
+                        cr_batch.append(
+                            (now_ts, client_id, direction_id, rx_delta, tx_delta, 0.0, 0.0)
+                        )
+                        pend_rx, pend_tx = self._pending_cr_pre_flush_deltas.get(key, (0, 0))
+                        self._pending_cr_pre_flush_deltas[key] = (
+                            pend_rx + rx_delta,
+                            pend_tx + tx_delta,
+                        )
+                if cr_batch:
+                    self._metrics_db.record_client_route_samples_batch(
+                        cr_batch,
+                        write_point=False,
+                    )
+                for key in all_cr_keys:
+                    if isinstance(key, tuple) and len(key) == 2:
+                        self._prev_client_route_counters[key] = ClientRouteCounter(0, 0, 0, 0)
+                self._client_route_stats_flushed = True
+
     def _resolve_target_container(
         self,
         settings: Mapping[str, Any],
@@ -500,6 +552,18 @@ class HealthMonitor:
         raw_state_marks = getattr(runtime_state, "direction_marks", None)
         if isinstance(raw_state_marks, Mapping) and raw_state_marks:
             return raw_state_marks
+        return None
+
+    def _get_existing_client_stats_map(self) -> Mapping[str, str] | None:
+        last_apply = self._apply_engine.get_last_apply_result()
+        if isinstance(last_apply, Mapping):
+            raw_map = last_apply.get("client_stats_map")
+            if isinstance(raw_map, Mapping) and raw_map:
+                return raw_map
+        runtime_state = getattr(self._apply_engine, "_state", None)
+        raw_state_map = getattr(runtime_state, "client_stats_map", None)
+        if isinstance(raw_state_map, Mapping) and raw_state_map:
+            return raw_state_map
         return None
 
     def _ping_tunnel(self, container_name: str, linux_iface: str, target: str) -> PingResult:
@@ -701,6 +765,7 @@ class HealthMonitor:
         try:
             with self._apply_engine.lock:
                 existing_marks = self._get_existing_direction_marks()
+                existing_client_stats_map = self._get_existing_client_stats_map()
                 direction_marks = allocate_direction_marks(
                     routes_seq,
                     existing_map=existing_marks,
@@ -708,6 +773,7 @@ class HealthMonitor:
                 raw_counters = self._rules_executor.snapshot_stats(
                     target_container,
                     direction_marks,
+                    client_stats_map=existing_client_stats_map,
                 )
         except MyNetError as exc:
             logger.warning(
@@ -720,6 +786,7 @@ class HealthMonitor:
         # Process deltas under _state_lock (never holding _state_lock while taking apply_engine.lock)
         snapshot_entries: list[dict[str, Any]] = []
         samples_to_record: list[tuple[str, int, int, float]] = []
+        cr_samples_to_record: list[tuple[int, str, str, int, int, float, float]] = []
 
         with self._state_lock:
             first_as_delta = self._route_stats_flushed
@@ -796,6 +863,89 @@ class HealthMonitor:
                 )
             self._routes_snapshot = copy.deepcopy(snapshot_entries)
 
+            raw_cr = getattr(raw_counters, "client_routes", None)
+            if isinstance(raw_cr, Mapping):
+                cr_first_as_delta = self._client_route_stats_flushed
+                all_cr_keys = sorted(
+                    k
+                    for k in (set(raw_cr.keys()) | set(self._pending_cr_pre_flush_deltas.keys()))
+                    if isinstance(k, tuple) and len(k) == 2
+                )
+                new_cr_snapshot: dict[tuple[str, str], dict[str, Any]] = {}
+                for key in all_cr_keys:
+                    client_id, direction_id = str(key[0]), str(key[1])
+                    cr_counter = raw_cr.get(key)
+                    prev_cr = self._prev_client_route_counters.get(key)
+                    if cr_counter is not None:
+                        rx_delta = compute_counter_delta(
+                            prev_cr.rx_bytes if prev_cr is not None else None,
+                            cr_counter.rx_bytes,
+                            first_as_delta=cr_first_as_delta,
+                        )
+                        tx_delta = compute_counter_delta(
+                            prev_cr.tx_bytes if prev_cr is not None else None,
+                            cr_counter.tx_bytes,
+                            first_as_delta=cr_first_as_delta,
+                        )
+                        self._prev_client_route_counters[key] = cr_counter
+                        cur_rx_pkts = cr_counter.rx_packets
+                        cur_rx_bytes = cr_counter.rx_bytes
+                        cur_tx_pkts = cr_counter.tx_packets
+                        cur_tx_bytes = cr_counter.tx_bytes
+                    else:
+                        rx_delta = 0
+                        tx_delta = 0
+                        cur_rx_pkts = 0
+                        cur_rx_bytes = 0
+                        cur_tx_pkts = 0
+                        cur_tx_bytes = 0
+
+                    pending_rx, pending_tx = self._pending_cr_pre_flush_deltas.pop(
+                        key,
+                        (0, 0),
+                    )
+                    interval_rx = rx_delta + pending_rx
+                    interval_tx = tx_delta + pending_tx
+                    rx_mbps = bytes_delta_to_mbps(interval_rx, elapsed)
+                    tx_mbps = bytes_delta_to_mbps(interval_tx, elapsed)
+
+                    if rx_delta > 0 or tx_delta > 0 or rx_mbps > 0.0 or tx_mbps > 0.0:
+                        cr_samples_to_record.append(
+                            (
+                                now_ts,
+                                client_id,
+                                direction_id,
+                                rx_delta,
+                                tx_delta,
+                                rx_mbps,
+                                tx_mbps,
+                            )
+                        )
+
+                    new_cr_snapshot[(client_id, direction_id)] = {
+                        "client_id": client_id,
+                        "direction_id": direction_id,
+                        "rx_packets": cur_rx_pkts,
+                        "rx_bytes": cur_rx_bytes,
+                        "tx_packets": cur_tx_pkts,
+                        "tx_bytes": cur_tx_bytes,
+                        "rx_bytes_delta": interval_rx,
+                        "tx_bytes_delta": interval_tx,
+                        "rx_mbps": rx_mbps,
+                        "tx_mbps": tx_mbps,
+                        "total_mbps": round(rx_mbps + tx_mbps, 4),
+                        "updated_at": now_ts,
+                    }
+
+                stale_cr_keys = [
+                    k for k in self._prev_client_route_counters if k not in raw_cr
+                ]
+                for stale_k in stale_cr_keys:
+                    del self._prev_client_route_counters[stale_k]
+
+                self._client_routes_snapshot = new_cr_snapshot
+                self._client_route_stats_flushed = False
+
         for direction_id, pkts_delta, bytes_delta, mbps in samples_to_record:
             self._metrics_db.record_route_sample(
                 now_ts,
@@ -806,17 +956,23 @@ class HealthMonitor:
                 write_point=True,
             )
 
+        if cr_samples_to_record:
+            self._metrics_db.record_client_route_samples_batch(
+                cr_samples_to_record,
+                write_point=True,
+            )
+
         return snapshot_entries
 
     def _sync_amnezia_network_if_drifted(
         self,
         target_container: str,
         settings: dict[str, Any],
-    ) -> tuple[dict[str, Any], str | None]:
+    ) -> tuple[dict[str, Any], str | None, bool]:
         """Detect live Amnezia interface/gateway/subnet drift and trigger full sync + apply."""
         probe_fn = getattr(self._docker, "probe_live_gateway_and_subnet", None)
         if not callable(probe_fn):
-            return settings, None
+            return settings, None, False
 
         amnezia_cfg = settings.get("amnezia")
         if isinstance(amnezia_cfg, Mapping):
@@ -839,10 +995,10 @@ class HealthMonitor:
                 target_container,
                 exc.message,
             )
-            return settings, None
+            return settings, None, False
 
         if live is None:
-            return settings, None
+            return settings, None, False
 
         live_iface, live_gw, live_subnet = live
         if (
@@ -850,7 +1006,7 @@ class HealthMonitor:
             and live_gw == saved_gw
             and live_subnet == saved_subnet
         ):
-            return settings, None
+            return settings, None, False
 
         logger.info(
             "Обнаружена смена сетевых параметров Amnezia в '%s': "
@@ -883,6 +1039,162 @@ class HealthMonitor:
             logger.exception(
                 "Ошибка автоматической синхронизации и переприменения правил после смены подсети Amnezia"
             )
+
+        return self._store.get_snapshot(), error_msg, True
+
+    @staticmethod
+    def _client_topology_signature(
+        clients: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[str, str, str, bool]]:
+        return [
+            (
+                str(c.get("id") or "").strip(),
+                str(c.get("public_key") or "").strip(),
+                str(c.get("ip") or "").strip(),
+                bool(c.get("present_in_amnezia", True)),
+            )
+            for c in clients
+            if isinstance(c, Mapping)
+        ]
+
+    @staticmethod
+    def _client_full_signature(
+        clients: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[str, str, str, str, bool]]:
+        return [
+            (
+                str(c.get("id") or "").strip(),
+                str(c.get("public_key") or "").strip(),
+                str(c.get("name") or "").strip(),
+                str(c.get("ip") or "").strip(),
+                bool(c.get("present_in_amnezia", True)),
+            )
+            for c in clients
+            if isinstance(c, Mapping)
+        ]
+
+    def _sync_clients_if_drifted(
+        self,
+        target_container: str,
+        settings: dict[str, Any],
+        awg_dump: Mapping[str, Sequence[Mapping[str, Any]]],
+        now: float,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Auto-sync clients on live peer/IP drift (<= 15s) or periodic rename check (5 min)."""
+        amnezia_cfg = settings.get("amnezia")
+        local_iface = (
+            str(amnezia_cfg.get("interface") or DEFAULT_AMNEZIA_INTERFACE).strip()
+            if isinstance(amnezia_cfg, Mapping)
+            else DEFAULT_AMNEZIA_INTERFACE
+        ) or DEFAULT_AMNEZIA_INTERFACE
+
+        if local_iface not in awg_dump:
+            return settings, None
+
+        live_peers: dict[str, str] = {}
+        for peer in awg_dump.get(local_iface, ()):
+            if not isinstance(peer, Mapping):
+                continue
+            pub_key = str(peer.get("public_key") or "").strip()
+            if not pub_key:
+                continue
+            ipv4 = _extract_first_ipv4(peer.get("allowed_ips"))
+            if ipv4 is not None:
+                live_peers[pub_key] = ipv4
+
+        saved_active: dict[str, str] = {}
+        for client in settings.get("clients") or ():
+            if not isinstance(client, Mapping):
+                continue
+            if not bool(client.get("present_in_amnezia", True)):
+                continue
+            pub_key = str(client.get("public_key") or "").strip()
+            if not pub_key:
+                continue
+            ip_val = _extract_first_ipv4(client.get("ip")) or str(client.get("ip") or "").strip()
+            saved_active[pub_key] = ip_val
+
+        # Trigger 1: immediate peer/IP drift detection from `awg show all dump` (0 extra docker exec)
+        if live_peers != saved_active:
+            logger.info(
+                "Обнаружено изменение состава или IP клиентов Amnezia на '%s' "
+                "(сохранено: %d, активно: %d); запускаю автосинхронизацию и обновление правил",
+                local_iface,
+                len(saved_active),
+                len(live_peers),
+            )
+            error_msg: str | None = None
+            try:
+                with self._apply_engine.lock:
+                    existing_clients = self._store.list_clients()
+                    amnezia_params, merged_clients = self._docker.sync_with_amnezia(
+                        existing_clients,
+                        container_name=target_container,
+                    )
+                    self._store.update_amnezia_and_clients(amnezia_params, merged_clients)
+                    self._apply_engine.apply_routing_only(
+                        tunnel_online_map=self.get_tunnel_online_map(),
+                        on_before_iptables_flush=self.handle_pre_flush_stats,
+                    )
+                with self._state_lock:
+                    self._last_client_name_sync_ts = now
+            except Exception as exc:
+                error_msg = str(exc)
+                logger.exception(
+                    "Ошибка автосинхронизации клиентов Amnezia после изменения пиров"
+                )
+            return self._store.get_snapshot(), error_msg
+
+        # Trigger 2: periodic rename check from `clientsTable` every CLIENT_NAME_SYNC_INTERVAL_SECONDS
+        with self._state_lock:
+            if self._last_client_name_sync_ts is None:
+                self._last_client_name_sync_ts = now
+                return settings, None
+            due_name_sync = (
+                (now - self._last_client_name_sync_ts) >= CLIENT_NAME_SYNC_INTERVAL_SECONDS
+            )
+
+        if not due_name_sync:
+            return settings, None
+
+        error_msg = None
+        try:
+            with self._apply_engine.lock:
+                existing_clients = self._store.list_clients()
+                amnezia_params, merged_clients = self._docker.sync_with_amnezia(
+                    existing_clients,
+                    container_name=target_container,
+                )
+                with self._state_lock:
+                    self._last_client_name_sync_ts = now
+
+                topology_changed = (
+                    self._client_topology_signature(existing_clients)
+                    != self._client_topology_signature(merged_clients)
+                )
+                any_changed = (
+                    self._client_full_signature(existing_clients)
+                    != self._client_full_signature(merged_clients)
+                )
+                if topology_changed:
+                    logger.info(
+                        "При плановой проверке клиентов Amnezia обнаружены изменения состава/IP; "
+                        "обновляю настройки и правила маршрутизации"
+                    )
+                    self._store.update_amnezia_and_clients(amnezia_params, merged_clients)
+                    self._apply_engine.apply_routing_only(
+                        tunnel_online_map=self.get_tunnel_online_map(),
+                        on_before_iptables_flush=self.handle_pre_flush_stats,
+                    )
+                elif any_changed:
+                    logger.info(
+                        "При плановой проверке клиентов Amnezia обновлены имена клиентов "
+                        "(без переприменения iptables)"
+                    )
+                    self._store.update_amnezia_and_clients(amnezia_params, merged_clients)
+        except Exception as exc:
+            error_msg = str(exc)
+            logger.exception("Ошибка плановой сверки имён клиентов Amnezia")
 
         return self._store.get_snapshot(), error_msg
 
@@ -930,12 +1242,25 @@ class HealthMonitor:
 
             if container_available:
                 # Step A2: Detect Amnezia interface/gateway/subnet drift and auto-sync
-                settings, drift_error = self._sync_amnezia_network_if_drifted(
+                settings, drift_error, network_synced = self._sync_amnezia_network_if_drifted(
                     target_container,
                     settings,
                 )
                 if drift_error is not None:
                     reapply_error = drift_error
+                if network_synced:
+                    with self._state_lock:
+                        self._last_client_name_sync_ts = now
+                else:
+                    # Step A3: Auto-sync clients on peer/IP drift or periodic rename check
+                    settings, client_sync_error = self._sync_clients_if_drifted(
+                        target_container,
+                        settings,
+                        awg_dump,
+                        now,
+                    )
+                    if client_sync_error is not None and reapply_error is None:
+                        reapply_error = client_sync_error
 
                 # Step B: Upstream tunnels healthcheck & state machine
                 raw_interfaces = settings.get("interfaces") or ()
@@ -1380,21 +1705,218 @@ class HealthMonitor:
                 result.append(item)
             return result
 
-    def get_clients_snapshot(self) -> list[dict[str, Any]]:
-        """Return runtime snapshots for client devices enriched with 30d traffic totals."""
+    def get_clients_snapshot(self, *, days: int = 30) -> list[dict[str, Any]]:
+        """Return runtime snapshots for client devices enriched with N-day traffic totals."""
         now_ts = int(self._time_fn())
-        totals_30d = self._metrics_db.get_totals_by_entity("client", days=30, now_ts=now_ts)
+        totals = self._metrics_db.get_totals_by_entity("client", days=days, now_ts=now_ts)
 
         with self._state_lock:
             result = copy.deepcopy(self._clients_snapshot)
 
+        if not result:
+            for client in self._store.list_clients():
+                cid = str(client.get("id") or "").strip()
+                if not cid:
+                    continue
+                result.append(
+                    {
+                        "id": cid,
+                        "name": str(client.get("name") or cid),
+                        "ip": str(client.get("ip") or ""),
+                        "public_key": str(client.get("public_key") or ""),
+                        "present_in_amnezia": bool(client.get("present_in_amnezia", True)),
+                        "online": False,
+                        "handshake_age_sec": None,
+                        "latest_handshake": 0,
+                        "endpoint": None,
+                        "rx_bytes": 0,
+                        "tx_bytes": 0,
+                        "rx_mbps": 0.0,
+                        "tx_mbps": 0.0,
+                        "updated_at": None,
+                    }
+                )
+
         for item in result:
             cid = str(item.get("id") or "")
-            totals = totals_30d.get(cid) or {}
-            item["total_rx_bytes"] = int(totals.get("rx_bytes", 0))
-            item["total_tx_bytes"] = int(totals.get("tx_bytes", 0))
-            item["total_bytes"] = int(totals.get("total_bytes", 0))
+            client_totals = totals.get(cid) or {}
+            item["total_rx_bytes"] = int(client_totals.get("rx_bytes", 0))
+            item["total_tx_bytes"] = int(client_totals.get("tx_bytes", 0))
+            item["total_bytes"] = int(client_totals.get("total_bytes", 0))
         return result
+
+    def get_client_routes_snapshot(
+        self,
+        *,
+        client_id: str | None = None,
+        days: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Return per-(client, direction) live speed and N-day traffic breakdown."""
+        now_ts = int(self._time_fn())
+        clean_client_id = client_id.strip() if isinstance(client_id, str) and client_id.strip() else None
+
+        db_totals = self._metrics_db.get_client_route_totals(
+            client_id=clean_client_id,
+            days=days,
+            now_ts=now_ts,
+        )
+        totals_by_key: dict[tuple[str, str], dict[str, Any]] = {
+            (str(row["client_id"]), str(row["direction_id"])): row
+            for row in db_totals
+        }
+
+        with self._state_lock:
+            runtime_cr = copy.deepcopy(self._client_routes_snapshot)
+
+        settings = self._store.get_snapshot()
+        raw_routes = settings.get("routes") or ()
+        all_routes_by_id: dict[str, Mapping[str, Any]] = {}
+        enabled_routes: list[Mapping[str, Any]] = []
+        for route in raw_routes:
+            if not isinstance(route, Mapping):
+                continue
+            rid = str(route.get("id") or "").strip()
+            if not rid or rid in ("direct", "local"):
+                continue
+            all_routes_by_id[rid] = route
+            if bool(route.get("enabled", False)):
+                enabled_routes.append(route)
+        enabled_routes.sort(
+            key=lambda r: (float(r.get("priority", 0.0)), str(r.get("id") or ""))
+        )
+
+        raw_clients = settings.get("clients") or ()
+        clients_by_id: dict[str, Mapping[str, Any]] = {}
+        client_order: list[str] = []
+        for client in raw_clients:
+            if not isinstance(client, Mapping):
+                continue
+            cid = str(client.get("id") or "").strip()
+            if not cid or cid in clients_by_id:
+                continue
+            clients_by_id[cid] = client
+            client_order.append(cid)
+
+        def _client_name(cid: str) -> str:
+            if cid == CLIENT_OTHER_ID:
+                return "Прочие клиенты"
+            meta = clients_by_id.get(cid)
+            if meta is not None:
+                return str(meta.get("name") or cid)
+            return cid
+
+        def _direction_meta(direction_id: str) -> dict[str, Any]:
+            if direction_id == "direct":
+                return {
+                    "direction_name": "Прямой выход (direct)",
+                    "kind": "direct",
+                    "action": "direct",
+                }
+            if direction_id == "local":
+                return {
+                    "direction_name": "Локальный трафик VPN (local)",
+                    "kind": "local",
+                    "action": "local",
+                }
+            route = all_routes_by_id.get(direction_id)
+            if route is not None:
+                return {
+                    "direction_name": str(route.get("name") or direction_id),
+                    "kind": "route",
+                    "action": str(route.get("action") or "direct"),
+                }
+            return {
+                "direction_name": direction_id,
+                "kind": "route",
+                "action": "unknown",
+            }
+
+        def _route_applies_to_client(route: Mapping[str, Any], cid: str) -> bool:
+            raw_cids = route.get("client_ids")
+            if not raw_cids:
+                return True
+            if isinstance(raw_cids, Sequence) and not isinstance(raw_cids, (str, bytes, bytearray)):
+                return cid in {str(item).strip() for item in raw_cids if str(item).strip()}
+            return True
+
+        def _build_entry(cid: str, direction_id: str) -> dict[str, Any]:
+            rt = runtime_cr.get((cid, direction_id)) or {}
+            tot = totals_by_key.get((cid, direction_id)) or {}
+            meta = _direction_meta(direction_id)
+            rx_mbps = round(float(rt.get("rx_mbps", 0.0)), 4)
+            tx_mbps = round(float(rt.get("tx_mbps", 0.0)), 4)
+            total_mbps = round(rx_mbps + tx_mbps, 4)
+            rx_bytes = int(tot.get("rx_bytes", 0))
+            tx_bytes = int(tot.get("tx_bytes", 0))
+            total_bytes = int(tot.get("total_bytes", 0))
+            max_rx_mbps = round(max(float(tot.get("max_rx_mbps", 0.0)), rx_mbps), 4)
+            max_tx_mbps = round(max(float(tot.get("max_tx_mbps", 0.0)), tx_mbps), 4)
+            return {
+                "client_id": cid,
+                "client_name": _client_name(cid),
+                "direction_id": direction_id,
+                "direction_name": meta["direction_name"],
+                "kind": meta["kind"],
+                "action": meta["action"],
+                "rx_mbps": rx_mbps,
+                "tx_mbps": tx_mbps,
+                "total_mbps": total_mbps,
+                "rx_bytes": rx_bytes,
+                "tx_bytes": tx_bytes,
+                "total_bytes": total_bytes,
+                "max_rx_mbps": max_rx_mbps,
+                "max_tx_mbps": max_tx_mbps,
+                "updated_at": rt.get("updated_at"),
+            }
+
+        if clean_client_id is not None:
+            ordered_dirs: list[str] = []
+            seen_dirs: set[str] = set()
+            for route in enabled_routes:
+                rid = str(route["id"]).strip()
+                if rid not in seen_dirs and _route_applies_to_client(route, clean_client_id):
+                    seen_dirs.add(rid)
+                    ordered_dirs.append(rid)
+            for base_dir in ("direct", "local"):
+                if base_dir not in seen_dirs:
+                    seen_dirs.add(base_dir)
+                    ordered_dirs.append(base_dir)
+
+            extra_dirs: set[str] = set()
+            for (k_cid, k_did), tot in totals_by_key.items():
+                if k_cid == clean_client_id and k_did not in seen_dirs and int(tot.get("total_bytes", 0)) > 0:
+                    extra_dirs.add(k_did)
+            for (k_cid, k_did), rt in runtime_cr.items():
+                if k_cid == clean_client_id and k_did not in seen_dirs and (
+                    float(rt.get("rx_mbps", 0.0)) > 0.0 or float(rt.get("tx_mbps", 0.0)) > 0.0
+                ):
+                    extra_dirs.add(k_did)
+            ordered_dirs.extend(sorted(extra_dirs))
+            return [_build_entry(clean_client_id, did) for did in ordered_dirs]
+
+        # Full matrix across all clients and directions present in runtime or DB totals
+        all_keys: set[tuple[str, str]] = set(totals_by_key.keys()) | set(runtime_cr.keys())
+        if not all_keys:
+            return []
+
+        dir_rank: dict[str, int] = {
+            str(route["id"]).strip(): idx for idx, route in enumerate(enabled_routes)
+        }
+        dir_rank["direct"] = len(enabled_routes)
+        dir_rank["local"] = len(enabled_routes) + 1
+        client_rank: dict[str, int] = {cid: idx for idx, cid in enumerate(client_order)}
+        client_rank[CLIENT_OTHER_ID] = len(client_order)
+
+        sorted_keys = sorted(
+            all_keys,
+            key=lambda pair: (
+                client_rank.get(pair[0], len(client_order) + 1),
+                pair[0],
+                dir_rank.get(pair[1], len(enabled_routes) + 2),
+                pair[1],
+            ),
+        )
+        return [_build_entry(cid, did) for cid, did in sorted_keys]
 
     def get_routes_snapshot(self) -> list[dict[str, Any]]:
         """Return runtime snapshots for route directions (`route`s + `direct` + `local`)."""

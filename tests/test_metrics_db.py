@@ -10,13 +10,18 @@ import threading
 import unittest
 
 from mynet.metrics_db import (
+    CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+    CLIENT_ROUTE_DETAIL_RETENTION_HOURS,
+    CLIENT_ROUTE_HOURLY_RETENTION_DAYS,
     DAILY_RETENTION_DAYS,
     DETAIL_RETENTION_HOURS,
     INCIDENT_RETENTION_DAYS,
+    VALID_CLIENT_ROUTE_GRANULARITIES,
     MetricsDB,
     bytes_delta_to_mbps,
     compute_counter_delta,
     utc_day_from_ts,
+    utc_hour_ts,
 )
 
 
@@ -50,6 +55,18 @@ class HelperFunctionsTests(unittest.TestCase):
         ts = int(datetime(2026, 3, 15, 23, 59, 59, tzinfo=timezone.utc).timestamp())
         self.assertEqual(utc_day_from_ts(ts), "2026-03-15")
         self.assertEqual(utc_day_from_ts(ts + 1), "2026-03-16")
+
+    def test_utc_hour_ts(self) -> None:
+        h_start = int(datetime(2026, 3, 15, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(utc_hour_ts(h_start), h_start)
+        self.assertEqual(utc_hour_ts(h_start + 1), h_start)
+        self.assertEqual(utc_hour_ts(h_start + 3599), h_start)
+        self.assertEqual(utc_hour_ts(h_start + 3599.9), h_start)
+        self.assertEqual(utc_hour_ts(h_start + 3600), h_start + 3600)
+        self.assertEqual(
+            VALID_CLIENT_ROUTE_GRANULARITIES,
+            ("auto", "raw", "hourly", "daily"),
+        )
 
 
 class MetricsDBTests(unittest.TestCase):
@@ -468,6 +485,9 @@ class MetricsDBTests(unittest.TestCase):
             self.assertEqual(deleted["system_points"], 1)
             self.assertEqual(deleted["daily_traffic"], 1)
             self.assertEqual(deleted["tunnel_incidents"], 1)
+            self.assertEqual(deleted["client_route_points"], 0)
+            self.assertEqual(deleted["client_route_hourly"], 0)
+            self.assertEqual(deleted["client_route_daily"], 0)
 
             self.assertEqual(len(db.get_tunnel_history(hours=240, now_ts=now)), 1)
             self.assertEqual(len(db.get_client_history(hours=240, now_ts=now)), 1)
@@ -554,6 +574,502 @@ class MetricsDBTests(unittest.TestCase):
                     route_totals["direct"]["packets"],
                     num_threads * iterations * 2,
                 )
+
+    def test_client_route_sparse_recording_rollup_and_preflush(self) -> None:
+        with MetricsDB(":memory:") as db:
+            hour_start = utc_hour_ts(self.base_ts)
+
+            # All-zero and negative samples must NOT insert rows anywhere
+            db.record_client_route_sample(hour_start + 10, "cli_1", "route_yt")
+            db.record_client_route_sample(
+                hour_start + 20,
+                "cli_1",
+                "route_yt",
+                rx_bytes_delta=-50,
+                tx_bytes_delta=-10,
+                rx_mbps=-1.0,
+                tx_mbps=-0.5,
+            )
+            # write_point=False with 0 bytes must also produce no rows
+            db.record_client_route_sample(
+                hour_start + 30,
+                "cli_1",
+                "route_yt",
+                rx_bytes_delta=0,
+                tx_bytes_delta=0,
+                rx_mbps=5.0,
+                tx_mbps=2.0,
+                write_point=False,
+            )
+            self.assertEqual(
+                db._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db._conn.execute("SELECT COUNT(*) FROM client_route_hourly").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db._conn.execute("SELECT COUNT(*) FROM client_route_daily").fetchone()[0],
+                0,
+            )
+
+            # Two normal samples in the same hour + one pre-flush (write_point=False)
+            db.record_client_route_sample(
+                hour_start + 60,
+                "cli_1",
+                "route_yt",
+                rx_bytes_delta=1000,
+                tx_bytes_delta=200,
+                rx_mbps=12.5,
+                tx_mbps=1.2,
+                write_point=True,
+            )
+            db.record_client_route_sample(
+                hour_start + 120,
+                "cli_1",
+                "route_yt",
+                rx_bytes_delta=2500,
+                tx_bytes_delta=300,
+                rx_mbps=8.0,
+                tx_mbps=4.75,
+                write_point=True,
+            )
+            db.record_client_route_sample(
+                hour_start + 150,
+                "cli_1",
+                "route_yt",
+                rx_bytes_delta=500,
+                tx_bytes_delta=100,
+                rx_mbps=20.0,
+                tx_mbps=0.5,
+                write_point=False,
+            )
+
+            # Another sample later same day, next hour
+            db.record_client_route_sample(
+                hour_start + 3660,
+                "cli_1",
+                "route_yt",
+                rx_bytes_delta=1000,
+                tx_bytes_delta=400,
+                rx_mbps=15.0,
+                tx_mbps=6.25,
+                write_point=True,
+            )
+
+            # Points table must have only the 3 samples with write_point=True
+            points_cnt = db._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0]
+            self.assertEqual(points_cnt, 3)
+
+            # First hour hourly aggregate: bytes summed (incl. pre-flush), max preserved, samples_count=2
+            h1 = db._conn.execute(
+                """
+                SELECT rx_bytes, tx_bytes, total_bytes, max_rx_mbps, max_tx_mbps, samples_count
+                FROM client_route_hourly
+                WHERE hour_ts = ? AND client_id = 'cli_1' AND direction_id = 'route_yt'
+                """,
+                (hour_start,),
+            ).fetchone()
+            self.assertIsNotNone(h1)
+            self.assertEqual(h1["rx_bytes"], 4000)
+            self.assertEqual(h1["tx_bytes"], 600)
+            self.assertEqual(h1["total_bytes"], 4600)
+            self.assertAlmostEqual(h1["max_rx_mbps"], 20.0)
+            self.assertAlmostEqual(h1["max_tx_mbps"], 4.75)
+            self.assertEqual(h1["samples_count"], 2)
+
+            # Daily aggregate combines both hours + pre-flush
+            day_str = utc_day_from_ts(hour_start)
+            d1 = db._conn.execute(
+                """
+                SELECT rx_bytes, tx_bytes, total_bytes, max_rx_mbps, max_tx_mbps
+                FROM client_route_daily
+                WHERE day = ? AND client_id = 'cli_1' AND direction_id = 'route_yt'
+                """,
+                (day_str,),
+            ).fetchone()
+            self.assertIsNotNone(d1)
+            self.assertEqual(d1["rx_bytes"], 5000)
+            self.assertEqual(d1["tx_bytes"], 1000)
+            self.assertEqual(d1["total_bytes"], 6000)
+            self.assertAlmostEqual(d1["max_rx_mbps"], 20.0)
+            self.assertAlmostEqual(d1["max_tx_mbps"], 6.25)
+
+    def test_record_client_route_samples_batch(self) -> None:
+        with MetricsDB(":memory:") as db:
+            ts = utc_hour_ts(self.base_ts) + 120
+
+            # Empty and all-zero batches are no-ops
+            db.record_client_route_samples_batch([])
+            db.record_client_route_samples_batch(
+                [(ts, "cli_1", "direct", 0, 0, 0.0, 0.0)]
+            )
+            self.assertEqual(
+                db._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0],
+                0,
+            )
+
+            # Mixed batch with non-zero & zero entries
+            db.record_client_route_samples_batch(
+                [
+                    (ts, "cli_1", "route_yt", 1000, 250, 2.0, 0.5),
+                    (ts, "cli_1", "direct", 0, 0, 0.0, 0.0),
+                    (ts, "cli_2", "route_yt", 3000, 500, 6.0, 1.0),
+                ],
+                write_point=True,
+            )
+            # Pre-flush batch (write_point=False) adds bytes to hourly/daily only
+            db.record_client_route_samples_batch(
+                [
+                    (ts + 15, "cli_1", "route_yt", 500, 50, 3.5, 0.2),
+                    (ts + 15, "cli_2", "local", 200, 100, 0.4, 0.2),
+                ],
+                write_point=False,
+            )
+
+            self.assertEqual(
+                db._conn.execute("SELECT COUNT(*) FROM client_route_points").fetchone()[0],
+                2,
+            )
+            totals = db.get_client_route_totals(days=1, now_ts=ts + 60)
+            by_key = {(r["client_id"], r["direction_id"]): r for r in totals}
+            self.assertEqual(by_key[("cli_1", "route_yt")]["rx_bytes"], 1500)
+            self.assertEqual(by_key[("cli_1", "route_yt")]["tx_bytes"], 300)
+            self.assertEqual(by_key[("cli_1", "route_yt")]["total_bytes"], 1800)
+            self.assertAlmostEqual(by_key[("cli_1", "route_yt")]["max_rx_mbps"], 3.5)
+            self.assertEqual(by_key[("cli_2", "route_yt")]["total_bytes"], 3500)
+            self.assertEqual(by_key[("cli_2", "local")]["total_bytes"], 300)
+            self.assertNotIn(("cli_1", "direct"), by_key)
+
+    def test_get_client_route_history_granularities_and_aggregation(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            t_recent = now - 3600  # 1h ago
+            t_5d = now - 5 * 86400  # 5d ago
+            t_45d = now - 45 * 86400  # 45d ago
+
+            # Two clients at the same recent timestamp on route_yt + one on direct
+            db.record_client_route_samples_batch(
+                [
+                    (t_recent, "cli_1", "route_yt", 450_000, 90_000, 10.0, 2.0),
+                    (t_recent, "cli_2", "route_yt", 900_000, 180_000, 20.0, 4.0),
+                    (t_recent, "cli_1", "direct", 180_000, 45_000, 3.0, 1.0),
+                ],
+                write_point=True,
+            )
+            # 5 days ago (within hourly 7d/30d window)
+            db.record_client_route_samples_batch(
+                [
+                    (t_5d, "cli_1", "route_yt", 1_800_000, 450_000, 15.0, 3.0),
+                    (t_5d, "cli_2", "route_yt", 900_000, 450_000, 7.5, 1.5),
+                ],
+                write_point=False,
+            )
+            # 45 days ago (within daily 90d window)
+            db.record_client_route_samples_batch(
+                [
+                    (t_45d, "cli_1", "route_yt", 10_800_000, 5_400_000, 25.0, 8.0),
+                    (t_45d, "cli_2", "route_yt", 5_400_000, 2_700_000, 12.0, 4.0),
+                ],
+                write_point=False,
+            )
+
+            # Invalid granularity raises ValueError
+            with self.assertRaises(ValueError):
+                db.get_client_route_history(granularity="weekly", now_ts=now)
+
+            # Auto granularity selection checks
+            gran_default, items_default = db.get_client_route_history(now_ts=now)
+            self.assertEqual(gran_default, "raw")
+            self.assertEqual(len(items_default), 2)  # direct + aggregated route_yt
+
+            gran_48h, _ = db.get_client_route_history(hours=48, now_ts=now)
+            self.assertEqual(gran_48h, "raw")
+
+            gran_2d, _ = db.get_client_route_history(days=2, now_ts=now)
+            self.assertEqual(gran_2d, "raw")
+
+            gran_49h, _ = db.get_client_route_history(hours=49, now_ts=now)
+            self.assertEqual(gran_49h, "hourly")
+
+            gran_7d, items_7d = db.get_client_route_history(days=7, now_ts=now)
+            self.assertEqual(gran_7d, "hourly")
+            self.assertEqual(len(items_7d), 3)  # t_5d(route_yt), t_recent(direct, route_yt)
+
+            gran_30d, _ = db.get_client_route_history(days=30, now_ts=now)
+            self.assertEqual(gran_30d, "hourly")
+
+            gran_720h, _ = db.get_client_route_history(hours=720, now_ts=now)
+            self.assertEqual(gran_720h, "hourly")
+
+            gran_721h, _ = db.get_client_route_history(hours=721, now_ts=now)
+            self.assertEqual(gran_721h, "daily")
+
+            gran_90d, items_90d = db.get_client_route_history(days=90, now_ts=now)
+            self.assertEqual(gran_90d, "daily")
+            self.assertEqual(len(items_90d), 4)
+
+            # Verify RAW aggregation across all clients (client_id=None)
+            raw_by_dir = {item["direction_id"]: item for item in items_default}
+            yt_raw = raw_by_dir["route_yt"]
+            self.assertEqual(yt_raw["ts"], t_recent)
+            self.assertEqual(yt_raw["day"], utc_day_from_ts(t_recent))
+            self.assertEqual(yt_raw["rx_bytes"], 1_350_000)
+            self.assertEqual(yt_raw["tx_bytes"], 270_000)
+            self.assertEqual(yt_raw["total_bytes"], 1_620_000)
+            self.assertAlmostEqual(yt_raw["rx_mbps"], 30.0)
+            self.assertAlmostEqual(yt_raw["tx_mbps"], 6.0)
+            self.assertAlmostEqual(yt_raw["total_mbps"], 36.0)
+            self.assertAlmostEqual(yt_raw["max_rx_mbps"], 30.0)
+            self.assertAlmostEqual(yt_raw["max_tx_mbps"], 6.0)
+
+            # Filter by client_id + direction_id on RAW
+            gran_c1, c1_raw = db.get_client_route_history(
+                client_id="cli_1",
+                direction_id="route_yt",
+                hours=24,
+                now_ts=now,
+            )
+            self.assertEqual(gran_c1, "raw")
+            self.assertEqual(len(c1_raw), 1)
+            self.assertEqual(c1_raw[0]["rx_bytes"], 450_000)
+            self.assertAlmostEqual(c1_raw[0]["rx_mbps"], 10.0)
+
+            # Verify HOURLY aggregation across all clients & avg speed over 3600s
+            _, h_yt = db.get_client_route_history(
+                direction_id="route_yt",
+                days=7,
+                now_ts=now,
+            )
+            self.assertEqual(len(h_yt), 2)
+            h_5d = h_yt[0]
+            self.assertEqual(h_5d["ts"], utc_hour_ts(t_5d))
+            self.assertEqual(h_5d["rx_bytes"], 2_700_000)
+            self.assertEqual(h_5d["tx_bytes"], 900_000)
+            self.assertEqual(h_5d["total_bytes"], 3_600_000)
+            self.assertEqual(h_5d["rx_mbps"], bytes_delta_to_mbps(2_700_000, 3600.0))
+            self.assertEqual(h_5d["tx_mbps"], bytes_delta_to_mbps(900_000, 3600.0))
+            self.assertEqual(h_5d["total_mbps"], round(h_5d["rx_mbps"] + h_5d["tx_mbps"], 4))
+            self.assertAlmostEqual(h_5d["max_rx_mbps"], 22.5)
+            self.assertAlmostEqual(h_5d["max_tx_mbps"], 4.5)
+
+            # Verify DAILY aggregation across all clients, UTC midnight ts, avg speed over 86400s
+            _, d_yt = db.get_client_route_history(
+                direction_id="route_yt",
+                days=90,
+                now_ts=now,
+            )
+            self.assertEqual(len(d_yt), 3)
+            d_45 = d_yt[0]
+            expected_day = utc_day_from_ts(t_45d)
+            expected_midnight = int(
+                datetime.strptime(expected_day, "%Y-%m-%d")
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+            )
+            self.assertEqual(d_45["day"], expected_day)
+            self.assertEqual(d_45["ts"], expected_midnight)
+            self.assertEqual(d_45["rx_bytes"], 16_200_000)
+            self.assertEqual(d_45["tx_bytes"], 8_100_000)
+            self.assertEqual(d_45["total_bytes"], 24_300_000)
+            self.assertEqual(d_45["rx_mbps"], bytes_delta_to_mbps(16_200_000, 86400.0))
+            self.assertEqual(d_45["tx_mbps"], bytes_delta_to_mbps(8_100_000, 86400.0))
+            self.assertAlmostEqual(d_45["max_rx_mbps"], 37.0)
+            self.assertAlmostEqual(d_45["max_tx_mbps"], 12.0)
+
+            # Explicit granularity override: force hourly for 24h window
+            gran_forced, forced_items = db.get_client_route_history(
+                client_id="cli_1",
+                hours=24,
+                granularity="hourly",
+                now_ts=now,
+            )
+            self.assertEqual(gran_forced, "hourly")
+            self.assertEqual(len(forced_items), 2)
+
+    def test_get_client_route_totals_and_client_totals_windows(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = self.base_ts
+            d0 = now
+            d5 = now - 5 * 86400
+            d20 = now - 20 * 86400
+            d60 = now - 60 * 86400
+            d100 = now - 100 * 86400
+
+            for ts_val, rx, tx, max_r, max_t in (
+                (d0, 100, 50, 1.0, 0.5),
+                (d5, 200, 100, 5.0, 2.0),
+                (d20, 400, 200, 3.0, 4.0),
+                (d60, 800, 400, 9.0, 1.0),
+                (d100, 1600, 800, 50.0, 50.0),
+            ):
+                db.record_client_route_sample(
+                    ts_val,
+                    "cli_a",
+                    "route_1",
+                    rx_bytes_delta=rx,
+                    tx_bytes_delta=tx,
+                    rx_mbps=max_r,
+                    tx_mbps=max_t,
+                    write_point=False,
+                )
+            db.record_client_route_sample(
+                d0,
+                "cli_b",
+                "direct",
+                rx_bytes_delta=500,
+                tx_bytes_delta=250,
+                rx_mbps=4.0,
+                tx_mbps=2.0,
+                write_point=False,
+            )
+
+            # 1 day window
+            t1 = db.get_client_route_totals(client_id="cli_a", days=1, now_ts=now)
+            self.assertEqual(len(t1), 1)
+            self.assertEqual(t1[0]["rx_bytes"], 100)
+            self.assertEqual(t1[0]["tx_bytes"], 50)
+            self.assertEqual(t1[0]["total_bytes"], 150)
+            self.assertAlmostEqual(t1[0]["max_rx_mbps"], 1.0)
+
+            # 7 days window (d0 + d5)
+            t7 = db.get_client_route_totals(client_id="cli_a", days=7, now_ts=now)
+            self.assertEqual(t7[0]["rx_bytes"], 300)
+            self.assertAlmostEqual(t7[0]["max_rx_mbps"], 5.0)
+            self.assertAlmostEqual(t7[0]["max_tx_mbps"], 2.0)
+
+            # 30 days window (d0 + d5 + d20)
+            t30 = db.get_client_route_totals(client_id="cli_a", days=30, now_ts=now)
+            self.assertEqual(t30[0]["rx_bytes"], 700)
+            self.assertAlmostEqual(t30[0]["max_tx_mbps"], 4.0)
+
+            # 90 days window (d0 + d5 + d20 + d60; d100 excluded even if days=999)
+            t90 = db.get_client_route_totals(client_id="cli_a", days=999, now_ts=now)
+            self.assertEqual(t90[0]["rx_bytes"], 1500)
+            self.assertEqual(t90[0]["tx_bytes"], 750)
+            self.assertEqual(t90[0]["total_bytes"], 2250)
+            self.assertAlmostEqual(t90[0]["max_rx_mbps"], 9.0)
+
+            # All clients (client_id=None), sorted by (client_id, direction_id)
+            t_all = db.get_client_route_totals(days=1, now_ts=now)
+            self.assertEqual(
+                [(r["client_id"], r["direction_id"]) for r in t_all],
+                [("cli_a", "route_1"), ("cli_b", "direct")],
+            )
+
+            # Wrapper get_client_totals_for_days
+            db.record_client_sample(
+                d0,
+                "cli_a",
+                online=True,
+                handshake_age_sec=5,
+                rx_bytes_delta=1000,
+                tx_bytes_delta=2000,
+            )
+            db.record_client_sample(
+                d60,
+                "cli_a",
+                online=True,
+                handshake_age_sec=5,
+                rx_bytes_delta=3000,
+                tx_bytes_delta=4000,
+            )
+            ct30 = db.get_client_totals_for_days(days=30, now_ts=now)
+            self.assertEqual(ct30["cli_a"]["rx_bytes"], 1000)
+            self.assertEqual(ct30["cli_a"]["tx_bytes"], 2000)
+            ct90 = db.get_client_totals_for_days(days=90, now_ts=now)
+            self.assertEqual(ct90["cli_a"]["total_bytes"], 10_000)
+
+    def test_prune_old_data_client_route_48h_and_90d(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            cr_point_cutoff = now - CLIENT_ROUTE_DETAIL_RETENTION_HOURS * 3600
+            cr_hourly_cutoff = now - CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 86400
+            cr_daily_old = now - (CLIENT_ROUTE_DAILY_RETENTION_DAYS + 2) * 86400
+            cr_daily_keep = now - (CLIENT_ROUTE_DAILY_RETENTION_DAYS - 2) * 86400
+
+            # Raw points around 48h boundary
+            db.record_client_route_sample(
+                cr_point_cutoff - 1,
+                "cli_1",
+                "route_1",
+                rx_bytes_delta=100,
+                rx_mbps=1.0,
+                write_point=True,
+            )
+            db.record_client_route_sample(
+                cr_point_cutoff,
+                "cli_1",
+                "route_1",
+                rx_bytes_delta=200,
+                rx_mbps=2.0,
+                write_point=True,
+            )
+
+            # Hourly / daily around 90d boundary
+            db.record_client_route_sample(
+                cr_hourly_cutoff - 3600,
+                "cli_old_h",
+                "route_1",
+                rx_bytes_delta=300,
+                write_point=False,
+            )
+            db.record_client_route_sample(
+                cr_hourly_cutoff,
+                "cli_keep_h",
+                "route_1",
+                rx_bytes_delta=400,
+                write_point=False,
+            )
+            db.record_client_route_sample(
+                cr_daily_old,
+                "cli_old_d",
+                "route_1",
+                rx_bytes_delta=500,
+                write_point=False,
+            )
+            db.record_client_route_sample(
+                cr_daily_keep,
+                "cli_keep_d",
+                "route_1",
+                rx_bytes_delta=600,
+                write_point=False,
+            )
+
+            deleted = db.prune_old_data(now_ts=now)
+            self.assertEqual(deleted["client_route_points"], 1)
+            self.assertEqual(deleted["client_route_hourly"], 2)  # cr_hourly_cutoff-3600 & cr_daily_old
+            self.assertEqual(deleted["client_route_daily"], 1)  # cr_daily_old (cr_hourly_cutoff-3600 is same day if now=12:00 UTC!)
+
+            # Verify remaining raw point is only cr_point_cutoff
+            _, rem_raw = db.get_client_route_history(
+                granularity="raw",
+                hours=48,
+                now_ts=now,
+            )
+            self.assertEqual(len(rem_raw), 1)
+            self.assertEqual(rem_raw[0]["ts"], cr_point_cutoff)
+
+            # Verify remaining hourly rows: cli_keep_h kept, cli_old_h & cli_old_d purged
+            rem_hourly_clients = {
+                row["client_id"]
+                for row in db._conn.execute(
+                    "SELECT DISTINCT client_id FROM client_route_hourly"
+                ).fetchall()
+            }
+            self.assertNotIn("cli_old_h", rem_hourly_clients)
+            self.assertNotIn("cli_old_d", rem_hourly_clients)
+            self.assertIn("cli_keep_h", rem_hourly_clients)
+            self.assertIn("cli_keep_d", rem_hourly_clients)
+            self.assertIn("cli_1", rem_hourly_clients)
+
+            # Verify old daily client was purged and kept ones remain
+            rem_totals = db.get_client_route_totals(days=90, now_ts=now)
+            rem_clients = {r["client_id"] for r in rem_totals}
+            self.assertNotIn("cli_old_d", rem_clients)
+            self.assertIn("cli_keep_d", rem_clients)
+            self.assertIn("cli_1", rem_clients)
 
 
 if __name__ == "__main__":

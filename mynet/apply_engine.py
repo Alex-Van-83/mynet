@@ -36,6 +36,7 @@ from mynet.env import EnvConfig, load_env_config
 from mynet.ipset_manager import IPSetManager
 from mynet.net_rules import (
     NetRulesExecutor,
+    StatsSnapshot,
     TrafficCounter,
     allocate_direction_marks,
     build_network_plan,
@@ -152,6 +153,7 @@ class ApplyResult:
     ip_rule_base_priority: int
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
+    client_stats_map: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize apply result into a JSON-ready dictionary."""
@@ -165,6 +167,7 @@ class ApplyResult:
             "ipset_statuses": copy.deepcopy(self.ipset_statuses),
             "pre_flush_stats": copy.deepcopy(self.pre_flush_stats),
             "direction_marks": dict(self.direction_marks),
+            "client_stats_map": dict(self.client_stats_map),
             "ip_rule_base_priority": self.ip_rule_base_priority,
             "warnings": list(self.warnings),
             "errors": list(self.errors),
@@ -203,6 +206,7 @@ class RuntimeState:
     """Persistent runtime state stored in ``data/runtime_state.json``."""
 
     direction_marks: dict[str, int] = field(default_factory=dict)
+    client_stats_map: dict[str, str] = field(default_factory=dict)
     ip_rule_base_priority: int | None = None
     amnezia_subnet: str | None = None
     endpoint_ips: list[str] = field(default_factory=list)
@@ -213,6 +217,7 @@ class RuntimeState:
         """Serialize runtime state into a JSON-ready dictionary."""
         return {
             "direction_marks": dict(self.direction_marks),
+            "client_stats_map": dict(self.client_stats_map),
             "ip_rule_base_priority": self.ip_rule_base_priority,
             "amnezia_subnet": self.amnezia_subnet,
             "endpoint_ips": list(self.endpoint_ips),
@@ -232,6 +237,18 @@ class RuntimeState:
             for key, val in raw_marks.items():
                 if isinstance(key, str) and key.strip() and isinstance(val, int) and not isinstance(val, bool):
                     direction_marks[key.strip()] = val
+
+        client_stats_map: dict[str, str] = {}
+        raw_client_stats_map = raw.get("client_stats_map")
+        if isinstance(raw_client_stats_map, Mapping):
+            for key, val in raw_client_stats_map.items():
+                if (
+                    isinstance(key, str)
+                    and key.strip()
+                    and isinstance(val, str)
+                    and val.strip()
+                ):
+                    client_stats_map[key.strip()] = val.strip()
 
         raw_prio = raw.get("ip_rule_base_priority")
         ip_rule_base_priority = (
@@ -269,6 +286,7 @@ class RuntimeState:
 
         return cls(
             direction_marks=direction_marks,
+            client_stats_map=client_stats_map,
             ip_rule_base_priority=ip_rule_base_priority,
             amnezia_subnet=amnezia_subnet,
             endpoint_ips=endpoint_ips,
@@ -391,7 +409,7 @@ class ApplyEngine:
         mynet_docker_ip: str | None = None,
         fetch_missing_ipsets: bool = True,
         reconcile_tunnels: bool = True,
-        on_before_iptables_flush: Callable[[dict[str, TrafficCounter]], None] | None = None,
+        on_before_iptables_flush: Callable[[StatsSnapshot], None] | None = None,
         container_name: str | None = None,
     ) -> ApplyResult:
         """Idempotently apply MyNet ipsets, tunnels, routing tables, ip rules, and iptables."""
@@ -524,6 +542,7 @@ class ApplyEngine:
                 webui_port=self._env.webui_port,
                 existing_ip_rules=existing_rules,
                 existing_direction_marks=self._state.direction_marks,
+                existing_client_stats_map=self._state.client_stats_map,
             )
             warnings.extend(plan.warnings)
 
@@ -537,6 +556,7 @@ class ApplyEngine:
                 resolved_container,
                 plan,
                 previous_direction_marks=snapshot_marks,
+                previous_client_stats_map=self._state.client_stats_map or plan.client_stats_map,
                 previous_base_priority=self._state.ip_rule_base_priority,
                 amnezia_subnet=effective_cleanup_subnet,
                 on_before_iptables_flush=on_before_iptables_flush,
@@ -595,10 +615,12 @@ class ApplyEngine:
                 ip_rule_base_priority=plan.base_priority,
                 warnings=tuple(warnings),
                 errors=tuple(errors),
+                client_stats_map=dict(plan.client_stats_map),
             )
 
             next_state = RuntimeState(
                 direction_marks=dict(plan.direction_marks),
+                client_stats_map=dict(plan.client_stats_map),
                 ip_rule_base_priority=plan.base_priority,
                 amnezia_subnet=current_subnet,
                 endpoint_ips=new_endpoint_ips,
@@ -613,7 +635,7 @@ class ApplyEngine:
         *,
         tunnel_online_map: Mapping[str, bool] | None = None,
         mynet_docker_ip: str | None = None,
-        on_before_iptables_flush: Callable[[dict[str, TrafficCounter]], None] | None = None,
+        on_before_iptables_flush: Callable[[StatsSnapshot], None] | None = None,
     ) -> ApplyResult:
         """Fast routing-only re-apply for healthcheck transitions without ipset/tunnel churn."""
         return self.apply(
@@ -628,7 +650,7 @@ class ApplyEngine:
         self,
         *,
         container_name: str | None = None,
-        on_before_iptables_flush: Callable[[dict[str, TrafficCounter]], None] | None = None,
+        on_before_iptables_flush: Callable[[StatsSnapshot], None] | None = None,
     ) -> UninstallResult:
         """Best-effort idempotent removal of all MyNet objects inside the Amnezia container."""
         with self.lock:
@@ -651,7 +673,7 @@ class ApplyEngine:
                 )
 
             # 2. Snapshot final MYNET_STATS before flushing iptables
-            pre_flush_counters: dict[str, TrafficCounter] = {}
+            pre_flush_counters: StatsSnapshot = StatsSnapshot()
             try:
                 routes_cfg = settings.get("routes") or ()
                 marks_for_snapshot = allocate_direction_marks(
@@ -662,6 +684,7 @@ class ApplyEngine:
                 pre_flush_counters = self._rules_executor.snapshot_stats(
                     resolved_container,
                     marks_for_snapshot,
+                    client_stats_map=self._state.client_stats_map,
                 )
             except Exception as exc:
                 err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
@@ -753,6 +776,7 @@ class ApplyEngine:
             # 7. Update runtime_state.json clearing active runtime network artifacts
             next_state = RuntimeState(
                 direction_marks=dict(self._state.direction_marks),
+                client_stats_map=dict(self._state.client_stats_map),
                 ip_rule_base_priority=None,
                 amnezia_subnet=self._state.amnezia_subnet,
                 endpoint_ips=[],

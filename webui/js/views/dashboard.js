@@ -24,16 +24,31 @@ import { icon } from '../icons.js';
 import {
   CHART_PALETTE,
   renderLineChart,
+  renderVolumeBarChart,
   renderBarBreakdown,
   renderSystemMetricsChart,
 } from '../charts.js';
 
+const DETAIL_RETENTION_HOURS = 240;
+
 const TIME_RANGES = [
-  { hours: 1, label: '1ч' },
-  { hours: 6, label: '6ч' },
-  { hours: 24, label: '24ч' },
-  { hours: 168, label: '7д' },
-  { hours: 240, label: '10д' },
+  { hours: 1, days: 1, label: '1ч' },
+  { hours: 6, days: 1, label: '6ч' },
+  { hours: 24, days: 1, label: '24ч' },
+  { hours: 168, days: 7, label: '7д' },
+  { hours: 720, days: 30, label: '30д' },
+  { hours: 2160, days: 90, label: '90д' },
+];
+
+const ROUTE_CHART_METRICS = [
+  { id: 'speed', label: 'Скорость (Мбит/с)' },
+  { id: 'volume', label: 'Объём' },
+];
+
+const ROUTE_CHART_DIRS = [
+  { id: 'total', label: 'Всего' },
+  { id: 'rx', label: '↓ Скачано' },
+  { id: 'tx', label: '↑ Отдано' },
 ];
 
 const TUNNEL_METRICS = [
@@ -102,6 +117,191 @@ function pickRouteColor(route, idx) {
     return '#64748B';
   }
   return CHART_PALETTE[idx % CHART_PALETTE.length];
+}
+
+function getTimeRangeConfig(hours) {
+  const num = Number(hours);
+  return (
+    TIME_RANGES.find((item) => item.hours === num) ||
+    TIME_RANGES.find((item) => item.hours === 24) ||
+    TIME_RANGES[0]
+  );
+}
+
+function formatSpeedNum(mbps) {
+  const num = toFiniteNumber(mbps);
+  const safe = num !== null && num > 0 ? num : 0;
+  return safe < 10 ? safe.toFixed(2) : safe.toFixed(1);
+}
+
+function formatSpeedPair(rxMbps, txMbps) {
+  return `↓ ${formatSpeedNum(rxMbps)} / ↑ ${formatSpeedNum(txMbps)} Мбит/с`;
+}
+
+function formatBytesPair(rxBytes, txBytes) {
+  return `↓ ${formatBytes(toNonNegNumber(rxBytes))} / ↑ ${formatBytes(toNonNegNumber(txBytes))}`;
+}
+
+function buildRouteDirectory(dashboard, summaryItems, historyItems) {
+  const metaById = new Map();
+  const orderedIds = [];
+
+  const register = (id, meta) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    if (!orderedIds.includes(cleanId)) {
+      orderedIds.push(cleanId);
+    }
+    const existing = metaById.get(cleanId);
+    if (!existing) {
+      metaById.set(cleanId, {
+        id: cleanId,
+        name: String(meta?.name || cleanId),
+        kind: meta?.kind || (cleanId === 'direct' ? 'direct' : cleanId === 'local' ? 'local' : 'route'),
+        action: meta?.action || '',
+      });
+    } else if ((!existing.name || existing.name === cleanId) && meta?.name) {
+      existing.name = String(meta.name);
+    }
+  };
+
+  const dashRoutes = Array.isArray(dashboard?.routes) ? dashboard.routes : [];
+  for (const r of dashRoutes) {
+    if (!r || !r.id) continue;
+    register(r.id, {
+      name: r.name || r.id,
+      kind: r.kind,
+      action: r.action,
+    });
+  }
+
+  const summaries = Array.isArray(summaryItems) ? summaryItems : [];
+  for (const item of summaries) {
+    if (!item || !item.direction_id) continue;
+    register(item.direction_id, {
+      name: item.direction_name || item.direction_id,
+      kind: item.kind,
+      action: item.action,
+    });
+  }
+
+  const history = Array.isArray(historyItems) ? historyItems : [];
+  for (const item of history) {
+    if (!item || !item.direction_id) continue;
+    const did = String(item.direction_id);
+    const defaultName =
+      did === 'direct'
+        ? 'Прямой выход (direct)'
+        : did === 'local'
+          ? 'Локальный трафик VPN (local)'
+          : did;
+    register(did, { name: defaultName });
+  }
+
+  // Назначаем стабильные цвета каждому направлению, чтобы график и блок распределения совпадали
+  const colorById = new Map();
+  let paletteIdx = 0;
+  for (const id of orderedIds) {
+    const meta = metaById.get(id);
+    if (meta && (meta.kind === 'direct' || id === 'direct')) {
+      colorById.set(id, '#94A3B8');
+    } else if (meta && (meta.kind === 'local' || id === 'local')) {
+      colorById.set(id, '#64748B');
+    } else {
+      colorById.set(id, pickRouteColor(meta, paletteIdx));
+      paletteIdx += 1;
+    }
+  }
+
+  return { metaById, orderedIds, colorById };
+}
+
+function buildClientRoutesChartSeries(
+  historyItems,
+  dashboard,
+  summaryItems,
+  metric,
+  dir
+) {
+  const { metaById, orderedIds, colorById } = buildRouteDirectory(
+    dashboard,
+    summaryItems,
+    historyItems
+  );
+
+  const pointsByDir = new Map();
+  const rawItems = Array.isArray(historyItems) ? historyItems : [];
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const did = String(item.direction_id || '').trim();
+    if (!did) continue;
+    if (!pointsByDir.has(did)) {
+      pointsByDir.set(did, []);
+    }
+    pointsByDir.get(did).push(item);
+  }
+
+  const seriesIds = [];
+  for (const id of orderedIds) {
+    if (pointsByDir.has(id)) {
+      seriesIds.push(id);
+    }
+  }
+  for (const id of Array.from(pointsByDir.keys()).sort()) {
+    if (!seriesIds.includes(id)) {
+      seriesIds.push(id);
+    }
+  }
+
+  return seriesIds.map((id, idx) => {
+    const meta = metaById.get(id) || { id, name: id, kind: 'route' };
+    const color = colorById.get(id) || pickRouteColor(meta, idx);
+    const pts = pointsByDir.get(id) || [];
+
+    if (metric === 'volume') {
+      return {
+        name: meta.name || id,
+        color,
+        points: pts.map((p) => {
+          const rxBytes = toNonNegNumber(p.rx_bytes);
+          const txBytes = toNonNegNumber(p.tx_bytes);
+          const totalBytes =
+            p.total_bytes !== null && p.total_bytes !== undefined
+              ? toNonNegNumber(p.total_bytes)
+              : rxBytes + txBytes;
+          const value =
+            dir === 'rx' ? rxBytes : dir === 'tx' ? txBytes : totalBytes;
+          return {
+            ts: p.ts,
+            value,
+            detail: formatBytesPair(rxBytes, txBytes),
+          };
+        }),
+      };
+    }
+
+    return {
+      name: meta.name || id,
+      color,
+      points: pts.map((p) => {
+        const rx = toFiniteNumber(p.rx_mbps);
+        const tx = toFiniteNumber(p.tx_mbps);
+        const totalRaw = toFiniteNumber(p.total_mbps);
+        const total =
+          totalRaw !== null
+            ? totalRaw
+            : rx === null && tx === null
+              ? null
+              : (rx || 0) + (tx || 0);
+        const value = dir === 'rx' ? rx : dir === 'tx' ? tx : total;
+        return {
+          ts: p.ts,
+          value,
+          detail: formatSpeedPair(rx, tx),
+        };
+      }),
+    };
+  });
 }
 
 function computeTunnelsSummary(dashboard) {
@@ -596,18 +796,27 @@ export function mountDashboard(container, ctx = {}) {
     hours: 24,
     tunnelMetric: 'speed',
     systemMode: 'resources',
+    selectedClientId: '',
+    routeChartMetric: 'speed',
+    routeChartDir: 'total',
     dashboard: null,
     tunnelHistory: [],
     systemHistory: [],
+    clientsList: [],
+    clientRoutesSummary: [],
+    clientRouteHistory: [],
+    clientRouteGranularity: 'raw',
     hasLoaded: false,
     hasLayout: false,
     unmounted: false,
     requestSeq: 0,
+    clientRoutesReqSeq: 0,
   };
 
   let tunnelsChartHandle = null;
   let systemChartHandle = null;
   let routesChartHandle = null;
+  let clientRoutesChartHandle = null;
   let refreshBtnLoading = false;
 
   function destroyCharts() {
@@ -620,9 +829,13 @@ export function mountDashboard(container, ctx = {}) {
     if (routesChartHandle && typeof routesChartHandle.destroy === 'function') {
       routesChartHandle.destroy();
     }
+    if (clientRoutesChartHandle && typeof clientRoutesChartHandle.destroy === 'function') {
+      clientRoutesChartHandle.destroy();
+    }
     tunnelsChartHandle = null;
     systemChartHandle = null;
     routesChartHandle = null;
+    clientRoutesChartHandle = null;
   }
 
   const timeRangeButtonsHtml = TIME_RANGES.map(
@@ -705,6 +918,51 @@ export function mountDashboard(container, ctx = {}) {
         btn.getAttribute('data-system-mode') === state.systemMode
       );
     });
+    container.querySelectorAll('[data-route-metric]').forEach((btn) => {
+      btn.classList.toggle(
+        'active',
+        btn.getAttribute('data-route-metric') === state.routeChartMetric
+      );
+    });
+    container.querySelectorAll('[data-route-dir]').forEach((btn) => {
+      btn.classList.toggle(
+        'active',
+        btn.getAttribute('data-route-dir') === state.routeChartDir
+      );
+    });
+  }
+
+  function syncClientSelectOptions() {
+    const selectEl = /** @type {HTMLSelectElement | null} */ (
+      container.querySelector('[data-route-client-select]')
+    );
+    if (!selectEl) {
+      return;
+    }
+    const clients = Array.isArray(state.clientsList) ? state.clientsList : [];
+    const knownIds = new Set();
+    const optionsParts = ['<option value="">Все клиенты</option>'];
+
+    for (const c of clients) {
+      if (!c || !c.id) continue;
+      const cid = String(c.id);
+      if (knownIds.has(cid)) continue;
+      knownIds.add(cid);
+      const name = String(c.name || cid);
+      const ip = c.ip ? ` (${c.ip})` : '';
+      const label = `${name}${ip}`;
+      const selected = cid === state.selectedClientId ? ' selected' : '';
+      optionsParts.push(`<option value="${escapeHtml(cid)}"${selected}>${escapeHtml(label)}</option>`);
+    }
+
+    if (state.selectedClientId && !knownIds.has(state.selectedClientId)) {
+      optionsParts.push(
+        `<option value="${escapeHtml(state.selectedClientId)}" selected>${escapeHtml(state.selectedClientId)}</option>`
+      );
+    }
+
+    selectEl.innerHTML = optionsParts.join('');
+    selectEl.value = state.selectedClientId;
   }
 
   function ensureLayout() {
@@ -720,6 +978,16 @@ export function mountDashboard(container, ctx = {}) {
     const systemModeTabsHtml = SYSTEM_MODES.map(
       (m) =>
         `<button type="button" class="${m.id === state.systemMode ? 'active' : ''}" data-system-mode="${m.id}">${escapeHtml(m.label)}</button>`
+    ).join('');
+
+    const routeMetricTabsHtml = ROUTE_CHART_METRICS.map(
+      (m) =>
+        `<button type="button" class="${m.id === state.routeChartMetric ? 'active' : ''}" data-route-metric="${m.id}">${escapeHtml(m.label)}</button>`
+    ).join('');
+
+    const routeDirTabsHtml = ROUTE_CHART_DIRS.map(
+      (d) =>
+        `<button type="button" class="${d.id === state.routeChartDir ? 'active' : ''}" data-route-dir="${d.id}">${escapeHtml(d.label)}</button>`
     ).join('');
 
     bodyEl.innerHTML = `
@@ -761,10 +1029,33 @@ export function mountDashboard(container, ctx = {}) {
         </div>
       </section>
 
+      <section class="panel-card mb-4" aria-label="Скорость и объём по маршрутам">
+        <div class="panel-header">
+          <h3 class="panel-title">${icon('route')}<span>Скорость и объём по маршрутам</span></h3>
+          <div class="chart-controls">
+            <select class="select-sm" data-route-client-select aria-label="Фильтр по клиенту">
+              <option value="">Все клиенты</option>
+            </select>
+            <div class="time-range-tabs" role="group" aria-label="Метрика графика маршрутов">
+              ${routeMetricTabsHtml}
+            </div>
+            <div class="time-range-tabs" role="group" aria-label="Направление трафика маршрутов">
+              ${routeDirTabsHtml}
+            </div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="chart-box" data-chart-client-routes></div>
+        </div>
+      </section>
+
       <section class="dashboard-grid" aria-label="Трафик и инциденты">
         <div class="panel-card">
           <div class="panel-header">
-            <h3 class="panel-title">${icon('route')}<span>Распределение трафика по направлениям</span></h3>
+            <div class="flex items-center gap-2 flex-wrap">
+              <h3 class="panel-title">${icon('route')}<span>Распределение трафика по направлениям</span></h3>
+              <span class="badge badge-neutral" data-routes-breakdown-scope></span>
+            </div>
             <button type="button" class="btn btn-ghost btn-sm" data-nav-routes>
               <span>Маршруты →</span>
             </button>
@@ -792,11 +1083,12 @@ export function mountDashboard(container, ctx = {}) {
     if (!chartEl) {
       return;
     }
+    const detailHours = Math.min(state.hours, DETAIL_RETENTION_HOURS);
     const cfg = buildTunnelChartConfig(
       state.tunnelHistory,
       state.dashboard,
       state.tunnelMetric,
-      state.hours
+      detailHours
     );
     tunnelsChartHandle = renderLineChart(chartEl, cfg);
   }
@@ -806,13 +1098,55 @@ export function mountDashboard(container, ctx = {}) {
     if (!chartEl) {
       return;
     }
+    const detailHours = Math.min(state.hours, DETAIL_RETENTION_HOURS);
     systemChartHandle = renderSystemMetricsChart(chartEl, {
       items: state.systemHistory,
       mode: state.systemMode,
       height: 230,
-      timeFormat: state.hours <= 24 ? 'time' : 'datetime',
+      timeFormat: detailHours <= 24 ? 'time' : 'datetime',
       emptyText: 'Нет системных метрик за выбранный период',
     });
+  }
+
+  function renderClientRoutesChart() {
+    const chartEl = container.querySelector('[data-chart-client-routes]');
+    if (!chartEl) {
+      return;
+    }
+    const series = buildClientRoutesChartSeries(
+      state.clientRouteHistory,
+      state.dashboard,
+      state.clientRoutesSummary,
+      state.routeChartMetric,
+      state.routeChartDir
+    );
+    const timeFormat =
+      state.clientRouteGranularity === 'daily'
+        ? 'date'
+        : state.hours <= 24
+          ? 'time'
+          : 'datetime';
+
+    if (state.routeChartMetric === 'volume') {
+      clientRoutesChartHandle = renderVolumeBarChart(chartEl, {
+        series,
+        height: 250,
+        stacked: true,
+        timeFormat,
+        emptyText: 'Нет данных об объёме трафика по маршрутам за выбранный период',
+      });
+    } else {
+      clientRoutesChartHandle = renderLineChart(chartEl, {
+        series,
+        height: 250,
+        yUnit: 'Мбит/с',
+        yMin: 0,
+        yMax: null,
+        decimals: 2,
+        timeFormat,
+        emptyText: 'Нет данных о скорости по маршрутам за выбранный период',
+      });
+    }
   }
 
   function renderRoutesBreakdown() {
@@ -820,6 +1154,105 @@ export function mountDashboard(container, ctx = {}) {
     if (!chartEl) {
       return;
     }
+
+    const rangeCfg = getTimeRangeConfig(state.hours);
+    const activeDays = rangeCfg.days;
+    const periodText = activeDays === 1 ? 'За 1д' : `За ${activeDays}д`;
+    const selectedClient = state.selectedClientId
+      ? (state.clientsList || []).find((c) => String(c.id) === state.selectedClientId)
+      : null;
+    const clientLabel = state.selectedClientId
+      ? String(selectedClient?.name || state.selectedClientId)
+      : 'Все клиенты';
+
+    const scopeEl = container.querySelector('[data-routes-breakdown-scope]');
+    if (scopeEl) {
+      scopeEl.textContent = `${periodText} · ${clientLabel}`;
+    }
+
+    const { metaById, orderedIds, colorById } = buildRouteDirectory(
+      state.dashboard,
+      state.clientRoutesSummary,
+      state.clientRouteHistory
+    );
+
+    const summaryList = Array.isArray(state.clientRoutesSummary)
+      ? state.clientRoutesSummary
+      : [];
+
+    if (summaryList.length > 0 || state.selectedClientId) {
+      const aggregatedByDir = new Map();
+      for (const item of summaryList) {
+        if (!item || !item.direction_id) continue;
+        const did = String(item.direction_id);
+        const prev = aggregatedByDir.get(did);
+        const rxBytes = toNonNegNumber(item.rx_bytes);
+        const txBytes = toNonNegNumber(item.tx_bytes);
+        const totalBytes =
+          item.total_bytes !== null && item.total_bytes !== undefined
+            ? toNonNegNumber(item.total_bytes)
+            : rxBytes + txBytes;
+        const rxMbps = toNonNegNumber(item.rx_mbps);
+        const txMbps = toNonNegNumber(item.tx_mbps);
+        const totalMbps =
+          item.total_mbps !== null && item.total_mbps !== undefined
+            ? toNonNegNumber(item.total_mbps)
+            : rxMbps + txMbps;
+
+        if (!prev) {
+          aggregatedByDir.set(did, {
+            direction_id: did,
+            direction_name: item.direction_name || metaById.get(did)?.name || did,
+            kind: item.kind || metaById.get(did)?.kind || 'route',
+            rx_bytes: rxBytes,
+            tx_bytes: txBytes,
+            total_bytes: totalBytes,
+            rx_mbps: rxMbps,
+            tx_mbps: txMbps,
+            total_mbps: totalMbps,
+          });
+        } else {
+          prev.rx_bytes += rxBytes;
+          prev.tx_bytes += txBytes;
+          prev.total_bytes += totalBytes;
+          prev.rx_mbps += rxMbps;
+          prev.tx_mbps += txMbps;
+          prev.total_mbps += totalMbps;
+        }
+      }
+
+      const orderedSummary = [];
+      for (const id of orderedIds) {
+        if (aggregatedByDir.has(id)) {
+          orderedSummary.push(aggregatedByDir.get(id));
+        }
+      }
+      for (const [id, val] of aggregatedByDir.entries()) {
+        if (!orderedIds.includes(id)) {
+          orderedSummary.push(val);
+        }
+      }
+
+      const items = orderedSummary.map((entry, idx) => ({
+        label: String(entry.direction_name || entry.direction_id || `Направление ${idx + 1}`),
+        sublabel: formatBytesPair(entry.rx_bytes, entry.tx_bytes),
+        bytes: entry.total_bytes,
+        mbps: entry.total_mbps,
+        color:
+          colorById.get(entry.direction_id) ||
+          pickRouteColor({ id: entry.direction_id, kind: entry.kind }, idx),
+      }));
+
+      routesChartHandle = renderBarBreakdown(chartEl, {
+        items,
+        emptyText: state.selectedClientId
+          ? 'Нет данных о трафике клиента за выбранный период'
+          : 'Нет данных о трафике по направлениям за выбранный период',
+      });
+      return;
+    }
+
+    // Фоллбэк на dashboard.routes при отсутствии данных clientRoutesSummary для «Все клиенты»
     const routes = Array.isArray(state.dashboard?.routes)
       ? state.dashboard.routes
       : [];
@@ -831,7 +1264,7 @@ export function mountDashboard(container, ctx = {}) {
         toNonNegNumber(route?.bytes)
       ),
       mbps: toNonNegNumber(route?.mbps),
-      color: pickRouteColor(route, idx),
+      color: colorById.get(String(route?.id || '')) || pickRouteColor(route, idx),
     }));
 
     routesChartHandle = renderBarBreakdown(chartEl, {
@@ -847,6 +1280,7 @@ export function mountDashboard(container, ctx = {}) {
 
     ensureLayout();
     syncMetricTabs();
+    syncClientSelectOptions();
 
     const kpiEl = bodyEl.querySelector('[data-kpi-grid]');
     if (kpiEl) {
@@ -879,7 +1313,50 @@ export function mountDashboard(container, ctx = {}) {
 
     renderTunnelChart();
     renderSystemChart();
+    renderClientRoutesChart();
     renderRoutesBreakdown();
+  }
+
+  async function refreshClientRoutesOnly() {
+    if (state.unmounted) {
+      return;
+    }
+    const crSeq = ++state.clientRoutesReqSeq;
+    const requestedHours = state.hours;
+    const rangeCfg = getTimeRangeConfig(requestedHours);
+    const activeDays = rangeCfg.days;
+    const clientIdParam = state.selectedClientId || undefined;
+    const historyParams = {
+      type: 'client_routes',
+      client_id: clientIdParam,
+      ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
+    };
+
+    try {
+      const [summaryRes, histRes] = await Promise.all([
+        api
+          .getMetricsClientRoutes({ client_id: clientIdParam, days: activeDays })
+          .catch(() => ({ items: [] })),
+        api
+          .getMetricsHistory(historyParams)
+          .catch(() => ({ items: [], granularity: 'raw' })),
+      ]);
+
+      if (state.unmounted || crSeq !== state.clientRoutesReqSeq) {
+        return;
+      }
+
+      state.clientRoutesSummary = Array.isArray(summaryRes?.items) ? summaryRes.items : [];
+      state.clientRouteHistory = Array.isArray(histRes?.items) ? histRes.items : [];
+      state.clientRouteGranularity = String(histRes?.granularity || 'raw');
+
+      if (state.hasLayout) {
+        renderClientRoutesChart();
+        renderRoutesBreakdown();
+      }
+    } catch (_err) {
+      // Ошибки перехватываются индивидуальными .catch выше
+    }
   }
 
   async function refresh(silent = false) {
@@ -888,7 +1365,17 @@ export function mountDashboard(container, ctx = {}) {
     }
 
     const reqId = ++state.requestSeq;
+    const crSeq = ++state.clientRoutesReqSeq;
     const requestedHours = state.hours;
+    const rangeCfg = getTimeRangeConfig(requestedHours);
+    const activeDays = rangeCfg.days;
+    const detailHours = Math.min(requestedHours, DETAIL_RETENTION_HOURS);
+    const clientIdParam = state.selectedClientId || undefined;
+    const clientRouteHistoryParams = {
+      type: 'client_routes',
+      client_id: clientIdParam,
+      ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
+    };
 
     if (!silent) {
       setRefreshButtonLoading(true);
@@ -900,10 +1387,24 @@ export function mountDashboard(container, ctx = {}) {
     }
 
     try {
-      const [dashboardRes, tunnelHistRes, systemHistRes] = await Promise.all([
+      const [
+        dashboardRes,
+        tunnelHistRes,
+        systemHistRes,
+        clientsRes,
+        clientRoutesSummaryRes,
+        clientRouteHistRes,
+      ] = await Promise.all([
         api.getDashboard(),
-        api.getMetricsHistory({ type: 'tunnels', hours: requestedHours }),
-        api.getMetricsHistory({ type: 'system', hours: requestedHours }),
+        api.getMetricsHistory({ type: 'tunnels', hours: detailHours }),
+        api.getMetricsHistory({ type: 'system', hours: detailHours }),
+        api.listClients({ days: activeDays }).catch(() => ({ clients: [] })),
+        api
+          .getMetricsClientRoutes({ client_id: clientIdParam, days: activeDays })
+          .catch(() => ({ items: [] })),
+        api
+          .getMetricsHistory(clientRouteHistoryParams)
+          .catch(() => ({ items: [], granularity: 'raw' })),
       ]);
 
       if (state.unmounted || reqId !== state.requestSeq) {
@@ -913,6 +1414,16 @@ export function mountDashboard(container, ctx = {}) {
       state.dashboard = dashboardRes && typeof dashboardRes === 'object' ? dashboardRes : {};
       state.tunnelHistory = Array.isArray(tunnelHistRes?.items) ? tunnelHistRes.items : [];
       state.systemHistory = Array.isArray(systemHistRes?.items) ? systemHistRes.items : [];
+      state.clientsList = Array.isArray(clientsRes?.clients) ? clientsRes.clients : [];
+      if (crSeq === state.clientRoutesReqSeq) {
+        state.clientRoutesSummary = Array.isArray(clientRoutesSummaryRes?.items)
+          ? clientRoutesSummaryRes.items
+          : [];
+        state.clientRouteHistory = Array.isArray(clientRouteHistRes?.items)
+          ? clientRouteHistRes.items
+          : [];
+        state.clientRouteGranularity = String(clientRouteHistRes?.granularity || 'raw');
+      }
       state.hasLoaded = true;
 
       setErrorBanner('');
@@ -951,6 +1462,20 @@ export function mountDashboard(container, ctx = {}) {
     } finally {
       if (!state.unmounted && reqId === state.requestSeq) {
         setRefreshButtonLoading(false);
+      }
+    }
+  }
+
+  function handleChange(event) {
+    const target = event.target;
+    if (!(target instanceof HTMLSelectElement)) {
+      return;
+    }
+    if (target.matches('[data-route-client-select]') && container.contains(target)) {
+      const nextClientId = target.value || '';
+      if (nextClientId !== state.selectedClientId) {
+        state.selectedClientId = nextClientId;
+        refreshClientRoutesOnly();
       }
     }
   }
@@ -1000,6 +1525,28 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
 
+    const routeMetricBtn = target.closest('[data-route-metric]');
+    if (routeMetricBtn && container.contains(routeMetricBtn)) {
+      const nextMetric = routeMetricBtn.getAttribute('data-route-metric');
+      if (nextMetric && nextMetric !== state.routeChartMetric) {
+        state.routeChartMetric = nextMetric;
+        syncMetricTabs();
+        renderClientRoutesChart();
+      }
+      return;
+    }
+
+    const routeDirBtn = target.closest('[data-route-dir]');
+    if (routeDirBtn && container.contains(routeDirBtn)) {
+      const nextDir = routeDirBtn.getAttribute('data-route-dir');
+      if (nextDir && nextDir !== state.routeChartDir) {
+        state.routeChartDir = nextDir;
+        syncMetricTabs();
+        renderClientRoutesChart();
+      }
+      return;
+    }
+
     const navTunnelsBtn = target.closest('[data-nav-tunnels]');
     if (navTunnelsBtn && container.contains(navTunnelsBtn)) {
       if (ctx && typeof ctx.navigate === 'function') {
@@ -1017,6 +1564,7 @@ export function mountDashboard(container, ctx = {}) {
   }
 
   container.addEventListener('click', handleClick);
+  container.addEventListener('change', handleChange);
   refresh(false);
 
   return {
@@ -1024,7 +1572,9 @@ export function mountDashboard(container, ctx = {}) {
     unmount() {
       state.unmounted = true;
       state.requestSeq += 1;
+      state.clientRoutesReqSeq += 1;
       container.removeEventListener('click', handleClick);
+      container.removeEventListener('change', handleChange);
       destroyCharts();
       container.innerHTML = '';
     },

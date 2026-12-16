@@ -32,9 +32,12 @@ from mynet.env import EnvConfig
 from mynet.healthcheck import HealthMonitor
 from mynet.ipset_manager import IPSetManager
 from mynet.metrics_db import (
+    CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+    CLIENT_ROUTE_HOURLY_RETENTION_DAYS,
     DAILY_RETENTION_DAYS,
     DETAIL_RETENTION_HOURS,
     INCIDENT_RETENTION_DAYS,
+    VALID_CLIENT_ROUTE_GRANULARITIES,
     VALID_ENTITY_TYPES,
     MetricsDB,
 )
@@ -57,6 +60,7 @@ _VALID_HISTORY_TYPES: tuple[str, ...] = (
     "tunnels",
     "clients",
     "routes",
+    "client_routes",
     "system",
     "daily",
     "incidents",
@@ -255,6 +259,11 @@ class MyNetAPIService:
         self._register_route("GET", "/api/metrics/tunnels", self._handle_metrics_tunnels)
         self._register_route("GET", "/api/metrics/clients", self._handle_metrics_clients)
         self._register_route("GET", "/api/metrics/routes", self._handle_metrics_routes)
+        self._register_route(
+            "GET",
+            "/api/metrics/client-routes",
+            self._handle_metrics_client_routes,
+        )
         self._register_route("GET", "/api/metrics/system", self._handle_metrics_system)
         self._register_route("GET", "/api/metrics/history", self._handle_metrics_history)
 
@@ -682,15 +691,44 @@ class MyNetAPIService:
         )
 
     def _handle_metrics_clients(self, ctx: RequestContext) -> APIResponse:
+        days = self._parse_int_query(
+            ctx.query,
+            "days",
+            30,
+            min_value=1,
+            max_value=DAILY_RETENTION_DAYS,
+        )
         return APIResponse(
             status=200,
-            body={"clients": self.health_monitor.get_clients_snapshot()},
+            body={"clients": self.health_monitor.get_clients_snapshot(days=days)},
         )
 
     def _handle_metrics_routes(self, ctx: RequestContext) -> APIResponse:
         return APIResponse(
             status=200,
             body={"routes": self.health_monitor.get_routes_snapshot()},
+        )
+
+    def _handle_metrics_client_routes(self, ctx: RequestContext) -> APIResponse:
+        client_id = self._parse_optional_str_query(ctx.query, "client_id")
+        days = self._parse_int_query(
+            ctx.query,
+            "days",
+            30,
+            min_value=1,
+            max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+        )
+        items = self.health_monitor.get_client_routes_snapshot(
+            client_id=client_id,
+            days=days,
+        )
+        return APIResponse(
+            status=200,
+            body={
+                "client_id": client_id,
+                "days": days,
+                "items": items,
+            },
         )
 
     def _handle_metrics_system(self, ctx: RequestContext) -> APIResponse:
@@ -776,6 +814,61 @@ class MyNetAPIService:
                     "type": "routes",
                     "hours": hours,
                     "entity_id": entity_id,
+                    "items": items,
+                },
+            )
+
+        if history_type == "client_routes":
+            client_id = self._parse_optional_str_query(ctx.query, "client_id") or entity_id
+            direction_id = self._parse_optional_str_query(ctx.query, "direction_id")
+            granularity = self._parse_optional_str_query(ctx.query, "granularity") or "auto"
+            if granularity not in VALID_CLIENT_ROUTE_GRANULARITIES:
+                raise BadRequestError(
+                    f"Неподдерживаемый параметр granularity: {granularity!r}.",
+                    code="INVALID_QUERY_PARAM",
+                    details={
+                        "param": "granularity",
+                        "value": granularity,
+                        "allowed": list(VALID_CLIENT_ROUTE_GRANULARITIES),
+                    },
+                )
+
+            hours_opt: int | None = None
+            if self._parse_optional_str_query(ctx.query, "hours") is not None:
+                hours_opt = self._parse_int_query(
+                    ctx.query,
+                    "hours",
+                    24,
+                    min_value=1,
+                    max_value=CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24,
+                )
+
+            days_opt: int | None = None
+            if self._parse_optional_str_query(ctx.query, "days") is not None:
+                days_opt = self._parse_int_query(
+                    ctx.query,
+                    "days",
+                    30,
+                    min_value=1,
+                    max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+                )
+
+            effective_granularity, items = self.metrics_db.get_client_route_history(
+                client_id=client_id,
+                direction_id=direction_id,
+                hours=hours_opt,
+                days=days_opt,
+                granularity=granularity,
+            )
+            return APIResponse(
+                status=200,
+                body={
+                    "type": "client_routes",
+                    "client_id": client_id,
+                    "direction_id": direction_id,
+                    "hours": hours_opt,
+                    "days": days_opt,
+                    "granularity": effective_granularity,
                     "items": items,
                 },
             )
@@ -880,11 +973,33 @@ class MyNetAPIService:
     # Part 1 endpoint handlers: clients
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _client_topology_signature(
+        clients: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[str, str, str, bool]]:
+        return [
+            (
+                str(c.get("id") or "").strip(),
+                str(c.get("public_key") or "").strip(),
+                str(c.get("ip") or "").strip(),
+                bool(c.get("present_in_amnezia", True)),
+            )
+            for c in clients
+            if isinstance(c, Mapping)
+        ]
+
     def _handle_clients_list(self, ctx: RequestContext) -> APIResponse:
+        days = self._parse_int_query(
+            ctx.query,
+            "days",
+            30,
+            min_value=1,
+            max_value=DAILY_RETENTION_DAYS,
+        )
         store_clients = self.store.list_clients()
         metrics_by_id: dict[str, dict[str, Any]] = {
             str(item["id"]): item
-            for item in self.health_monitor.get_clients_snapshot()
+            for item in self.health_monitor.get_clients_snapshot(days=days)
             if isinstance(item.get("id"), str)
         }
 
@@ -920,19 +1035,38 @@ class MyNetAPIService:
         return APIResponse(status=200, body={"clients": enriched})
 
     def _handle_clients_sync(self, ctx: RequestContext) -> APIResponse:
+        apply_warning: str | None = None
         with self.apply_engine.lock:
+            before_clients = self.store.list_clients()
             amnezia_params, merged_clients = self.docker.sync_with_amnezia(
-                self.store.list_clients()
+                before_clients
             )
             updated = self.store.update_amnezia_and_clients(amnezia_params, merged_clients)
+            topology_changed = (
+                self._client_topology_signature(before_clients)
+                != self._client_topology_signature(updated["clients"])
+            )
+            if topology_changed:
+                try:
+                    self._run_apply_locked(routing_only=True)
+                except Exception as exc:
+                    apply_warning = str(exc)
+                    logger.warning(
+                        "Синхронизация клиентов выполнена, но apply_routing_only завершился с ошибкой: %s",
+                        exc,
+                    )
+
+        response_body: dict[str, Any] = {
+            "ok": True,
+            "amnezia": updated["amnezia"],
+            "clients": updated["clients"],
+        }
+        if apply_warning is not None:
+            response_body["apply_warning"] = apply_warning
 
         return APIResponse(
             status=200,
-            body={
-                "ok": True,
-                "amnezia": updated["amnezia"],
-                "clients": updated["clients"],
-            },
+            body=response_body,
         )
 
     # ------------------------------------------------------------------

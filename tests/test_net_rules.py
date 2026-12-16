@@ -8,6 +8,7 @@ import unittest
 
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
+    CLIENT_OTHER_ID,
     CONNMARK_HIGH_MASK,
     CONNMARK_LOW_MASK,
     DIR_DIRECT_MARK,
@@ -29,6 +30,12 @@ from mynet.constants import (
     IPTABLES_NAT_POSTROUTING_CHAIN,
     IPTABLES_NAT_PREROUTING_CHAIN,
     IPTABLES_STATS_CHAIN,
+    IPTABLES_STATS_CLIENT_IN_PREFIX,
+    IPTABLES_STATS_CLIENT_OUT_PREFIX,
+    IPTABLES_STATS_IN_CHAIN,
+    IPTABLES_STATS_OTHER_IN_CHAIN,
+    IPTABLES_STATS_OTHER_OUT_CHAIN,
+    IPTABLES_STATS_OUT_CHAIN,
     IPTABLES_WAIT_SECONDS,
     ROUTE_TABLE_MIN,
     TUNNEL_MARK_BASE,
@@ -36,13 +43,16 @@ from mynet.constants import (
 )
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
 from mynet.net_rules import (
+    ClientRouteCounter,
     IpRuleEntry,
     NetRulesExecutor,
+    StatsSnapshot,
     TrafficCounter,
     allocate_direction_marks,
     build_network_plan,
     parse_ip_rule_list,
     parse_mynet_iface_index,
+    parse_mynet_mangle_stats_output,
     parse_mynet_stats_output,
     select_ip_rule_base_priority,
     tunnel_fwmark,
@@ -408,14 +418,55 @@ class BuildNetworkPlanTests(unittest.TestCase):
         rm1_sets = [r[r.index("--match-set") + 1] for r in rm1_rules if "--match-set" in r]
         self.assertEqual(rm1_sets, ["mynet_set_a", "mynet_set_b"])
 
-        # MYNET_STATS contains only active (non-skipped) routes + direct + local
+        # MYNET_STATS dispatches to MYNET_SC_OUT (-i awg0) and MYNET_SC_IN (-o awg0)
         stats_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_STATS_CHAIN]]
-        stats_marks = [r[r.index("--mark") + 1] for r in stats_rules]
         self.assertEqual(
-            stats_marks,
+            stats_rules,
+            [
+                ["-A", IPTABLES_STATS_CHAIN, "-i", "awg0", "-g", IPTABLES_STATS_OUT_CHAIN],
+                ["-A", IPTABLES_STATS_CHAIN, "-o", "awg0", "-g", IPTABLES_STATS_IN_CHAIN],
+            ],
+        )
+
+        # Client 0 (cli_1) gets both r_high_prio and r_low_prio + direct + local
+        self.assertEqual(plan.client_stats_map, {"0": "cli_1", "1": "cli_2"})
+        c0_out_marks = [
+            r[r.index("--mark") + 1]
+            for r in plan.iptables_mangle
+            if r[:2] == ["-A", f"{IPTABLES_STATS_CLIENT_OUT_PREFIX}0"]
+        ]
+        self.assertEqual(
+            c0_out_marks,
             [
                 f"0x{plan.direction_marks['r_high_prio']:08x}/0xffff0000",
                 f"0x{plan.direction_marks['r_low_prio']:08x}/0xffff0000",
+                "0x00020000/0xffff0000",
+                "0x00010000/0xffff0000",
+            ],
+        )
+        # Client 1 (cli_2) gets only r_low_prio + direct + local (NOT r_high_prio!)
+        c1_in_marks = [
+            r[r.index("--mark") + 1]
+            for r in plan.iptables_mangle
+            if r[:2] == ["-A", f"{IPTABLES_STATS_CLIENT_IN_PREFIX}1"]
+        ]
+        self.assertEqual(
+            c1_in_marks,
+            [
+                f"0x{plan.direction_marks['r_low_prio']:08x}/0xffff0000",
+                "0x00020000/0xffff0000",
+                "0x00010000/0xffff0000",
+            ],
+        )
+        # OTHER gets only global routes (none here) + direct + local
+        other_out_marks = [
+            r[r.index("--mark") + 1]
+            for r in plan.iptables_mangle
+            if r[:2] == ["-A", IPTABLES_STATS_OTHER_OUT_CHAIN]
+        ]
+        self.assertEqual(
+            other_out_marks,
+            [
                 "0x00020000/0xffff0000",
                 "0x00010000/0xffff0000",
             ],
@@ -990,6 +1041,173 @@ class BuildNetworkPlanTests(unittest.TestCase):
         )
         self.assertFalse(any("REDIRECT" in r for r in plan_disabled.iptables_nat))
 
+    def test_two_level_stats_tree_structure_route_scoping_and_stable_indices(self) -> None:
+        settings = _sample_settings(
+            routes=[
+                {
+                    "id": "r_global",
+                    "name": "Global",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_cli1_only",
+                    "name": "Only Phone",
+                    "priority": 20,
+                    "enabled": True,
+                    "client_ids": ["cli_1"],
+                    "ipset_ids": ["set_b"],
+                    "action": "direct",
+                    "table_id": None,
+                },
+                {
+                    "id": "r_cli2_only",
+                    "name": "Only Laptop",
+                    "priority": 30,
+                    "enabled": True,
+                    "client_ids": ["cli_2"],
+                    "ipset_ids": [],
+                    "action": "drop",
+                    "table_id": None,
+                },
+            ]
+        )
+        plan = build_network_plan(settings)
+
+        # Verify custom chains exist and all names <= 20 chars with MYNET_ prefix
+        mangle_chains = plan.custom_chains["mangle"]
+        for expected_chain in (
+            IPTABLES_STATS_CHAIN,
+            IPTABLES_STATS_OUT_CHAIN,
+            IPTABLES_STATS_IN_CHAIN,
+            IPTABLES_STATS_OTHER_OUT_CHAIN,
+            IPTABLES_STATS_OTHER_IN_CHAIN,
+            "MYNET_SCO_0",
+            "MYNET_SCI_0",
+            "MYNET_SCO_1",
+            "MYNET_SCI_1",
+        ):
+            self.assertIn(expected_chain, mangle_chains)
+        for chain in mangle_chains:
+            self.assertTrue(chain.startswith("MYNET_"))
+            self.assertLessEqual(len(chain), 20)
+
+        # Root MYNET_STATS: -i awg0 FIRST (OUT), then -o awg0 (IN), both with -g
+        stats_root = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_STATS_CHAIN]]
+        self.assertEqual(
+            stats_root,
+            [
+                ["-A", IPTABLES_STATS_CHAIN, "-i", "awg0", "-g", IPTABLES_STATS_OUT_CHAIN],
+                ["-A", IPTABLES_STATS_CHAIN, "-o", "awg0", "-g", IPTABLES_STATS_IN_CHAIN],
+            ],
+        )
+
+        # MYNET_SC_OUT and MYNET_SC_IN dispatch by -s / -d with -g and end with OTHER fallback
+        sc_out = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_STATS_OUT_CHAIN]]
+        sc_in = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_STATS_IN_CHAIN]]
+        self.assertEqual(
+            sc_out,
+            [
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-s", "10.8.1.2/32", "-g", "MYNET_SCO_0"],
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-s", "10.8.1.3/32", "-g", "MYNET_SCO_1"],
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-g", IPTABLES_STATS_OTHER_OUT_CHAIN],
+            ],
+        )
+        self.assertEqual(
+            sc_in,
+            [
+                ["-A", IPTABLES_STATS_IN_CHAIN, "-d", "10.8.1.2/32", "-g", "MYNET_SCI_0"],
+                ["-A", IPTABLES_STATS_IN_CHAIN, "-d", "10.8.1.3/32", "-g", "MYNET_SCI_1"],
+                ["-A", IPTABLES_STATS_IN_CHAIN, "-g", IPTABLES_STATS_OTHER_IN_CHAIN],
+            ],
+        )
+
+        # Every leaf counter rule MUST end with -j RETURN and include only applicable routes
+        m_global = f"0x{plan.direction_marks['r_global']:08x}/0xffff0000"
+        m_c1 = f"0x{plan.direction_marks['r_cli1_only']:08x}/0xffff0000"
+        m_c2 = f"0x{plan.direction_marks['r_cli2_only']:08x}/0xffff0000"
+        m_direct = "0x00020000/0xffff0000"
+        m_local = "0x00010000/0xffff0000"
+
+        for chain_name, expected_marks in (
+            ("MYNET_SCO_0", [m_global, m_c1, m_direct, m_local]),
+            ("MYNET_SCI_0", [m_global, m_c1, m_direct, m_local]),
+            ("MYNET_SCO_1", [m_global, m_c2, m_direct, m_local]),
+            ("MYNET_SCI_1", [m_global, m_c2, m_direct, m_local]),
+            (IPTABLES_STATS_OTHER_OUT_CHAIN, [m_global, m_direct, m_local]),
+            (IPTABLES_STATS_OTHER_IN_CHAIN, [m_global, m_direct, m_local]),
+        ):
+            rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", chain_name]]
+            self.assertEqual(
+                rules,
+                [
+                    ["-A", chain_name, "-m", "connmark", "--mark", mark, "-j", "RETURN"]
+                    for mark in expected_marks
+                ],
+            )
+
+        # All MYNET_SC_* rules MUST precede the built-in -I hooks at the end
+        first_hook_idx = min(i for i, r in enumerate(plan.iptables_mangle) if r[0] == "-I")
+        last_stats_idx = max(
+            i
+            for i, r in enumerate(plan.iptables_mangle)
+            if len(r) >= 2 and r[1].startswith(("MYNET_STATS", "MYNET_SC_"))
+        )
+        self.assertLess(last_stats_idx, first_hook_idx)
+
+        # Stable client_stats_map reuse when clients are removed/added
+        updated_settings = _sample_settings(
+            clients=[
+                {
+                    "id": "cli_1",
+                    "public_key": "pk1",
+                    "name": "Phone",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": False,  # removed
+                },
+                {
+                    "id": "cli_2",
+                    "public_key": "pk2",
+                    "name": "Laptop",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,  # stays -> keeps index 1
+                },
+                {
+                    "id": "cli_3",
+                    "public_key": "pk3",
+                    "name": "Tablet",
+                    "ip": "10.8.1.5",
+                    "present_in_amnezia": True,  # new -> gets lowest free index 0
+                },
+                {
+                    "id": "cli_4",
+                    "public_key": "pk4",
+                    "name": "TV",
+                    "ip": "10.8.1.6",
+                    "present_in_amnezia": True,  # new -> gets index 2
+                },
+            ]
+        )
+        plan2 = build_network_plan(
+            updated_settings,
+            existing_client_stats_map=plan.client_stats_map,
+        )
+        self.assertEqual(plan2.client_stats_map, {"0": "cli_3", "1": "cli_2", "2": "cli_4"})
+        sc_out_2 = [r for r in plan2.iptables_mangle if r[:2] == ["-A", IPTABLES_STATS_OUT_CHAIN]]
+        self.assertEqual(
+            sc_out_2,
+            [
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-s", "10.8.1.5/32", "-g", "MYNET_SCO_0"],
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-s", "10.8.1.3/32", "-g", "MYNET_SCO_1"],
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-s", "10.8.1.6/32", "-g", "MYNET_SCO_2"],
+                ["-A", IPTABLES_STATS_OUT_CHAIN, "-g", IPTABLES_STATS_OTHER_OUT_CHAIN],
+            ],
+        )
+
 
 class ParseMynetStatsTests(unittest.TestCase):
     def test_parse_real_iptables_vnx_output(self) -> None:
@@ -1018,6 +1236,113 @@ class ParseMynetStatsTests(unittest.TestCase):
         # Row with low mask 0xffff must be ignored
         self.assertNotIn("mark_0x00000100", parsed)
 
+    def test_parse_mynet_mangle_stats_output_two_level_tree_and_rx_tx(self) -> None:
+        raw = "\n".join(
+            [
+                "Chain PREROUTING (policy ACCEPT 999 packets, 999999 bytes)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     999     999999 MYNET_PREROUTING  all  --  *      *       0.0.0.0/0            0.0.0.0/0",
+                "",
+                "Chain MYNET_MANGLE_INPUT (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     888     888888 MYNET_STATS  all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x10000/0xffff0000",
+                "",
+                "Chain MYNET_STATS (3 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     200     300000 MYNET_SC_OUT  all  --  awg0   *       0.0.0.0/0            0.0.0.0/0",
+                "     400     900000 MYNET_SC_IN   all  --  *      awg0    0.0.0.0/0            0.0.0.0/0",
+                "",
+                "Chain MYNET_SCI_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     100     500000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340000/0xffff0000",
+                "      20      10000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "       5        500 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x10000/0xffff0000",
+                "",
+                "Chain MYNET_SCO_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      30      15000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340000/0xffff0000",
+                "      10       2000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "       4        400 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x10000/0xffff0000",
+                "",
+                "Chain MYNET_SCI_1 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      50     250000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340000/0xffff0000",
+                "",
+                "Chain MYNET_SCO_9 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "       7       7000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "",
+                "Chain MYNET_SCI_OTHER (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      12      12000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "",
+                "Chain MYNET_SCO_OTHER (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "       3       3000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+            ]
+        )
+        direction_marks = {
+            "local": DIR_LOCAL_MARK,
+            "direct": DIR_DIRECT_MARK,
+            "route_yt": 0x12340000,
+        }
+        client_stats_map = {"0": "cli_1", "1": "cli_2"}
+
+        snapshot = parse_mynet_mangle_stats_output(
+            raw,
+            direction_marks,
+            client_stats_map=client_stats_map,
+        )
+        self.assertIsInstance(snapshot, StatsSnapshot)
+        self.assertIsInstance(snapshot, dict)
+
+        # Per-client RX/TX counters
+        self.assertEqual(
+            snapshot.client_routes[("cli_1", "route_yt")],
+            ClientRouteCounter(rx_packets=100, rx_bytes=500000, tx_packets=30, tx_bytes=15000),
+        )
+        self.assertEqual(snapshot.client_routes[("cli_1", "route_yt")].total_packets, 130)
+        self.assertEqual(snapshot.client_routes[("cli_1", "route_yt")].total_bytes, 515000)
+
+        self.assertEqual(
+            snapshot.client_routes[("cli_2", "route_yt")],
+            ClientRouteCounter(rx_packets=50, rx_bytes=250000, tx_packets=0, tx_bytes=0),
+        )
+        # Unmapped index 9 (MYNET_SCO_9) + MYNET_SCI_OTHER + MYNET_SCO_OTHER all roll up into CLIENT_OTHER_ID
+        self.assertEqual(
+            snapshot.client_routes[(CLIENT_OTHER_ID, "direct")],
+            ClientRouteCounter(rx_packets=12, rx_bytes=12000, tx_packets=10, tx_bytes=10000),
+        )
+
+        # Direction totals MUST equal exact sum across all clients including CLIENT_OTHER_ID,
+        # and MUST NOT count MYNET_MANGLE_INPUT (888/888888)
+        self.assertEqual(snapshot["route_yt"], TrafficCounter(packets=180, bytes=765000))
+        self.assertEqual(snapshot["direct"], TrafficCounter(packets=52, bytes=34000))
+        self.assertEqual(snapshot["local"], TrafficCounter(packets=9, bytes=900))
+
+    def test_parse_mynet_mangle_stats_output_legacy_flat_fallback(self) -> None:
+        raw = "\n".join(
+            [
+                "Chain MYNET_MANGLE_INPUT (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     999     999999 MYNET_STATS  all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x10000/0xffff0000",
+                "",
+                "Chain MYNET_STATS (3 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     100      50000            all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x12340000/0xffff0000",
+                "      20       1000            all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x10000/0xffff0000",
+            ]
+        )
+        snapshot = parse_mynet_mangle_stats_output(
+            raw,
+            {"local": DIR_LOCAL_MARK, "direct": DIR_DIRECT_MARK, "r_legacy": 0x12340000},
+            client_stats_map={"0": "cli_1"},
+        )
+        self.assertIsInstance(snapshot, StatsSnapshot)
+        self.assertEqual(snapshot.client_routes, {})
+        self.assertEqual(snapshot["r_legacy"], TrafficCounter(packets=100, bytes=50000))
+        self.assertEqual(snapshot["local"], TrafficCounter(packets=20, bytes=1000))
+
 
 class NetRulesExecutorTests(unittest.TestCase):
     def _make_fake_runner(
@@ -1042,13 +1367,34 @@ class NetRulesExecutorTests(unittest.TestCase):
     def test_snapshot_stats_missing_chain_returns_empty(self) -> None:
         recorded: list[list[str]] = []
         responses = {
-            ("iptables", "-w", "5", "-t", "mangle", "-L", "MYNET_STATS", "-vnx"): CommandResult(
-                returncode=1, stdout="", stderr="iptables: No chain/target/match by that name."
+            ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"): CommandResult(
+                returncode=1, stdout="", stderr="iptables: can't initialize iptables table `mangle'"
             )
         }
         docker = AmneziaDockerClient(runner=self._make_fake_runner(responses, recorded))
         executor = NetRulesExecutor(docker)
-        self.assertEqual(executor.snapshot_stats("amnezia-awg2", {"local": DIR_LOCAL_MARK}), {})
+        snap = executor.snapshot_stats("amnezia-awg2", {"local": DIR_LOCAL_MARK})
+        self.assertIsInstance(snap, StatsSnapshot)
+        self.assertEqual(snap, {})
+        self.assertEqual(snap.client_routes, {})
+
+        # Empty / built-in chains only (before first apply) also returns empty StatsSnapshot
+        recorded_empty: list[list[str]] = []
+        responses_empty = {
+            ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"): CommandResult(
+                returncode=0,
+                stdout="Chain PREROUTING (policy ACCEPT 0 packets, 0 bytes)\n pkts bytes target\n",
+                stderr="",
+            )
+        }
+        docker_empty = AmneziaDockerClient(
+            runner=self._make_fake_runner(responses_empty, recorded_empty)
+        )
+        executor_empty = NetRulesExecutor(docker_empty)
+        snap_empty = executor_empty.snapshot_stats("amnezia-awg2", {"local": DIR_LOCAL_MARK})
+        self.assertIsInstance(snap_empty, StatsSnapshot)
+        self.assertEqual(snap_empty, {})
+        self.assertEqual(snap_empty.client_routes, {})
 
     def test_cleanup_iptables_preserves_amnezia_rules(self) -> None:
         recorded: list[list[str]] = []
@@ -1209,12 +1555,22 @@ class NetRulesExecutorTests(unittest.TestCase):
             [
                 "Chain MYNET_STATS (3 references)",
                 " pkts bytes target prot opt in out source destination",
-                f" 100 50000 all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x{route_mark:x}/0xffff0000",
-                " 20 1000 all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x10000/0xffff0000",
+                " 20 10000 MYNET_SC_OUT all -- awg0 * 0.0.0.0/0 0.0.0.0/0",
+                " 100 41000 MYNET_SC_IN all -- * awg0 0.0.0.0/0 0.0.0.0/0",
+                "",
+                "Chain MYNET_SCI_0 (1 references)",
+                " pkts bytes target prot opt in out source destination",
+                f" 80 40000 RETURN all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x{route_mark:x}/0xffff0000",
+                " 15 700 RETURN all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x10000/0xffff0000",
+                "",
+                "Chain MYNET_SCO_0 (1 references)",
+                " pkts bytes target prot opt in out source destination",
+                f" 20 10000 RETURN all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x{route_mark:x}/0xffff0000",
+                " 5 300 RETURN all -- * * 0.0.0.0/0 0.0.0.0/0 connmark match 0x10000/0xffff0000",
             ]
         )
         responses = {
-            ("iptables", "-w", "5", "-t", "mangle", "-L", "MYNET_STATS", "-vnx"): CommandResult(
+            ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"): CommandResult(
                 0, stats_stdout, ""
             ),
             ("iptables", "-w", "5", "-t", "mangle", "-S"): CommandResult(
@@ -1230,7 +1586,7 @@ class NetRulesExecutorTests(unittest.TestCase):
             cmd_list = [str(x) for x in cmd]
             recorded.append(cmd_list)
             inner = tuple(cmd_list[3:])
-            if inner == ("iptables", "-w", "5", "-t", "mangle", "-L", "MYNET_STATS", "-vnx"):
+            if inner == ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"):
                 events.append("snapshot")
             elif inner[:6] == ("iptables", "-w", "5", "-t", "mangle", "-S"):
                 events.append("cleanup_iptables")
@@ -1244,11 +1600,11 @@ class NetRulesExecutorTests(unittest.TestCase):
                 events.append("hook_mangle_builtin")
             return responses.get(inner, CommandResult(0, "", ""))
 
-        captured_callback_stats: list[dict[str, TrafficCounter]] = []
+        captured_callback_stats: list[StatsSnapshot] = []
 
-        def _on_before_flush(stats: dict[str, TrafficCounter]) -> None:
+        def _on_before_flush(stats: StatsSnapshot) -> None:
             events.append("callback")
-            captured_callback_stats.append(dict(stats))
+            captured_callback_stats.append(stats)
 
         docker = AmneziaDockerClient(runner=_runner)
         executor = NetRulesExecutor(docker)
@@ -1271,8 +1627,16 @@ class NetRulesExecutorTests(unittest.TestCase):
             "r_test": TrafficCounter(packets=100, bytes=50000),
             "local": TrafficCounter(packets=20, bytes=1000),
         }
+        self.assertIsInstance(returned_stats, StatsSnapshot)
         self.assertEqual(returned_stats, expected_stats)
-        self.assertEqual(captured_callback_stats, [expected_stats])
+        self.assertEqual(
+            returned_stats.client_routes[("cli_1", "r_test")],
+            ClientRouteCounter(rx_packets=80, rx_bytes=40000, tx_packets=20, tx_bytes=10000),
+        )
+        self.assertEqual(len(captured_callback_stats), 1)
+        self.assertIsInstance(captured_callback_stats[0], StatsSnapshot)
+        self.assertEqual(captured_callback_stats[0], expected_stats)
+        self.assertEqual(captured_callback_stats[0].client_routes, returned_stats.client_routes)
 
         # Every iptables invocation uses -w 5
         iptables_calls = [cmd[3:] for cmd in recorded if len(cmd) > 3 and cmd[3] == "iptables"]

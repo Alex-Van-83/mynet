@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 from mynet.api import MyNetAPIService, MyNetHTTPServer, create_http_server
@@ -687,6 +688,79 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
             f"Ошибка unit-тестов route_priority.js:\n{res.stderr or res.stdout}",
         )
 
+    def test_client_routes_analytics_ui_contract(self) -> None:
+        charts_js = (WEBUI_DIR / "js" / "charts.js").read_text(encoding="utf-8")
+        charts_exports = _extract_js_exports(charts_js)
+        self.assertIn(
+            "renderVolumeBarChart",
+            charts_exports,
+            "В webui/js/charts.js должен экспортироваться renderVolumeBarChart",
+        )
+
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        self.assertIn(
+            "getMetricsClientRoutes",
+            api_js,
+            "В webui/js/api.js должен быть метод getMetricsClientRoutes",
+        )
+        self.assertIn(
+            "/api/metrics/client-routes",
+            api_js,
+            "В webui/js/api.js должен вызываться /api/metrics/client-routes",
+        )
+
+        dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
+        for marker in (
+            "renderVolumeBarChart",
+            "getMetricsClientRoutes",
+            "data-route-client-select",
+            "data-chart-client-routes",
+            "data-routes-breakdown-scope",
+            "client_routes",
+            "90д",
+            "Скорость и объём по маршрутам",
+        ):
+            self.assertIn(
+                marker,
+                dashboard_js,
+                f"В webui/js/views/dashboard.js отсутствует '{marker}'",
+            )
+
+        clients_js = (WEBUI_DIR / "js" / "views" / "clients.js").read_text(encoding="utf-8")
+        for marker in (
+            "renderLineChart",
+            "renderVolumeBarChart",
+            "getMetricsClientRoutes",
+            "client_routes",
+            "data-days",
+            "90д",
+            "data-client-routes-chart",
+            "data-client-routes-table",
+            "client.tx_mbps",
+            "client.rx_mbps",
+            "client.total_tx_bytes",
+            "client.total_rx_bytes",
+            "График скорости и объёма по маршрутам",
+            "Трафик по маршрутам",
+        ):
+            self.assertIn(
+                marker,
+                clients_js,
+                f"В webui/js/views/clients.js отсутствует '{marker}'",
+            )
+
+        routes_js = (WEBUI_DIR / "js" / "views" / "routes.js").read_text(encoding="utf-8")
+        for marker in (
+            "getMetricsRoutes",
+            "renderTrafficCell",
+            "Трафик (30д)",
+        ):
+            self.assertIn(
+                marker,
+                routes_js,
+                f"В webui/js/views/routes.js отсутствует '{marker}'",
+            )
+
 
 class TestWebUIHTTPServing(unittest.TestCase):
     """Integration tests serving the real webui/ directory through MyNetHTTPServer."""
@@ -773,16 +847,31 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.metrics_db.close()
         self.tmp_ctx.cleanup()
 
-    def _raw_get(self, path: str) -> tuple[int, dict[str, str], bytes]:
+    def _raw_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request("GET", path)
+            conn.request(method, path, body=body, headers=headers or {})
             resp = conn.getresponse()
-            body = resp.read()
-            headers = {k.lower(): v for k, v in resp.getheaders()}
-            return resp.status, headers, body
+            resp_body = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, resp_body
         finally:
             conn.close()
+
+    def _raw_get(
+        self,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        return self._raw_request("GET", path, headers=headers)
 
     def test_serve_root_and_static_assets_content_types(self) -> None:
         # GET /
@@ -843,6 +932,83 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(payload.get("status"), "ok")
+
+    def test_api_client_routes_metrics_endpoints_smoke(self) -> None:
+        # Без авторизации эндпоинты метрик закрыты
+        unauth_status, _, _ = self._raw_get("/api/metrics/client-routes")
+        self.assertEqual(unauth_status, 401)
+
+        # Первичная установка пароля и получение session cookie
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        set_cookie = setup_headers.get("set-cookie", "")
+        self.assertTrue(set_cookie, "POST /api/auth/setup должен вернуть Set-Cookie")
+        cookie_pair = set_cookie.split(";", 1)[0].strip()
+        auth_headers = {"Cookie": cookie_pair}
+
+        # Записываем тестовую метрику «Клиент × Маршрут»
+        now_ts = int(time.time())
+        self.metrics_db.record_client_route_sample(
+            now_ts,
+            "cli_smoke",
+            "direct",
+            rx_bytes_delta=204_800,
+            tx_bytes_delta=102_400,
+            rx_mbps=3.25,
+            tx_mbps=1.15,
+        )
+
+        # GET /api/metrics/client-routes
+        status, headers, body = self._raw_get(
+            "/api/metrics/client-routes?days=30",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        cr_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(cr_payload.get("days"), 30)
+        self.assertIsNone(cr_payload.get("client_id"))
+        cr_items = cr_payload.get("items")
+        self.assertIsInstance(cr_items, list)
+        self.assertTrue(
+            any(
+                item.get("client_id") == "cli_smoke"
+                and item.get("direction_id") == "direct"
+                and item.get("rx_bytes") == 204_800
+                and item.get("tx_bytes") == 102_400
+                for item in cr_items
+            ),
+            f"Ожидалась запись cli_smoke/direct в /api/metrics/client-routes: {cr_items}",
+        )
+
+        # GET /api/metrics/history?type=client_routes&days=90
+        status, headers, body = self._raw_get(
+            "/api/metrics/history?type=client_routes&days=90",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        hist_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(hist_payload.get("type"), "client_routes")
+        self.assertEqual(hist_payload.get("days"), 90)
+        self.assertEqual(hist_payload.get("granularity"), "daily")
+        hist_items = hist_payload.get("items")
+        self.assertIsInstance(hist_items, list)
+        self.assertTrue(
+            any(
+                item.get("direction_id") == "direct"
+                and item.get("rx_bytes") == 204_800
+                and item.get("tx_bytes") == 102_400
+                for item in hist_items
+            ),
+            f"Ожидалась дневная точка direct в /api/metrics/history?type=client_routes&days=90: {hist_items}",
+        )
 
 
 if __name__ == "__main__":

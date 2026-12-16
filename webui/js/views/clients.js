@@ -20,6 +20,11 @@ import {
   statusBadge,
 } from '../ui.js';
 import { icon } from '../icons.js';
+import {
+  CHART_PALETTE,
+  renderLineChart,
+  renderVolumeBarChart,
+} from '../charts.js';
 
 const FILTER_OPTIONS = [
   { id: 'all', label: 'Все' },
@@ -27,6 +32,100 @@ const FILTER_OPTIONS = [
   { id: 'offline', label: 'Офлайн' },
   { id: 'removed', label: 'Удалён в Amnezia' },
 ];
+
+const PERIOD_OPTIONS = [
+  { days: 1, label: 'Сегодня' },
+  { days: 7, label: '7д' },
+  { days: 30, label: '30д' },
+  { days: 90, label: '90д' },
+];
+
+const MODAL_TIME_RANGES = [
+  { hours: 1, days: 1, label: '1ч' },
+  { hours: 6, days: 1, label: '6ч' },
+  { hours: 24, days: 1, label: '24ч' },
+  { hours: 168, days: 7, label: '7д' },
+  { hours: 720, days: 30, label: '30д' },
+  { hours: 2160, days: 90, label: '90д' },
+];
+
+const MODAL_CHART_METRICS = [
+  { id: 'speed', label: 'Скорость (Мбит/с)' },
+  { id: 'volume', label: 'Объём' },
+];
+
+const MODAL_CHART_DIRS = [
+  { id: 'total', label: 'Всего' },
+  { id: 'rx', label: '↓ Скачано' },
+  { id: 'tx', label: '↑ Отдано' },
+];
+
+const DIRECTION_ACTION_LABELS = {
+  table: 'Таблица',
+  direct: 'Напрямую',
+  drop: 'Блокировка',
+  local: 'Локальный',
+};
+
+function toFiniteNum(value) {
+  if (value === null || value === undefined || value === '') {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function toNonNegNum(value) {
+  const num = toFiniteNum(value);
+  return num !== null && num > 0 ? num : 0;
+}
+
+function formatPeriodShort(days) {
+  return Number(days) === 1 ? 'сегодня' : `${Number(days)}д`;
+}
+
+function formatSpeedNum(mbps) {
+  const num = toFiniteNum(mbps);
+  const safe = num !== null && num > 0 ? num : 0;
+  return safe < 10 ? safe.toFixed(2) : safe.toFixed(1);
+}
+
+function formatSpeedPair(rxMbps, txMbps) {
+  return `↓ ${formatSpeedNum(rxMbps)} / ↑ ${formatSpeedNum(txMbps)} Мбит/с`;
+}
+
+function formatBytesPair(rxBytes, txBytes) {
+  return `↓ ${formatBytes(toNonNegNum(rxBytes))} / ↑ ${formatBytes(toNonNegNum(txBytes))}`;
+}
+
+function pickDirectionColor(directionId, kind, paletteIdx) {
+  if (kind === 'direct' || directionId === 'direct') {
+    return '#94A3B8';
+  }
+  if (kind === 'local' || directionId === 'local') {
+    return '#64748B';
+  }
+  return CHART_PALETTE[paletteIdx % CHART_PALETTE.length];
+}
+
+function getModalRangeForDays(days) {
+  const d = Number(days);
+  if (d === 1) return MODAL_TIME_RANGES.find((r) => r.hours === 24) || MODAL_TIME_RANGES[2];
+  return (
+    MODAL_TIME_RANGES.find((r) => r.days === d) ||
+    MODAL_TIME_RANGES.find((r) => r.days === 30) ||
+    MODAL_TIME_RANGES[4]
+  );
+}
+
+function getModalRangeByHours(hours) {
+  const h = Number(hours);
+  return (
+    MODAL_TIME_RANGES.find((r) => r.hours === h) ||
+    MODAL_TIME_RANGES.find((r) => r.hours === 720) ||
+    MODAL_TIME_RANGES[4]
+  );
+}
 
 /**
  * Проверяет, соответствует ли клиент текущему фильтру и поисковому запросу.
@@ -109,8 +208,10 @@ export function mountClients(container, ctx = {}) {
   let routes = [];
 
   let activeFilter = 'all';
+  let activeDays = 30;
   let searchQuery = '';
   let unbindDblClick = null;
+  let activeModalCleanup = null;
 
   container.innerHTML = `
     <section class="page-section">
@@ -153,6 +254,17 @@ export function mountClients(container, ctx = {}) {
               `
             ).join('')}
           </div>
+          <div class="time-range-tabs" id="clients-period-tabs" role="group" aria-label="Период трафика клиентов">
+            ${PERIOD_OPTIONS.map(
+              (opt) => `
+                <button
+                  type="button"
+                  class="${opt.days === activeDays ? 'active' : ''}"
+                  data-days="${opt.days}"
+                >${escapeHtml(opt.label)}</button>
+              `
+            ).join('')}
+          </div>
         </div>
         <div class="dblclick-hint">
           ${icon('info')}
@@ -167,7 +279,15 @@ export function mountClients(container, ctx = {}) {
   const syncBtn = /** @type {HTMLButtonElement} */ (container.querySelector('#btn-sync-clients'));
   const searchInput = /** @type {HTMLInputElement} */ (container.querySelector('#clients-search'));
   const chipsContainer = /** @type {HTMLElement} */ (container.querySelector('#clients-filter-chips'));
+  const periodTabs = /** @type {HTMLElement} */ (container.querySelector('#clients-period-tabs'));
   const tableCard = /** @type {HTMLElement} */ (container.querySelector('#clients-table-card'));
+
+  function syncPeriodTabs() {
+    periodTabs.querySelectorAll('button[data-days]').forEach((btn) => {
+      const val = Number(btn.getAttribute('data-days'));
+      btn.classList.toggle('active', val === activeDays);
+    });
+  }
 
   function findClientById(clientId) {
     return clients.find((item) => String(item.id) === String(clientId)) || null;
@@ -217,9 +337,35 @@ export function mountClients(container, ctx = {}) {
   }
 
   function openClientDetailsModal(client) {
+    if (typeof activeModalCleanup === 'function') {
+      activeModalCleanup();
+      activeModalCleanup = null;
+    }
+
     const isOnline = Boolean(client.online);
     const isPresent = client.present_in_amnezia !== false;
     const applicableRoutes = getClientApplicableRoutes(client, routes);
+    const initialRange = getModalRangeForDays(activeDays);
+
+    let modalHours = initialRange.hours;
+    let modalDays = initialRange.days;
+    let modalMetric = 'speed';
+    let modalDir = 'total';
+    let modalClosed = false;
+    let modalReqSeq = 0;
+    let modalChartHandle = null;
+    /** @type {Array<Record<string, any>>} */
+    let modalHistoryItems = [];
+    let modalHistoryGranularity = 'raw';
+    /** @type {Array<Record<string, any>>} */
+    let modalSummaryItems = [];
+
+    const routeNameById = new Map();
+    for (const r of routes) {
+      if (r && r.id) {
+        routeNameById.set(String(r.id), String(r.name || r.id));
+      }
+    }
 
     const routesHtml =
       applicableRoutes.length > 0
@@ -260,6 +406,21 @@ export function mountClients(container, ctx = {}) {
           </div>
         `
         : '<p class="text-secondary" style="margin: 0; font-size: 13px;">Для клиента не настроены пользовательские правила маршрутизации — трафик идёт по правилу по умолчанию (напрямую).</p>';
+
+    const modalTimeButtonsHtml = MODAL_TIME_RANGES.map(
+      (r) =>
+        `<button type="button" class="${r.hours === modalHours ? 'active' : ''}" data-modal-hours="${r.hours}">${escapeHtml(r.label)}</button>`
+    ).join('');
+
+    const modalMetricButtonsHtml = MODAL_CHART_METRICS.map(
+      (m) =>
+        `<button type="button" class="${m.id === modalMetric ? 'active' : ''}" data-modal-metric="${m.id}">${escapeHtml(m.label)}</button>`
+    ).join('');
+
+    const modalDirButtonsHtml = MODAL_CHART_DIRS.map(
+      (d) =>
+        `<button type="button" class="${d.id === modalDir ? 'active' : ''}" data-modal-dir="${d.id}">${escapeHtml(d.label)}</button>`
+    ).join('');
 
     const bodyHtml = `
       ${
@@ -306,13 +467,42 @@ export function mountClients(container, ctx = {}) {
           <div class="kv-val">${escapeHtml(formatHandshakeAge(client.handshake_age_sec))}</div>
         </div>
         <div class="kv-item">
-          <div class="kv-key">Текущая скорость (RX / TX)</div>
-          <div class="kv-val mono">↓ ${escapeHtml(formatMbps(client.rx_mbps))} / ↑ ${escapeHtml(formatMbps(client.tx_mbps))}</div>
+          <div class="kv-key">Текущая скорость (↓ Скачано / ↑ Отдано)</div>
+          <div class="kv-val mono">↓ ${escapeHtml(formatMbps(client.tx_mbps))} / ↑ ${escapeHtml(formatMbps(client.rx_mbps))}</div>
         </div>
         <div class="kv-item">
-          <div class="kv-key">Накопленный трафик</div>
+          <div class="kv-key">Накопленный трафик (${escapeHtml(formatPeriodShort(activeDays))})</div>
           <div class="kv-val mono">${escapeHtml(formatBytes(client.total_bytes))}</div>
-          <div class="cell-sub mono">↓ ${escapeHtml(formatBytes(client.total_rx_bytes))} / ↑ ${escapeHtml(formatBytes(client.total_tx_bytes))}</div>
+          <div class="cell-sub mono">↓ ${escapeHtml(formatBytes(client.total_tx_bytes))} / ↑ ${escapeHtml(formatBytes(client.total_rx_bytes))}</div>
+        </div>
+      </div>
+
+      <div class="form-section">
+        <div class="flex items-center justify-between gap-2 mb-3 flex-wrap">
+          <h3 class="form-section-title" style="margin: 0;">График скорости и объёма по маршрутам</h3>
+          <div class="chart-controls">
+            <div class="time-range-tabs" role="group" aria-label="Временное окно клиента">
+              ${modalTimeButtonsHtml}
+            </div>
+            <div class="time-range-tabs" role="group" aria-label="Метрика графика клиента">
+              ${modalMetricButtonsHtml}
+            </div>
+            <div class="time-range-tabs" role="group" aria-label="Направление трафика клиента">
+              ${modalDirButtonsHtml}
+            </div>
+          </div>
+        </div>
+        <div class="chart-box" data-client-routes-chart>
+          ${renderLoadingState('Загрузка графика маршрутов…')}
+        </div>
+      </div>
+
+      <div class="form-section">
+        <div class="flex items-center justify-between gap-2 mb-3 flex-wrap">
+          <h3 class="form-section-title" style="margin: 0;" data-client-routes-table-title>Трафик по маршрутам (${escapeHtml(formatPeriodShort(modalDays))})</h3>
+        </div>
+        <div data-client-routes-table>
+          ${renderLoadingState('Загрузка статистики по маршрутам…')}
         </div>
       </div>
 
@@ -349,10 +539,402 @@ export function mountClients(container, ctx = {}) {
     openModal({
       title: client.name || client.id || 'Карточка клиента',
       subtitle: `ID: ${client.id || '—'} · VPN IP: ${client.ip || '—'}`,
-      size: 'md',
+      size: 'lg',
       bodyHtml,
       footerHtml: '<button type="button" class="btn btn-secondary" data-modal-close>Закрыть</button>',
       onMount: ({ el, close }) => {
+        const chartEl = /** @type {HTMLElement | null} */ (
+          el.querySelector('[data-client-routes-chart]')
+        );
+        const routesTableEl = /** @type {HTMLElement | null} */ (
+          el.querySelector('[data-client-routes-table]')
+        );
+        const routesTableTitleEl = /** @type {HTMLElement | null} */ (
+          el.querySelector('[data-client-routes-table-title]')
+        );
+
+        let modalObserver = null;
+
+        const destroyModalChart = () => {
+          if (modalChartHandle && typeof modalChartHandle.destroy === 'function') {
+            modalChartHandle.destroy();
+          }
+          modalChartHandle = null;
+        };
+
+        const cleanupModal = () => {
+          if (modalClosed) {
+            return;
+          }
+          modalClosed = true;
+          modalReqSeq += 1;
+          destroyModalChart();
+          if (modalObserver) {
+            modalObserver.disconnect();
+            modalObserver = null;
+          }
+          if (activeModalCleanup === cleanupModal) {
+            activeModalCleanup = null;
+          }
+        };
+
+        activeModalCleanup = cleanupModal;
+
+        const modalRoot = document.getElementById('modal-root');
+        if (modalRoot && typeof MutationObserver === 'function') {
+          modalObserver = new MutationObserver(() => {
+            if (!el.isConnected) {
+              cleanupModal();
+            }
+          });
+          modalObserver.observe(modalRoot, { childList: true });
+        }
+
+        const buildDirectionColors = () => {
+          const orderedIds = [];
+          const metaById = new Map();
+          const register = (id, name, kind) => {
+            const cleanId = String(id || '').trim();
+            if (!cleanId) return;
+            if (!orderedIds.includes(cleanId)) {
+              orderedIds.push(cleanId);
+            }
+            if (!metaById.has(cleanId)) {
+              metaById.set(cleanId, {
+                id: cleanId,
+                name:
+                  name ||
+                  routeNameById.get(cleanId) ||
+                  (cleanId === 'direct'
+                    ? 'Прямой выход (direct)'
+                    : cleanId === 'local'
+                      ? 'Локальный трафик VPN (local)'
+                      : cleanId),
+                kind: kind || (cleanId === 'direct' ? 'direct' : cleanId === 'local' ? 'local' : 'route'),
+              });
+            }
+          };
+
+          for (const item of modalSummaryItems) {
+            if (item && item.direction_id) {
+              register(item.direction_id, item.direction_name, item.kind);
+            }
+          }
+          for (const item of modalHistoryItems) {
+            if (item && item.direction_id) {
+              register(item.direction_id, '', '');
+            }
+          }
+
+          const colorById = new Map();
+          let paletteIdx = 0;
+          for (const id of orderedIds) {
+            const meta = metaById.get(id);
+            const color = pickDirectionColor(id, meta?.kind, paletteIdx);
+            colorById.set(id, color);
+            if (id !== 'direct' && id !== 'local' && meta?.kind !== 'direct' && meta?.kind !== 'local') {
+              paletteIdx += 1;
+            }
+          }
+          return { orderedIds, metaById, colorById };
+        };
+
+        const renderModalChart = () => {
+          if (modalClosed || !chartEl || !el.isConnected) {
+            return;
+          }
+          destroyModalChart();
+
+          const { orderedIds, metaById, colorById } = buildDirectionColors();
+          const pointsByDir = new Map();
+          for (const item of modalHistoryItems) {
+            if (!item || !item.direction_id) continue;
+            const did = String(item.direction_id);
+            if (!pointsByDir.has(did)) {
+              pointsByDir.set(did, []);
+            }
+            pointsByDir.get(did).push(item);
+          }
+
+          const seriesIds = orderedIds.filter((id) => pointsByDir.has(id));
+          for (const id of Array.from(pointsByDir.keys()).sort()) {
+            if (!seriesIds.includes(id)) {
+              seriesIds.push(id);
+            }
+          }
+
+          const series = seriesIds.map((id, idx) => {
+            const meta = metaById.get(id) || { id, name: id, kind: 'route' };
+            const color = colorById.get(id) || pickDirectionColor(id, meta.kind, idx);
+            const pts = pointsByDir.get(id) || [];
+
+            if (modalMetric === 'volume') {
+              return {
+                name: meta.name || id,
+                color,
+                points: pts.map((p) => {
+                  const rxBytes = toNonNegNum(p.rx_bytes);
+                  const txBytes = toNonNegNum(p.tx_bytes);
+                  const totalBytes =
+                    p.total_bytes !== null && p.total_bytes !== undefined
+                      ? toNonNegNum(p.total_bytes)
+                      : rxBytes + txBytes;
+                  const value =
+                    modalDir === 'rx'
+                      ? rxBytes
+                      : modalDir === 'tx'
+                        ? txBytes
+                        : totalBytes;
+                  return {
+                    ts: p.ts,
+                    value,
+                    detail: formatBytesPair(rxBytes, txBytes),
+                  };
+                }),
+              };
+            }
+
+            return {
+              name: meta.name || id,
+              color,
+              points: pts.map((p) => {
+                const rx = toFiniteNum(p.rx_mbps);
+                const tx = toFiniteNum(p.tx_mbps);
+                const totalRaw = toFiniteNum(p.total_mbps);
+                const total =
+                  totalRaw !== null
+                    ? totalRaw
+                    : rx === null && tx === null
+                      ? null
+                      : (rx || 0) + (tx || 0);
+                const value =
+                  modalDir === 'rx' ? rx : modalDir === 'tx' ? tx : total;
+                return {
+                  ts: p.ts,
+                  value,
+                  detail: formatSpeedPair(rx, tx),
+                };
+              }),
+            };
+          });
+
+          const timeFormat =
+            modalHistoryGranularity === 'daily'
+              ? 'date'
+              : modalHours <= 24
+                ? 'time'
+                : 'datetime';
+
+          if (modalMetric === 'volume') {
+            modalChartHandle = renderVolumeBarChart(chartEl, {
+              series,
+              height: 220,
+              stacked: true,
+              timeFormat,
+              emptyText: 'Нет данных об объёме трафика клиента по маршрутам за выбранный период',
+            });
+          } else {
+            modalChartHandle = renderLineChart(chartEl, {
+              series,
+              height: 220,
+              yUnit: 'Мбит/с',
+              yMin: 0,
+              yMax: null,
+              decimals: 2,
+              timeFormat,
+              emptyText: 'Нет данных о скорости клиента по маршрутам за выбранный период',
+            });
+          }
+        };
+
+        const renderModalRoutesTable = () => {
+          if (modalClosed || !routesTableEl || !el.isConnected) {
+            return;
+          }
+          if (routesTableTitleEl) {
+            routesTableTitleEl.textContent = `Трафик по маршрутам (${formatPeriodShort(modalDays)})`;
+          }
+
+          if (!modalSummaryItems.length) {
+            routesTableEl.innerHTML =
+              '<p class="text-secondary" style="margin: 0; font-size: 13px;">Нет данных о трафике по маршрутам за выбранный период.</p>';
+            return;
+          }
+
+          const { colorById } = buildDirectionColors();
+          const totalSum = modalSummaryItems.reduce(
+            (acc, item) => acc + toNonNegNum(item?.total_bytes),
+            0
+          );
+
+          const sorted = modalSummaryItems
+            .map((item, idx) => ({ item, idx }))
+            .sort((a, b) => {
+              const diff = toNonNegNum(b.item?.total_bytes) - toNonNegNum(a.item?.total_bytes);
+              return diff !== 0 ? diff : a.idx - b.idx;
+            });
+
+          const rowsHtml = sorted
+            .map(({ item, idx }) => {
+              const did = String(item?.direction_id || '');
+              const name = String(item?.direction_name || routeNameById.get(did) || did || '—');
+              const actionKey = String(item?.action || '').toLowerCase();
+              const actionLabel =
+                item?.kind === 'direct' || item?.kind === 'local'
+                  ? ''
+                  : DIRECTION_ACTION_LABELS[actionKey] || '';
+              const color = colorById.get(did) || pickDirectionColor(did, item?.kind, idx);
+              const rxMbps = toNonNegNum(item?.rx_mbps);
+              const txMbps = toNonNegNum(item?.tx_mbps);
+              const rxBytes = toNonNegNum(item?.rx_bytes);
+              const txBytes = toNonNegNum(item?.tx_bytes);
+              const totalBytes = toNonNegNum(item?.total_bytes);
+              const sharePct = totalSum > 0 ? (totalBytes / totalSum) * 100 : 0;
+
+              return `
+                <tr>
+                  <td>
+                    <div class="flex items-center gap-2">
+                      <span class="chart-bar-dot" style="background:${color}"></span>
+                      <div>
+                        <div class="cell-primary">${escapeHtml(name)}</div>
+                        ${actionLabel ? `<div class="cell-sub">${escapeHtml(actionLabel)}</div>` : ''}
+                      </div>
+                    </div>
+                  </td>
+                  <td class="mono" style="white-space: nowrap;">
+                    ↓ ${escapeHtml(formatMbps(rxMbps))} <span class="text-muted">/</span> ↑ ${escapeHtml(formatMbps(txMbps))}
+                  </td>
+                  <td class="mono" style="white-space: nowrap;">
+                    ↓ ${escapeHtml(formatBytes(rxBytes))} <span class="text-muted">/</span> ↑ ${escapeHtml(formatBytes(txBytes))}
+                  </td>
+                  <td class="mono text-right">${escapeHtml(formatBytes(totalBytes))}</td>
+                  <td class="mono text-right text-secondary">${sharePct.toFixed(1)}%</td>
+                </tr>
+              `;
+            })
+            .join('');
+
+          routesTableEl.innerHTML = `
+            <div class="client-routes-table-wrap">
+              <table class="data-table client-routes-table">
+                <thead>
+                  <tr>
+                    <th>Маршрут</th>
+                    <th>Скорость (↓ / ↑)</th>
+                    <th>Объём (↓ / ↑)</th>
+                    <th class="text-right">Всего</th>
+                    <th class="text-right">Доля %</th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+          `;
+        };
+
+        const syncModalControls = () => {
+          el.querySelectorAll('[data-modal-hours]').forEach((btn) => {
+            btn.classList.toggle('active', Number(btn.getAttribute('data-modal-hours')) === modalHours);
+          });
+          el.querySelectorAll('[data-modal-metric]').forEach((btn) => {
+            btn.classList.toggle('active', btn.getAttribute('data-modal-metric') === modalMetric);
+          });
+          el.querySelectorAll('[data-modal-dir]').forEach((btn) => {
+            btn.classList.toggle('active', btn.getAttribute('data-modal-dir') === modalDir);
+          });
+        };
+
+        const loadModalAnalytics = async () => {
+          if (modalClosed || !el.isConnected) {
+            return;
+          }
+          const reqId = ++modalReqSeq;
+          const historyParams = {
+            type: 'client_routes',
+            client_id: client.id,
+            ...(modalHours <= 48 ? { hours: modalHours } : { days: modalDays }),
+          };
+
+          if (chartEl && !modalHistoryItems.length) {
+            chartEl.innerHTML = renderLoadingState('Загрузка графика маршрутов…');
+          }
+          if (routesTableEl && !modalSummaryItems.length) {
+            routesTableEl.innerHTML = renderLoadingState('Загрузка статистики по маршрутам…');
+          }
+
+          try {
+            const [histRes, summaryRes] = await Promise.all([
+              api.getMetricsHistory(historyParams),
+              api.getMetricsClientRoutes({ client_id: client.id, days: modalDays }),
+            ]);
+
+            if (modalClosed || reqId !== modalReqSeq || !el.isConnected) {
+              return;
+            }
+
+            modalHistoryItems = Array.isArray(histRes?.items) ? histRes.items : [];
+            modalHistoryGranularity = String(histRes?.granularity || 'raw');
+            modalSummaryItems = Array.isArray(summaryRes?.items) ? summaryRes.items : [];
+
+            renderModalChart();
+            renderModalRoutesTable();
+          } catch (err) {
+            if (modalClosed || reqId !== modalReqSeq || !el.isConnected) {
+              return;
+            }
+            const msg = formatApiError(err);
+            destroyModalChart();
+            if (chartEl) {
+              chartEl.innerHTML = `<div class="chart-empty">${escapeHtml(msg)}</div>`;
+            }
+            if (routesTableEl) {
+              routesTableEl.innerHTML = `<p class="text-danger" style="margin: 0; font-size: 13px;">${escapeHtml(msg)}</p>`;
+            }
+          }
+        };
+
+        el.addEventListener('click', (event) => {
+          const target = event.target;
+          if (!(target instanceof Element)) {
+            return;
+          }
+
+          const hoursBtn = target.closest('[data-modal-hours]');
+          if (hoursBtn && el.contains(hoursBtn)) {
+            const nextHours = Number(hoursBtn.getAttribute('data-modal-hours'));
+            const range = getModalRangeByHours(nextHours);
+            if (range.hours !== modalHours) {
+              modalHours = range.hours;
+              modalDays = range.days;
+              syncModalControls();
+              loadModalAnalytics();
+            }
+            return;
+          }
+
+          const metricBtn = target.closest('[data-modal-metric]');
+          if (metricBtn && el.contains(metricBtn)) {
+            const nextMetric = metricBtn.getAttribute('data-modal-metric');
+            if (nextMetric && nextMetric !== modalMetric) {
+              modalMetric = nextMetric;
+              syncModalControls();
+              renderModalChart();
+            }
+            return;
+          }
+
+          const dirBtn = target.closest('[data-modal-dir]');
+          if (dirBtn && el.contains(dirBtn)) {
+            const nextDir = dirBtn.getAttribute('data-modal-dir');
+            if (nextDir && nextDir !== modalDir) {
+              modalDir = nextDir;
+              syncModalControls();
+              renderModalChart();
+            }
+          }
+        });
+
         const copyBtn = el.querySelector('[data-action="copy-pubkey"]');
         if (copyBtn && client.public_key) {
           copyBtn.addEventListener('click', async () => {
@@ -368,6 +950,7 @@ export function mountClients(container, ctx = {}) {
         const gotoRoutesBtn = el.querySelector('[data-action="goto-routes"]');
         if (gotoRoutesBtn) {
           gotoRoutesBtn.addEventListener('click', () => {
+            cleanupModal();
             close();
             if (typeof ctx.navigate === 'function') {
               ctx.navigate('routes');
@@ -376,6 +959,8 @@ export function mountClients(container, ctx = {}) {
             }
           });
         }
+
+        loadModalAnalytics();
       },
     });
   }
@@ -454,8 +1039,8 @@ export function mountClients(container, ctx = {}) {
               <th>VPN IP</th>
               <th>Статус</th>
               <th>Handshake</th>
-              <th>Скорость</th>
-              <th>Суммарный трафик</th>
+              <th title="↓ Скачано клиентом / ↑ Отдано клиентом">Скорость (↓ / ↑)</th>
+              <th title="↓ Скачано клиентом / ↑ Отдано клиентом">Трафик (${escapeHtml(formatPeriodShort(activeDays))})</th>
               <th class="text-right">Действия</th>
             </tr>
           </thead>
@@ -480,12 +1065,12 @@ export function mountClients(container, ctx = {}) {
                     <td class="mono">${escapeHtml(client.ip || '—')}</td>
                     <td>${badgesHtml}</td>
                     <td>${escapeHtml(formatHandshakeAge(client.handshake_age_sec))}</td>
-                    <td class="mono" style="white-space: nowrap;">
-                      ↓ ${escapeHtml(formatMbps(client.rx_mbps))} <span class="text-muted">/</span> ↑ ${escapeHtml(formatMbps(client.tx_mbps))}
+                    <td class="mono" style="white-space: nowrap;" title="↓ Скачано / ↑ Отдано">
+                      ↓ ${escapeHtml(formatMbps(client.tx_mbps))} <span class="text-muted">/</span> ↑ ${escapeHtml(formatMbps(client.rx_mbps))}
                     </td>
                     <td>
                       <div class="cell-primary mono">${escapeHtml(formatBytes(client.total_bytes))}</div>
-                      <div class="cell-sub mono">↓ ${escapeHtml(formatBytes(client.total_rx_bytes))} / ↑ ${escapeHtml(formatBytes(client.total_tx_bytes))}</div>
+                      <div class="cell-sub mono" title="↓ Скачано / ↑ Отдано">↓ ${escapeHtml(formatBytes(client.total_tx_bytes))} / ↑ ${escapeHtml(formatBytes(client.total_rx_bytes))}</div>
                     </td>
                     <td class="text-right">
                       <div class="row-actions">
@@ -529,7 +1114,7 @@ export function mountClients(container, ctx = {}) {
 
     try {
       const [clientsRes, routesRes] = await Promise.all([
-        api.listClients(),
+        api.listClients({ days: activeDays }),
         api.listRoutes().catch(() => ({ routes: [] })),
       ]);
 
@@ -614,6 +1199,23 @@ export function mountClients(container, ctx = {}) {
     }
   };
 
+  const onPeriodClick = (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    const btn = target.closest('button[data-days]');
+    if (!btn) {
+      return;
+    }
+    const nextDays = Number(btn.getAttribute('data-days'));
+    if (Number.isFinite(nextDays) && nextDays > 0 && nextDays !== activeDays) {
+      activeDays = nextDays;
+      syncPeriodTabs();
+      loadData({ silent: clients.length > 0 });
+    }
+  };
+
   const onTableCardClick = (event) => {
     const target = event.target;
     if (!(target instanceof Element)) {
@@ -651,6 +1253,7 @@ export function mountClients(container, ctx = {}) {
   syncBtn.addEventListener('click', handleSync);
   searchInput.addEventListener('input', onSearchInput);
   chipsContainer.addEventListener('click', onChipsClick);
+  periodTabs.addEventListener('click', onPeriodClick);
   tableCard.addEventListener('click', onTableCardClick);
 
   loadData({ silent: false });
@@ -659,6 +1262,10 @@ export function mountClients(container, ctx = {}) {
     refresh: () => loadData({ silent: true }),
     unmount: () => {
       unmounted = true;
+      if (typeof activeModalCleanup === 'function') {
+        activeModalCleanup();
+        activeModalCleanup = null;
+      }
       if (unbindDblClick) {
         unbindDblClick();
         unbindDblClick = null;
@@ -666,6 +1273,7 @@ export function mountClients(container, ctx = {}) {
       syncBtn.removeEventListener('click', handleSync);
       searchInput.removeEventListener('input', onSearchInput);
       chipsContainer.removeEventListener('click', onChipsClick);
+      periodTabs.removeEventListener('click', onPeriodClick);
       tableCard.removeEventListener('click', onTableCardClick);
     },
   };

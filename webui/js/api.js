@@ -186,14 +186,17 @@ export const api = {
   // Мониторинг и метрики
   getDashboard: () => apiRequest('GET', '/api/dashboard'),
   getMetricsTunnels: () => apiRequest('GET', '/api/metrics/tunnels'),
-  getMetricsClients: () => apiRequest('GET', '/api/metrics/clients'),
+  getMetricsClients: (params) =>
+    apiRequest('GET', '/api/metrics/clients', { query: params }),
+  getMetricsClientRoutes: (params) =>
+    apiRequest('GET', '/api/metrics/client-routes', { query: params }),
   getMetricsRoutes: () => apiRequest('GET', '/api/metrics/routes'),
   getMetricsSystem: () => apiRequest('GET', '/api/metrics/system'),
   getMetricsHistory: (params) =>
     apiRequest('GET', '/api/metrics/history', { query: params }),
 
   // Клиенты
-  listClients: () => apiRequest('GET', '/api/clients'),
+  listClients: (params) => apiRequest('GET', '/api/clients', { query: params }),
   syncClients: () => apiRequest('POST', '/api/clients/sync'),
 
   // Upstream-туннели (interfaces)
