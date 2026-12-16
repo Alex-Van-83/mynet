@@ -17,6 +17,7 @@ from mynet.metrics_db import (
     DETAIL_RETENTION_HOURS,
     INCIDENT_RETENTION_DAYS,
     VALID_CLIENT_ROUTE_GRANULARITIES,
+    VALID_CLIENT_ROUTE_GROUP_BY,
     MetricsDB,
     bytes_delta_to_mbps,
     compute_counter_delta,
@@ -1070,6 +1071,155 @@ class MetricsDBTests(unittest.TestCase):
             self.assertNotIn("cli_old_d", rem_clients)
             self.assertIn("cli_keep_d", rem_clients)
             self.assertIn("cli_1", rem_clients)
+
+    def test_get_client_route_history_group_by_and_multi_filters(self) -> None:
+        self.assertEqual(VALID_CLIENT_ROUTE_GROUP_BY, ("route", "client"))
+
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            t_raw = now - 3600
+            t_5d = now - 5 * 86400
+            t_45d = now - 45 * 86400
+
+            # Seed 3 clients x 3 directions across raw, hourly, and daily windows
+            db.record_client_route_samples_batch(
+                [
+                    (t_raw, "c1", "r1", 100_000, 20_000, 2.0, 0.5),
+                    (t_raw, "c1", "direct", 50_000, 10_000, 1.0, 0.2),
+                    (t_raw, "c1", "local", 999_000, 999_000, 9.0, 9.0),
+                    (t_raw, "c2", "r1", 200_000, 40_000, 4.0, 0.8),
+                    (t_raw, "c2", "direct", 70_000, 30_000, 1.5, 0.5),
+                    (t_raw, "c3", "r1", 500_000, 100_000, 10.0, 2.0),
+                ],
+                write_point=True,
+            )
+            db.record_client_route_samples_batch(
+                [
+                    (t_5d, "c1", "r1", 1_000_000, 200_000, 8.0, 2.0),
+                    (t_5d, "c1", "direct", 500_000, 100_000, 3.0, 1.0),
+                    (t_5d, "c1", "local", 400_000, 50_000, 5.0, 0.5),
+                    (t_5d, "c2", "direct", 600_000, 300_000, 4.0, 1.5),
+                    (t_5d, "c3", "r1", 900_000, 100_000, 7.0, 1.0),
+                ],
+                write_point=False,
+            )
+            db.record_client_route_samples_batch(
+                [
+                    (t_45d, "c1", "r1", 4_000_000, 1_000_000, 12.0, 3.0),
+                    (t_45d, "c1", "direct", 2_000_000, 500_000, 6.0, 1.5),
+                    (t_45d, "c2", "r1", 3_000_000, 750_000, 9.0, 2.5),
+                    (t_45d, "c2", "local", 1_500_000, 250_000, 5.0, 1.0),
+                    (t_45d, "c3", "direct", 8_000_000, 2_000_000, 20.0, 4.0),
+                ],
+                write_point=False,
+            )
+
+            # Invalid group_by raises ValueError
+            with self.assertRaises(ValueError):
+                db.get_client_route_history(group_by="tunnel", now_ts=now)
+
+            # Backward-compatible group_by="route" includes both direction_id and group_id
+            gran_route, route_items = db.get_client_route_history(
+                client_ids=["c1", "c2", " c1 "],
+                direction_ids=["r1", "direct"],
+                group_by="route",
+                hours=24,
+                now_ts=now,
+            )
+            self.assertEqual(gran_route, "raw")
+            self.assertEqual(len(route_items), 2)
+            by_dir = {item["direction_id"]: item for item in route_items}
+            self.assertEqual(by_dir["r1"]["group_id"], "r1")
+            self.assertEqual(by_dir["r1"]["rx_bytes"], 300_000)
+            self.assertEqual(by_dir["r1"]["tx_bytes"], 60_000)
+            self.assertAlmostEqual(by_dir["r1"]["rx_mbps"], 6.0)
+            self.assertEqual(by_dir["direct"]["group_id"], "direct")
+            self.assertEqual(by_dir["direct"]["rx_bytes"], 120_000)
+            self.assertEqual(by_dir["direct"]["tx_bytes"], 40_000)
+
+            # RAW with group_by="client" + multiple client_ids & direction_ids (c3 & local excluded)
+            gran_raw_c, raw_c_items = db.get_client_route_history(
+                client_ids=["c1", "c2"],
+                direction_ids=["r1", "direct"],
+                group_by="client",
+                hours=24,
+                now_ts=now,
+            )
+            self.assertEqual(gran_raw_c, "raw")
+            self.assertEqual([item["client_id"] for item in raw_c_items], ["c1", "c2"])
+            raw_by_cli = {item["client_id"]: item for item in raw_c_items}
+            self.assertEqual(raw_by_cli["c1"]["group_id"], "c1")
+            self.assertNotIn("direction_id", raw_by_cli["c1"])
+            self.assertEqual(raw_by_cli["c1"]["rx_bytes"], 150_000)
+            self.assertEqual(raw_by_cli["c1"]["tx_bytes"], 30_000)
+            self.assertEqual(raw_by_cli["c1"]["total_bytes"], 180_000)
+            self.assertAlmostEqual(raw_by_cli["c1"]["rx_mbps"], 3.0)
+            self.assertAlmostEqual(raw_by_cli["c1"]["tx_mbps"], 0.7)
+            self.assertAlmostEqual(raw_by_cli["c1"]["total_mbps"], 3.7)
+            self.assertEqual(raw_by_cli["c2"]["rx_bytes"], 270_000)
+            self.assertEqual(raw_by_cli["c2"]["tx_bytes"], 70_000)
+            self.assertAlmostEqual(raw_by_cli["c2"]["rx_mbps"], 5.5)
+
+            # HOURLY with group_by="client" + multiple filters (t_5d + t_raw)
+            gran_h_c, h_c_items = db.get_client_route_history(
+                client_id="c1",
+                client_ids=["c2"],
+                direction_id="r1",
+                direction_ids=["direct"],
+                group_by="client",
+                days=7,
+                now_ts=now,
+            )
+            self.assertEqual(gran_h_c, "hourly")
+            h_5d_by_cli = {
+                item["client_id"]: item
+                for item in h_c_items
+                if item["ts"] == utc_hour_ts(t_5d)
+            }
+            self.assertEqual(set(h_5d_by_cli.keys()), {"c1", "c2"})
+            self.assertEqual(h_5d_by_cli["c1"]["group_id"], "c1")
+            self.assertEqual(h_5d_by_cli["c1"]["rx_bytes"], 1_500_000)
+            self.assertEqual(h_5d_by_cli["c1"]["tx_bytes"], 300_000)
+            self.assertEqual(h_5d_by_cli["c1"]["total_bytes"], 1_800_000)
+            self.assertEqual(
+                h_5d_by_cli["c1"]["rx_mbps"],
+                bytes_delta_to_mbps(1_500_000, 3600.0),
+            )
+            self.assertAlmostEqual(h_5d_by_cli["c1"]["max_rx_mbps"], 11.0)
+            self.assertAlmostEqual(h_5d_by_cli["c1"]["max_tx_mbps"], 3.0)
+            self.assertEqual(h_5d_by_cli["c2"]["rx_bytes"], 600_000)
+            self.assertEqual(h_5d_by_cli["c2"]["tx_bytes"], 300_000)
+
+            # DAILY with group_by="client" + multiple filters (c3 and local excluded)
+            gran_d_c, d_c_items = db.get_client_route_history(
+                client_ids=["c1", "c2"],
+                direction_ids=["r1", "direct"],
+                group_by="client",
+                days=90,
+                now_ts=now,
+            )
+            self.assertEqual(gran_d_c, "daily")
+            day_45 = utc_day_from_ts(t_45d)
+            d_45_by_cli = {
+                item["client_id"]: item
+                for item in d_c_items
+                if item["day"] == day_45
+            }
+            self.assertEqual(set(d_45_by_cli.keys()), {"c1", "c2"})
+            self.assertEqual(d_45_by_cli["c1"]["group_id"], "c1")
+            self.assertEqual(d_45_by_cli["c1"]["rx_bytes"], 6_000_000)
+            self.assertEqual(d_45_by_cli["c1"]["tx_bytes"], 1_500_000)
+            self.assertEqual(d_45_by_cli["c1"]["total_bytes"], 7_500_000)
+            self.assertEqual(
+                d_45_by_cli["c1"]["rx_mbps"],
+                bytes_delta_to_mbps(6_000_000, 86400.0),
+            )
+            self.assertAlmostEqual(d_45_by_cli["c1"]["max_rx_mbps"], 18.0)
+            self.assertAlmostEqual(d_45_by_cli["c1"]["max_tx_mbps"], 4.5)
+            # c2 only includes r1 (local excluded)
+            self.assertEqual(d_45_by_cli["c2"]["rx_bytes"], 3_000_000)
+            self.assertEqual(d_45_by_cli["c2"]["tx_bytes"], 750_000)
+            self.assertAlmostEqual(d_45_by_cli["c2"]["max_rx_mbps"], 9.0)
 
 
 if __name__ == "__main__":

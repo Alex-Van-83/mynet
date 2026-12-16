@@ -21,6 +21,7 @@ CLIENT_ROUTE_DAILY_RETENTION_DAYS: int = 90
 VALID_ENTITY_TYPES: tuple[str, ...] = ("tunnel", "client", "route")
 VALID_INCIDENT_REASONS: tuple[str, ...] = ("handshake_timeout", "ping_loss")
 VALID_CLIENT_ROUTE_GRANULARITIES: tuple[str, ...] = ("auto", "raw", "hourly", "daily")
+VALID_CLIENT_ROUTE_GROUP_BY: tuple[str, ...] = ("route", "client")
 
 __all__ = [
     "DETAIL_RETENTION_HOURS",
@@ -32,6 +33,7 @@ __all__ = [
     "VALID_ENTITY_TYPES",
     "VALID_INCIDENT_REASONS",
     "VALID_CLIENT_ROUTE_GRANULARITIES",
+    "VALID_CLIENT_ROUTE_GROUP_BY",
     "MetricsDB",
     "compute_counter_delta",
     "bytes_delta_to_mbps",
@@ -76,6 +78,52 @@ def utc_hour_ts(ts: int | float) -> int:
 def _utc_day_to_ts(day: str) -> int:
     """Return UTC midnight Unix timestamp for a ``YYYY-MM-DD`` calendar date."""
     return int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+
+
+def _normalize_id_filter(
+    single: str | None,
+    multiple: Sequence[str] | None,
+) -> list[str]:
+    """Merge single and multiple ID filters into a trimmed, deduplicated list preserving order."""
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        cleaned = value.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+
+    if single is not None:
+        _add(single)
+    if multiple is not None:
+        if isinstance(multiple, (str, bytes, bytearray)):
+            if isinstance(multiple, str):
+                _add(multiple)
+        else:
+            for item in multiple:
+                _add(item)
+    return result
+
+
+def _append_id_filter_clause(
+    clauses: list[str],
+    params: list[Any],
+    column: str,
+    values: Sequence[str],
+) -> None:
+    """Append an equality or ``IN (...)`` SQL filter clause for ``column``."""
+    if not values:
+        return
+    if len(values) == 1:
+        clauses.append(f"{column} = ?")
+        params.append(values[0])
+    else:
+        placeholders = ", ".join("?" for _ in values)
+        clauses.append(f"{column} IN ({placeholders})")
+        params.extend(values)
 
 
 class MetricsDB:
@@ -1109,7 +1157,10 @@ class MetricsDB:
         self,
         *,
         client_id: str | None = None,
+        client_ids: Sequence[str] | None = None,
         direction_id: str | None = None,
+        direction_ids: Sequence[str] | None = None,
+        group_by: str = "route",
         hours: int | None = None,
         days: int | None = None,
         granularity: str = "auto",
@@ -1121,6 +1172,15 @@ class MetricsDB:
                 f"Invalid granularity {granularity!r}; "
                 f"expected one of {VALID_CLIENT_ROUTE_GRANULARITIES}"
             )
+        if group_by not in VALID_CLIENT_ROUTE_GROUP_BY:
+            raise ValueError(
+                f"Invalid group_by {group_by!r}; "
+                f"expected one of {VALID_CLIENT_ROUTE_GROUP_BY}"
+            )
+
+        filter_clients = _normalize_id_filter(client_id, client_ids)
+        filter_dirs = _normalize_id_filter(direction_id, direction_ids)
+        group_col = "direction_id" if group_by == "route" else "client_id"
 
         now = int(time.time()) if now_ts is None else int(now_ts)
         max_hours = CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24
@@ -1161,192 +1221,147 @@ class MetricsDB:
         if effective == "raw":
             clauses = ["ts >= ?"]
             params: list[Any] = [since_ts]
-            if client_id is not None:
-                clauses.append("client_id = ?")
-                params.append(client_id)
-            if direction_id is not None:
-                clauses.append("direction_id = ?")
-                params.append(direction_id)
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
 
             with self._lock:
                 rows = self._conn.execute(
                     f"""
                     SELECT
                         ts,
-                        direction_id,
+                        {group_col} AS group_key,
                         COALESCE(SUM(rx_bytes_delta), 0) AS rx_bytes,
                         COALESCE(SUM(tx_bytes_delta), 0) AS tx_bytes,
                         COALESCE(SUM(rx_mbps), 0.0) AS rx_mbps,
                         COALESCE(SUM(tx_mbps), 0.0) AS tx_mbps
                     FROM client_route_points
                     WHERE {' AND '.join(clauses)}
-                    GROUP BY ts, direction_id
-                    ORDER BY ts ASC, direction_id ASC
+                    GROUP BY ts, {group_col}
+                    ORDER BY ts ASC, {group_col} ASC
                     """,
                     params,
                 ).fetchall()
 
             for row in rows:
                 ts_val = int(row["ts"])
+                group_id = str(row["group_key"])
                 rx_bytes = int(row["rx_bytes"])
                 tx_bytes = int(row["tx_bytes"])
                 rx_mbps = round(float(row["rx_mbps"]), 4)
                 tx_mbps = round(float(row["tx_mbps"]), 4)
-                items.append(
-                    {
-                        "ts": ts_val,
-                        "day": utc_day_from_ts(ts_val),
-                        "direction_id": str(row["direction_id"]),
-                        "rx_bytes": rx_bytes,
-                        "tx_bytes": tx_bytes,
-                        "total_bytes": rx_bytes + tx_bytes,
-                        "rx_mbps": rx_mbps,
-                        "tx_mbps": tx_mbps,
-                        "total_mbps": round(rx_mbps + tx_mbps, 4),
-                        "max_rx_mbps": rx_mbps,
-                        "max_tx_mbps": tx_mbps,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "ts": ts_val,
+                    "day": utc_day_from_ts(ts_val),
+                    "group_id": group_id,
+                    group_col: group_id,
+                    "rx_bytes": rx_bytes,
+                    "tx_bytes": tx_bytes,
+                    "total_bytes": rx_bytes + tx_bytes,
+                    "rx_mbps": rx_mbps,
+                    "tx_mbps": tx_mbps,
+                    "total_mbps": round(rx_mbps + tx_mbps, 4),
+                    "max_rx_mbps": rx_mbps,
+                    "max_tx_mbps": tx_mbps,
+                }
+                items.append(entry)
 
         elif effective == "hourly":
             since_hour = utc_hour_ts(since_ts)
             clauses = ["hour_ts >= ?"]
             params = [since_hour]
-            if client_id is not None:
-                clauses.append("client_id = ?")
-                params.append(client_id)
-            if direction_id is not None:
-                clauses.append("direction_id = ?")
-                params.append(direction_id)
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
 
             with self._lock:
-                if client_id is not None:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT
-                            hour_ts AS ts,
-                            direction_id,
-                            rx_bytes,
-                            tx_bytes,
-                            total_bytes,
-                            max_rx_mbps,
-                            max_tx_mbps
-                        FROM client_route_hourly
-                        WHERE {' AND '.join(clauses)}
-                        ORDER BY hour_ts ASC, direction_id ASC
-                        """,
-                        params,
-                    ).fetchall()
-                else:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT
-                            hour_ts AS ts,
-                            direction_id,
-                            COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
-                            COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
-                            COALESCE(SUM(total_bytes), 0) AS total_bytes,
-                            COALESCE(SUM(max_rx_mbps), 0.0) AS max_rx_mbps,
-                            COALESCE(SUM(max_tx_mbps), 0.0) AS max_tx_mbps
-                        FROM client_route_hourly
-                        WHERE {' AND '.join(clauses)}
-                        GROUP BY hour_ts, direction_id
-                        ORDER BY hour_ts ASC, direction_id ASC
-                        """,
-                        params,
-                    ).fetchall()
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        hour_ts AS ts,
+                        {group_col} AS group_key,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(SUM(max_rx_mbps), 0.0) AS max_rx_mbps,
+                        COALESCE(SUM(max_tx_mbps), 0.0) AS max_tx_mbps
+                    FROM client_route_hourly
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY hour_ts, {group_col}
+                    ORDER BY hour_ts ASC, {group_col} ASC
+                    """,
+                    params,
+                ).fetchall()
 
             for row in rows:
                 ts_val = int(row["ts"])
+                group_id = str(row["group_key"])
                 rx_bytes = int(row["rx_bytes"])
                 tx_bytes = int(row["tx_bytes"])
                 total_bytes = int(row["total_bytes"])
                 rx_mbps = bytes_delta_to_mbps(rx_bytes, 3600.0)
                 tx_mbps = bytes_delta_to_mbps(tx_bytes, 3600.0)
-                items.append(
-                    {
-                        "ts": ts_val,
-                        "day": utc_day_from_ts(ts_val),
-                        "direction_id": str(row["direction_id"]),
-                        "rx_bytes": rx_bytes,
-                        "tx_bytes": tx_bytes,
-                        "total_bytes": total_bytes,
-                        "rx_mbps": rx_mbps,
-                        "tx_mbps": tx_mbps,
-                        "total_mbps": round(rx_mbps + tx_mbps, 4),
-                        "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
-                        "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
-                    }
-                )
+                entry = {
+                    "ts": ts_val,
+                    "day": utc_day_from_ts(ts_val),
+                    "group_id": group_id,
+                    group_col: group_id,
+                    "rx_bytes": rx_bytes,
+                    "tx_bytes": tx_bytes,
+                    "total_bytes": total_bytes,
+                    "rx_mbps": rx_mbps,
+                    "tx_mbps": tx_mbps,
+                    "total_mbps": round(rx_mbps + tx_mbps, 4),
+                    "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
+                    "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
+                }
+                items.append(entry)
 
         else:  # daily
             clauses = ["day >= ?"]
             params = [since_day]
-            if client_id is not None:
-                clauses.append("client_id = ?")
-                params.append(client_id)
-            if direction_id is not None:
-                clauses.append("direction_id = ?")
-                params.append(direction_id)
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
 
             with self._lock:
-                if client_id is not None:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT
-                            day,
-                            direction_id,
-                            rx_bytes,
-                            tx_bytes,
-                            total_bytes,
-                            max_rx_mbps,
-                            max_tx_mbps
-                        FROM client_route_daily
-                        WHERE {' AND '.join(clauses)}
-                        ORDER BY day ASC, direction_id ASC
-                        """,
-                        params,
-                    ).fetchall()
-                else:
-                    rows = self._conn.execute(
-                        f"""
-                        SELECT
-                            day,
-                            direction_id,
-                            COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
-                            COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
-                            COALESCE(SUM(total_bytes), 0) AS total_bytes,
-                            COALESCE(SUM(max_rx_mbps), 0.0) AS max_rx_mbps,
-                            COALESCE(SUM(max_tx_mbps), 0.0) AS max_tx_mbps
-                        FROM client_route_daily
-                        WHERE {' AND '.join(clauses)}
-                        GROUP BY day, direction_id
-                        ORDER BY day ASC, direction_id ASC
-                        """,
-                        params,
-                    ).fetchall()
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        day,
+                        {group_col} AS group_key,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(SUM(max_rx_mbps), 0.0) AS max_rx_mbps,
+                        COALESCE(SUM(max_tx_mbps), 0.0) AS max_tx_mbps
+                    FROM client_route_daily
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY day, {group_col}
+                    ORDER BY day ASC, {group_col} ASC
+                    """,
+                    params,
+                ).fetchall()
 
             for row in rows:
                 day_str = str(row["day"])
+                group_id = str(row["group_key"])
                 rx_bytes = int(row["rx_bytes"])
                 tx_bytes = int(row["tx_bytes"])
                 total_bytes = int(row["total_bytes"])
                 rx_mbps = bytes_delta_to_mbps(rx_bytes, 86400.0)
                 tx_mbps = bytes_delta_to_mbps(tx_bytes, 86400.0)
-                items.append(
-                    {
-                        "ts": _utc_day_to_ts(day_str),
-                        "day": day_str,
-                        "direction_id": str(row["direction_id"]),
-                        "rx_bytes": rx_bytes,
-                        "tx_bytes": tx_bytes,
-                        "total_bytes": total_bytes,
-                        "rx_mbps": rx_mbps,
-                        "tx_mbps": tx_mbps,
-                        "total_mbps": round(rx_mbps + tx_mbps, 4),
-                        "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
-                        "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
-                    }
-                )
+                entry = {
+                    "ts": _utc_day_to_ts(day_str),
+                    "day": day_str,
+                    "group_id": group_id,
+                    group_col: group_id,
+                    "rx_bytes": rx_bytes,
+                    "tx_bytes": tx_bytes,
+                    "total_bytes": total_bytes,
+                    "rx_mbps": rx_mbps,
+                    "tx_mbps": tx_mbps,
+                    "total_mbps": round(rx_mbps + tx_mbps, 4),
+                    "max_rx_mbps": round(float(row["max_rx_mbps"]), 4),
+                    "max_tx_mbps": round(float(row["max_tx_mbps"]), 4),
+                }
+                items.append(entry)
 
         return effective, items

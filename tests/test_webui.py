@@ -694,7 +694,12 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
         self.assertIn(
             "renderVolumeBarChart",
             charts_exports,
-            "В webui/js/charts.js должен экспортироваться renderVolumeBarChart",
+            "В webui/js/charts.js должен экспортироваться renderVolumeBarChart (обратная совместимость)",
+        )
+        self.assertIn(
+            "renderStackedAreaChart",
+            charts_exports,
+            "В webui/js/charts.js должен экспортироваться renderStackedAreaChart",
         )
 
         api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
@@ -711,14 +716,23 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
 
         dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
         for marker in (
-            "renderVolumeBarChart",
+            "renderStackedAreaChart",
+            "bucketVolumePoints",
             "getMetricsClientRoutes",
-            "data-route-client-select",
+            "data-route-group-by",
+            'data-multiselect="clients"',
+            'data-multiselect="routes"',
+            "group_by",
             "data-chart-client-routes",
             "data-routes-breakdown-scope",
+            "data-routes-breakdown-title",
             "client_routes",
             "90д",
-            "Скорость и объём по маршрутам",
+            "Скорость и объём трафика",
+            "По маршрутам",
+            "По клиентам",
+            "Все клиенты",
+            "Все маршруты",
         ):
             self.assertIn(
                 marker,
@@ -726,10 +740,26 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
                 f"В webui/js/views/dashboard.js отсутствует '{marker}'",
             )
 
+        styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+        for marker in (
+            ".multi-select",
+            ".multi-select-trigger",
+            ".multi-select-dropdown",
+            ".multi-select-header",
+            ".multi-select-list",
+            ".multi-select-option",
+        ):
+            self.assertIn(
+                marker,
+                styles_css,
+                f"В webui/css/styles.css отсутствует стиль '{marker}'",
+            )
+
         clients_js = (WEBUI_DIR / "js" / "views" / "clients.js").read_text(encoding="utf-8")
         for marker in (
             "renderLineChart",
-            "renderVolumeBarChart",
+            "renderStackedAreaChart",
+            "bucketVolumePoints",
             "getMetricsClientRoutes",
             "client_routes",
             "data-days",
@@ -760,6 +790,291 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
                 routes_js,
                 f"В webui/js/views/routes.js отсутствует '{marker}'",
             )
+
+    def test_stacked_area_chart_render_with_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node не найден в PATH")
+
+        probe = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("node недоступен для запуска в текущем окружении")
+
+        module_url = (WEBUI_DIR / "js" / "charts.js").resolve().as_uri()
+        js_script = f"""
+import assert from 'node:assert/strict';
+
+class MockClassList {{
+  constructor(el) {{
+    this.el = el;
+    this._set = new Set();
+  }}
+  _syncFromClassName(str) {{
+    this._set = new Set(String(str || '').split(/\\s+/).filter(Boolean));
+  }}
+  add(...names) {{
+    for (const n of names) this._set.add(n);
+    this.el._className = Array.from(this._set).join(' ');
+  }}
+  remove(...names) {{
+    for (const n of names) this._set.delete(n);
+    this.el._className = Array.from(this._set).join(' ');
+  }}
+  contains(name) {{
+    return this._set.has(name);
+  }}
+}}
+
+class MockElement {{
+  constructor(tagName) {{
+    this.tagName = String(tagName || 'div').toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = new Map();
+    this.style = {{}};
+    this.listeners = new Map();
+    this._innerHTML = '';
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.clientWidth = 640;
+    this.offsetWidth = 180;
+    this.offsetHeight = 80;
+  }}
+  get className() {{ return this._className; }}
+  set className(val) {{
+    this._className = String(val || '');
+    this.classList._syncFromClassName(this._className);
+    this.attrs.set('class', this._className);
+  }}
+  get id() {{ return this.attrs.get('id') || ''; }}
+  set id(val) {{ this.attrs.set('id', String(val || '')); }}
+  get innerHTML() {{ return this._innerHTML; }}
+  set innerHTML(html) {{
+    this._innerHTML = String(html ?? '');
+    this.children = [];
+    if (this._innerHTML) {{
+      parseHtmlInto(this, this._innerHTML);
+    }}
+  }}
+  setAttribute(k, v) {{
+    const key = String(k);
+    const val = String(v);
+    this.attrs.set(key, val);
+    if (key === 'class') {{
+      this._className = val;
+      this.classList._syncFromClassName(val);
+    }}
+    if (key === 'style') {{
+      for (const decl of val.split(';')) {{
+        const [prop, pval] = decl.split(':');
+        if (prop && pval !== undefined) {{
+          this.style[prop.trim()] = pval.trim();
+        }}
+      }}
+    }}
+  }}
+  getAttribute(k) {{
+    return this.attrs.has(String(k)) ? this.attrs.get(String(k)) : null;
+  }}
+  appendChild(child) {{
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }}
+  prepend(child) {{
+    child.parentNode = this;
+    this.children.unshift(child);
+    return child;
+  }}
+  addEventListener(type, fn) {{
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }}
+  dispatch(type, ev = {{}}) {{
+    const list = this.listeners.get(type) || [];
+    for (const fn of list) fn(ev);
+  }}
+  matches(selector) {{
+    if (selector.startsWith('.')) {{
+      return this.classList.contains(selector.slice(1));
+    }}
+    return this.tagName === selector.toUpperCase();
+  }}
+  closest(selector) {{
+    let cur = this;
+    while (cur) {{
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }}
+    return null;
+  }}
+  querySelectorAll(selector) {{
+    const out = [];
+    const walk = (node) => {{
+      for (const ch of node.children) {{
+        if (ch.matches(selector)) out.push(ch);
+        walk(ch);
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  querySelector(selector) {{
+    return this.querySelectorAll(selector)[0] || null;
+  }}
+  getBoundingClientRect() {{
+    return {{ left: 0, top: 0, width: 640, height: 230 }};
+  }}
+}}
+
+function parseHtmlInto(parent, html) {{
+  const tokenRe = /<(\\/?)([a-zA-Z0-9-]+)([^>]*?)(\\/?)>/g;
+  const stack = [parent];
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {{
+    const isClose = m[1] === '/';
+    const tag = m[2];
+    const attrStr = m[3] || '';
+    const selfClose = m[4] === '/';
+    if (isClose) {{
+      if (stack.length > 1) stack.pop();
+      continue;
+    }}
+    const el = new MockElement(tag);
+    const attrRe = /([a-zA-Z0-9_:-]+)="([^"]*)"/g;
+    let am;
+    while ((am = attrRe.exec(attrStr)) !== null) {{
+      el.setAttribute(am[1], am[2]);
+    }}
+    stack[stack.length - 1].appendChild(el);
+    if (!selfClose && !['line', 'circle', 'rect', 'path'].includes(tag.toLowerCase())) {{
+      stack.push(el);
+    }}
+  }}
+}}
+
+const headEl = new MockElement('head');
+globalThis.document = {{
+  head: headEl,
+  createElement: (tag) => new MockElement(tag),
+  getElementById: (id) => headEl.children.find((c) => c.id === id) || null,
+}};
+
+const {{ renderStackedAreaChart, renderVolumeBarChart }} = await import({json.dumps(module_url)});
+assert.equal(typeof renderStackedAreaChart, 'function');
+assert.equal(typeof renderVolumeBarChart, 'function');
+
+// 1. Multi-series stacked render
+const container = new MockElement('div');
+const handle = renderStackedAreaChart(container, {{
+  height: 240,
+  series: [
+    {{
+      name: 'Route A',
+      color: '#38BDF8',
+      points: [
+        {{ ts: 1700000000, value: 1024 * 1024, detail: '↓ 768 КБ / ↑ 256 КБ' }},
+        {{ ts: 1700003600, value: 2 * 1024 * 1024, detail: '↓ 1.50 МБ / ↑ 512 КБ' }},
+        {{ ts: 1700007200, value: 512 * 1024, detail: '↓ 400 КБ / ↑ 112 КБ' }},
+      ],
+    }},
+    {{
+      name: 'Route B',
+      color: '#10B981',
+      points: [
+        {{ ts: 1700000000, value: 2 * 1024 * 1024, detail: '↓ 1.50 МБ / ↑ 512 КБ' }},
+        {{ ts: 1700007200, value: 1024 * 1024, detail: '↓ 800 КБ / ↑ 224 КБ' }},
+      ],
+    }},
+  ],
+}});
+assert.ok(handle && typeof handle.destroy === 'function' && typeof handle.redraw === 'function');
+const stage = container.querySelector('.chart-stage');
+assert.equal(stage.querySelectorAll('.chart-area-layer').length, 2);
+assert.equal(stage.querySelectorAll('.chart-area-line').length, 2);
+assert.equal(stage.querySelectorAll('.chart-hover-dot').length, 2);
+assert.equal(container.querySelectorAll('.chart-legend-item').length, 2);
+
+// Hover on first bucket (x near padLeft)
+const hitArea = stage.querySelector('.chart-hit-area');
+hitArea.dispatch('pointermove', {{ clientX: 70, clientY: 100 }});
+const crosshair = stage.querySelector('.chart-crosshair');
+const tooltip = stage.querySelector('.chart-tooltip');
+assert.equal(crosshair.style.display, '');
+assert.equal(tooltip.style.display, 'block');
+assert.ok(tooltip.innerHTML.includes('Всего'));
+assert.ok(tooltip.innerHTML.includes('3.00 МБ'));
+assert.ok(tooltip.innerHTML.includes('↓ 1.50 МБ / ↑ 512 КБ'));
+// Top visual layer (Route B) must appear before bottom layer (Route A) in tooltip
+assert.ok(tooltip.innerHTML.indexOf('Route B') < tooltip.innerHTML.indexOf('Route A'));
+
+// Hover dots visible and stacked: Route B top Y < Route A top Y (higher on screen)
+const dots = stage.querySelectorAll('.chart-hover-dot');
+const dotA = dots.find((d) => d.getAttribute('data-series-idx') === '0');
+const dotB = dots.find((d) => d.getAttribute('data-series-idx') === '1');
+assert.equal(dotA.style.display, '');
+assert.equal(dotB.style.display, '');
+assert.ok(Number(dotB.getAttribute('cy')) < Number(dotA.getAttribute('cy')));
+
+// Leave hides crosshair, tooltip and dots
+hitArea.dispatch('mouseleave');
+assert.equal(crosshair.style.display, 'none');
+assert.equal(tooltip.style.display, 'none');
+assert.equal(dotA.style.display, 'none');
+
+// 2. Legend click hiding series
+const legend = container.querySelector('.chart-legend');
+const legendButtons = container.querySelectorAll('.chart-legend-item');
+legend.dispatch('click', {{ target: legendButtons[0] }});
+assert.equal(legendButtons[0].classList.contains('is-hidden'), true);
+assert.equal(stage.querySelectorAll('.chart-area-layer').length, 1);
+
+// Hide remaining series -> all-hidden empty state
+legend.dispatch('click', {{ target: legendButtons[1] }});
+assert.ok(stage.innerHTML.includes('Все серии скрыты'));
+
+// Show again
+legend.dispatch('click', {{ target: legendButtons[0] }});
+assert.equal(stage.querySelectorAll('.chart-area-layer').length, 1);
+
+handle.destroy();
+assert.equal(container._mynetChartCleanup, null);
+
+// 3. Single-bucket (1 point) render
+const singleContainer = new MockElement('div');
+const singleHandle = renderStackedAreaChart(singleContainer, {{
+  series: [
+    {{ name: 'Only A', points: [{{ ts: 1700000000, value: 4096, detail: '↓ 3.00 КБ / ↑ 1.00 КБ' }}] }},
+    {{ name: 'Only B', points: [{{ ts: 1700000000, value: 2048, detail: '↓ 1.50 КБ / ↑ 512 Б' }}] }},
+  ],
+}});
+assert.ok(singleHandle);
+const singleStage = singleContainer.querySelector('.chart-stage');
+assert.equal(singleStage.querySelectorAll('.chart-area-layer').length, 2);
+assert.equal(singleStage.querySelectorAll('.chart-area-line').length, 2);
+assert.ok(singleStage.innerHTML.includes('chart-single-dots'));
+singleStage.querySelector('.chart-hit-area').dispatch('pointermove', {{ clientX: 320, clientY: 110 }});
+assert.ok(singleStage.querySelector('.chart-tooltip').innerHTML.includes('6.00 КБ'));
+singleHandle.destroy();
+"""
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"Ошибка smoke-теста renderStackedAreaChart:\n{res.stderr or res.stdout}",
+        )
 
 
 class TestWebUIHTTPServing(unittest.TestCase):
@@ -952,7 +1267,7 @@ class TestWebUIHTTPServing(unittest.TestCase):
         cookie_pair = set_cookie.split(";", 1)[0].strip()
         auth_headers = {"Cookie": cookie_pair}
 
-        # Записываем тестовую метрику «Клиент × Маршрут»
+        # Записываем тестовые метрики «Клиент × Маршрут»
         now_ts = int(time.time())
         self.metrics_db.record_client_route_sample(
             now_ts,
@@ -962,6 +1277,33 @@ class TestWebUIHTTPServing(unittest.TestCase):
             tx_bytes_delta=102_400,
             rx_mbps=3.25,
             tx_mbps=1.15,
+        )
+        self.metrics_db.record_client_route_sample(
+            now_ts,
+            "c1",
+            "direct",
+            rx_bytes_delta=409_600,
+            tx_bytes_delta=51_200,
+            rx_mbps=4.5,
+            tx_mbps=0.5,
+        )
+        self.metrics_db.record_client_route_sample(
+            now_ts,
+            "c1",
+            "route_yt",
+            rx_bytes_delta=819_200,
+            tx_bytes_delta=64_000,
+            rx_mbps=8.0,
+            tx_mbps=0.6,
+        )
+        self.metrics_db.record_client_route_sample(
+            now_ts,
+            "c2",
+            "direct",
+            rx_bytes_delta=153_600,
+            tx_bytes_delta=25_600,
+            rx_mbps=1.8,
+            tx_mbps=0.3,
         )
 
         # GET /api/metrics/client-routes
@@ -987,6 +1329,25 @@ class TestWebUIHTTPServing(unittest.TestCase):
             f"Ожидалась запись cli_smoke/direct в /api/metrics/client-routes: {cr_items}",
         )
 
+        # GET /api/metrics/client-routes?client_id=c1&direction_id=direct
+        status, headers, body = self._raw_get(
+            "/api/metrics/client-routes?client_id=c1&direction_id=direct",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        filtered_cr = json.loads(body.decode("utf-8"))
+        self.assertEqual(filtered_cr.get("client_id"), "c1")
+        self.assertEqual(filtered_cr.get("client_ids"), ["c1"])
+        self.assertEqual(filtered_cr.get("direction_ids"), ["direct"])
+        filtered_items = filtered_cr.get("items")
+        self.assertIsInstance(filtered_items, list)
+        self.assertEqual(len(filtered_items), 1)
+        self.assertEqual(filtered_items[0].get("client_id"), "c1")
+        self.assertEqual(filtered_items[0].get("direction_id"), "direct")
+        self.assertEqual(filtered_items[0].get("rx_bytes"), 409_600)
+        self.assertEqual(filtered_items[0].get("tx_bytes"), 51_200)
+
         # GET /api/metrics/history?type=client_routes&days=90
         status, headers, body = self._raw_get(
             "/api/metrics/history?type=client_routes&days=90",
@@ -1003,12 +1364,35 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertTrue(
             any(
                 item.get("direction_id") == "direct"
-                and item.get("rx_bytes") == 204_800
-                and item.get("tx_bytes") == 102_400
+                and item.get("rx_bytes") == 204_800 + 409_600 + 153_600
+                and item.get("tx_bytes") == 102_400 + 51_200 + 25_600
                 for item in hist_items
             ),
             f"Ожидалась дневная точка direct в /api/metrics/history?type=client_routes&days=90: {hist_items}",
         )
+
+        # GET /api/metrics/history?type=client_routes&group_by=client&client_id=c1&client_id=c2&direction_id=direct
+        status, headers, body = self._raw_get(
+            "/api/metrics/history?type=client_routes&group_by=client&client_id=c1&client_id=c2&direction_id=direct",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        client_hist_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(client_hist_payload.get("type"), "client_routes")
+        self.assertEqual(client_hist_payload.get("group_by"), "client")
+        self.assertEqual(client_hist_payload.get("client_ids"), ["c1", "c2"])
+        self.assertEqual(client_hist_payload.get("direction_ids"), ["direct"])
+        client_hist_items = client_hist_payload.get("items")
+        self.assertIsInstance(client_hist_items, list)
+        by_client = {item.get("client_id"): item for item in client_hist_items}
+        self.assertEqual(set(by_client.keys()), {"c1", "c2"})
+        self.assertEqual(by_client["c1"].get("group_id"), "c1")
+        self.assertEqual(by_client["c1"].get("rx_bytes"), 409_600)
+        self.assertEqual(by_client["c1"].get("tx_bytes"), 51_200)
+        self.assertEqual(by_client["c2"].get("group_id"), "c2")
+        self.assertEqual(by_client["c2"].get("rx_bytes"), 153_600)
+        self.assertEqual(by_client["c2"].get("tx_bytes"), 25_600)
 
 
 if __name__ == "__main__":

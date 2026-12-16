@@ -2509,6 +2509,107 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(r_bad_days.status, 400)
         self.assertEqual(r_bad_days.json()["code"], "INVALID_QUERY_PARAM")
 
+    def test_metrics_client_routes_and_history_group_by_and_multi_filters(self) -> None:
+        _, cookie = self._login()
+
+        ts_recent = self.now_ts - 300
+        self.metrics_db.record_client_route_samples_batch(
+            [
+                (ts_recent, "c1", "r1", 10_000, 2_000, 1.5, 0.3),
+                (ts_recent, "c1", "direct", 5_000, 1_000, 0.5, 0.1),
+                (ts_recent, "c1", "local", 99_000, 99_000, 5.0, 5.0),
+                (ts_recent, "c2", "r1", 20_000, 4_000, 2.5, 0.6),
+                (ts_recent, "c2", "direct", 7_000, 3_000, 0.8, 0.2),
+                (ts_recent, "c3", "r1", 50_000, 10_000, 6.0, 1.0),
+            ],
+            write_point=True,
+        )
+
+        # GET /api/metrics/history?type=client_routes with group_by=client, repeated client_id & comma direction_id
+        r_cli = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&group_by=client"
+            "&client_id=c1&client_id=c2&direction_id=r1,direct&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(r_cli.status, 200)
+        body_cli = r_cli.json()
+        self.assertEqual(body_cli["type"], "client_routes")
+        self.assertEqual(body_cli["group_by"], "client")
+        self.assertIsNone(body_cli["client_id"])
+        self.assertEqual(body_cli["client_ids"], ["c1", "c2"])
+        self.assertIsNone(body_cli["direction_id"])
+        self.assertEqual(body_cli["direction_ids"], ["r1", "direct"])
+        self.assertEqual(body_cli["granularity"], "raw")
+        by_cli = {item["client_id"]: item for item in body_cli["items"]}
+        self.assertEqual(set(by_cli.keys()), {"c1", "c2"})
+        self.assertEqual(by_cli["c1"]["group_id"], "c1")
+        self.assertEqual(by_cli["c1"]["rx_bytes"], 15_000)
+        self.assertEqual(by_cli["c1"]["tx_bytes"], 3_000)
+        self.assertEqual(by_cli["c2"]["rx_bytes"], 27_000)
+        self.assertEqual(by_cli["c2"]["tx_bytes"], 7_000)
+
+        # GET /api/metrics/history?type=client_routes with group_by=route & client_ids / direction_ids aliases
+        r_route = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&group_by=route"
+            "&client_ids=c1,c2,c1&direction_ids=r1&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(r_route.status, 200)
+        body_route = r_route.json()
+        self.assertEqual(body_route["group_by"], "route")
+        self.assertIsNone(body_route["client_id"])
+        self.assertEqual(body_route["client_ids"], ["c1", "c2"])
+        self.assertEqual(body_route["direction_id"], "r1")
+        self.assertEqual(body_route["direction_ids"], ["r1"])
+        self.assertEqual(len(body_route["items"]), 1)
+        self.assertEqual(body_route["items"][0]["direction_id"], "r1")
+        self.assertEqual(body_route["items"][0]["group_id"], "r1")
+        self.assertEqual(body_route["items"][0]["rx_bytes"], 30_000)
+        self.assertEqual(body_route["items"][0]["tx_bytes"], 6_000)
+
+        # Invalid group_by -> 400 INVALID_QUERY_PARAM
+        r_bad_gb = self._request(
+            "GET",
+            "/api/metrics/history?type=client_routes&group_by=bad",
+            cookie=cookie,
+        )
+        self.assertEqual(r_bad_gb.status, 400)
+        bad_gb_body = r_bad_gb.json()
+        self.assertEqual(bad_gb_body["code"], "INVALID_QUERY_PARAM")
+        self.assertEqual(bad_gb_body["details"]["param"], "group_by")
+
+        # GET /api/metrics/client-routes with multiple client_ids & direction_ids
+        r_snap_multi = self._request(
+            "GET",
+            "/api/metrics/client-routes?client_id=c1&client_ids=c2,c1&direction_id=r1,direct&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(r_snap_multi.status, 200)
+        snap_multi = r_snap_multi.json()
+        self.assertIsNone(snap_multi["client_id"])
+        self.assertEqual(snap_multi["client_ids"], ["c1", "c2"])
+        self.assertEqual(snap_multi["direction_ids"], ["r1", "direct"])
+        pairs = {(item["client_id"], item["direction_id"]) for item in snap_multi["items"]}
+        self.assertEqual(pairs, {("c1", "r1"), ("c1", "direct"), ("c2", "r1"), ("c2", "direct")})
+
+        # Single client_id + direction_id preserves single-client semantics and filters by direction
+        r_snap_single = self._request(
+            "GET",
+            "/api/metrics/client-routes?client_id=cli_alice&direction_ids=direct&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(r_snap_single.status, 200)
+        snap_single = r_snap_single.json()
+        self.assertEqual(snap_single["client_id"], "cli_alice")
+        self.assertEqual(snap_single["client_ids"], ["cli_alice"])
+        self.assertEqual(snap_single["direction_ids"], ["direct"])
+        self.assertEqual(
+            [(item["client_id"], item["direction_id"]) for item in snap_single["items"]],
+            [("cli_alice", "direct")],
+        )
+
     def test_clients_and_metrics_clients_days_parameter(self) -> None:
         _, cookie = self._login()
         self.health_monitor.run_once()

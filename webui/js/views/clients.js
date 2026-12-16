@@ -23,7 +23,7 @@ import { icon } from '../icons.js';
 import {
   CHART_PALETTE,
   renderLineChart,
-  renderVolumeBarChart,
+  renderStackedAreaChart,
 } from '../charts.js';
 
 const FILTER_OPTIONS = [
@@ -96,6 +96,63 @@ function formatSpeedPair(rxMbps, txMbps) {
 
 function formatBytesPair(rxBytes, txBytes) {
   return `↓ ${formatBytes(toNonNegNum(rxBytes))} / ↑ ${formatBytes(toNonNegNum(txBytes))}`;
+}
+
+function getVolumeBucketSec(hours, granularity) {
+  if (granularity === 'hourly' || granularity === 'daily') {
+    return 0;
+  }
+  const h = Number(hours);
+  if (granularity === 'raw' || (Number.isFinite(h) && h > 0 && h <= 48)) {
+    if (!Number.isFinite(h) || h <= 0) return 1800;
+    if (h <= 1) return 120;
+    if (h <= 6) return 600;
+    if (h <= 24) return 1800;
+    return 3600;
+  }
+  return 0;
+}
+
+function bucketVolumePoints(pts, bucketSec, dir) {
+  const byBucket = new Map();
+  for (const p of pts) {
+    const rawTs = toFiniteNum(p.ts);
+    if (rawTs === null) continue;
+    const tsSec = Math.abs(rawTs) >= 1e12 ? rawTs / 1000 : rawTs;
+    const bucketTs = Math.floor(tsSec / bucketSec) * bucketSec;
+    const rxBytes = toNonNegNum(p.rx_bytes);
+    const txBytes = toNonNegNum(p.tx_bytes);
+    const totalBytes =
+      p.total_bytes !== null && p.total_bytes !== undefined
+        ? toNonNegNum(p.total_bytes)
+        : rxBytes + txBytes;
+
+    const prev = byBucket.get(bucketTs);
+    if (!prev) {
+      byBucket.set(bucketTs, {
+        ts: bucketTs,
+        rx_bytes: rxBytes,
+        tx_bytes: txBytes,
+        total_bytes: totalBytes,
+      });
+    } else {
+      prev.rx_bytes += rxBytes;
+      prev.tx_bytes += txBytes;
+      prev.total_bytes += totalBytes;
+    }
+  }
+
+  return Array.from(byBucket.values())
+    .sort((a, b) => a.ts - b.ts)
+    .map((b) => {
+      const value =
+        dir === 'rx' ? b.rx_bytes : dir === 'tx' ? b.tx_bytes : b.total_bytes;
+      return {
+        ts: b.ts,
+        value,
+        detail: formatBytesPair(b.rx_bytes, b.tx_bytes),
+      };
+    });
 }
 
 function pickDirectionColor(directionId, kind, paletteIdx) {
@@ -663,34 +720,43 @@ export function mountClients(container, ctx = {}) {
             }
           }
 
+          const volumeBucketSec =
+            modalMetric === 'volume'
+              ? getVolumeBucketSec(modalHours, modalHistoryGranularity)
+              : 0;
+
           const series = seriesIds.map((id, idx) => {
             const meta = metaById.get(id) || { id, name: id, kind: 'route' };
             const color = colorById.get(id) || pickDirectionColor(id, meta.kind, idx);
             const pts = pointsByDir.get(id) || [];
 
             if (modalMetric === 'volume') {
+              const points =
+                volumeBucketSec > 0
+                  ? bucketVolumePoints(pts, volumeBucketSec, modalDir)
+                  : pts.map((p) => {
+                      const rxBytes = toNonNegNum(p.rx_bytes);
+                      const txBytes = toNonNegNum(p.tx_bytes);
+                      const totalBytes =
+                        p.total_bytes !== null && p.total_bytes !== undefined
+                          ? toNonNegNum(p.total_bytes)
+                          : rxBytes + txBytes;
+                      const value =
+                        modalDir === 'rx'
+                          ? rxBytes
+                          : modalDir === 'tx'
+                            ? txBytes
+                            : totalBytes;
+                      return {
+                        ts: p.ts,
+                        value,
+                        detail: formatBytesPair(rxBytes, txBytes),
+                      };
+                    });
               return {
                 name: meta.name || id,
                 color,
-                points: pts.map((p) => {
-                  const rxBytes = toNonNegNum(p.rx_bytes);
-                  const txBytes = toNonNegNum(p.tx_bytes);
-                  const totalBytes =
-                    p.total_bytes !== null && p.total_bytes !== undefined
-                      ? toNonNegNum(p.total_bytes)
-                      : rxBytes + txBytes;
-                  const value =
-                    modalDir === 'rx'
-                      ? rxBytes
-                      : modalDir === 'tx'
-                        ? txBytes
-                        : totalBytes;
-                  return {
-                    ts: p.ts,
-                    value,
-                    detail: formatBytesPair(rxBytes, txBytes),
-                  };
-                }),
+                points,
               };
             }
 
@@ -726,10 +792,9 @@ export function mountClients(container, ctx = {}) {
                 : 'datetime';
 
           if (modalMetric === 'volume') {
-            modalChartHandle = renderVolumeBarChart(chartEl, {
+            modalChartHandle = renderStackedAreaChart(chartEl, {
               series,
               height: 220,
-              stacked: true,
               timeFormat,
               emptyText: 'Нет данных об объёме трафика клиента по маршрутам за выбранный период',
             });

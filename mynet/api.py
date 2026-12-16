@@ -38,6 +38,7 @@ from mynet.metrics_db import (
     DETAIL_RETENTION_HOURS,
     INCIDENT_RETENTION_DAYS,
     VALID_CLIENT_ROUTE_GRANULARITIES,
+    VALID_CLIENT_ROUTE_GROUP_BY,
     VALID_ENTITY_TYPES,
     MetricsDB,
 )
@@ -403,6 +404,26 @@ class MyNetAPIService:
         return cleaned if cleaned else None
 
     @staticmethod
+    def _parse_str_list_query(
+        query: Mapping[str, Sequence[str]],
+        *names: str,
+    ) -> list[str]:
+        """Collect comma-separated and repeated query values, trimming and deduplicating in order."""
+        result: list[str] = []
+        seen: set[str] = set()
+        for name in names:
+            values = query.get(name)
+            if not values:
+                continue
+            for raw in values:
+                for part in str(raw).split(","):
+                    cleaned = part.strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        result.append(cleaned)
+        return result
+
+    @staticmethod
     def _require_str_field(
         body: Mapping[str, Any],
         field_name: str,
@@ -710,7 +731,8 @@ class MyNetAPIService:
         )
 
     def _handle_metrics_client_routes(self, ctx: RequestContext) -> APIResponse:
-        client_id = self._parse_optional_str_query(ctx.query, "client_id")
+        client_ids = self._parse_str_list_query(ctx.query, "client_id", "client_ids")
+        direction_ids = self._parse_str_list_query(ctx.query, "direction_id", "direction_ids")
         days = self._parse_int_query(
             ctx.query,
             "days",
@@ -718,14 +740,23 @@ class MyNetAPIService:
             min_value=1,
             max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
         )
+        single_client_id = client_ids[0] if len(client_ids) == 1 else None
         items = self.health_monitor.get_client_routes_snapshot(
-            client_id=client_id,
+            client_id=single_client_id,
             days=days,
         )
+        if len(client_ids) > 1:
+            client_id_set = set(client_ids)
+            items = [item for item in items if item.get("client_id") in client_id_set]
+        if direction_ids:
+            direction_id_set = set(direction_ids)
+            items = [item for item in items if item.get("direction_id") in direction_id_set]
         return APIResponse(
             status=200,
             body={
-                "client_id": client_id,
+                "client_id": single_client_id,
+                "client_ids": client_ids,
+                "direction_ids": direction_ids,
                 "days": days,
                 "items": items,
             },
@@ -819,8 +850,22 @@ class MyNetAPIService:
             )
 
         if history_type == "client_routes":
-            client_id = self._parse_optional_str_query(ctx.query, "client_id") or entity_id
-            direction_id = self._parse_optional_str_query(ctx.query, "direction_id")
+            client_ids = self._parse_str_list_query(ctx.query, "client_id", "client_ids")
+            if not client_ids and entity_id is not None:
+                client_ids = [entity_id]
+            direction_ids = self._parse_str_list_query(ctx.query, "direction_id", "direction_ids")
+            group_by = self._parse_optional_str_query(ctx.query, "group_by") or "route"
+            if group_by not in VALID_CLIENT_ROUTE_GROUP_BY:
+                raise BadRequestError(
+                    f"Неподдерживаемый параметр group_by: {group_by!r}.",
+                    code="INVALID_QUERY_PARAM",
+                    details={
+                        "param": "group_by",
+                        "value": group_by,
+                        "allowed": list(VALID_CLIENT_ROUTE_GROUP_BY),
+                    },
+                )
+
             granularity = self._parse_optional_str_query(ctx.query, "granularity") or "auto"
             if granularity not in VALID_CLIENT_ROUTE_GRANULARITIES:
                 raise BadRequestError(
@@ -854,8 +899,9 @@ class MyNetAPIService:
                 )
 
             effective_granularity, items = self.metrics_db.get_client_route_history(
-                client_id=client_id,
-                direction_id=direction_id,
+                client_ids=client_ids or None,
+                direction_ids=direction_ids or None,
+                group_by=group_by,
                 hours=hours_opt,
                 days=days_opt,
                 granularity=granularity,
@@ -864,8 +910,11 @@ class MyNetAPIService:
                 status=200,
                 body={
                     "type": "client_routes",
-                    "client_id": client_id,
-                    "direction_id": direction_id,
+                    "group_by": group_by,
+                    "client_id": client_ids[0] if len(client_ids) == 1 else None,
+                    "client_ids": client_ids,
+                    "direction_id": direction_ids[0] if len(direction_ids) == 1 else None,
+                    "direction_ids": direction_ids,
                     "hours": hours_opt,
                     "days": days_opt,
                     "granularity": effective_granularity,

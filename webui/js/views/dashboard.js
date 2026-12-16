@@ -24,7 +24,7 @@ import { icon } from '../icons.js';
 import {
   CHART_PALETTE,
   renderLineChart,
-  renderVolumeBarChart,
+  renderStackedAreaChart,
   renderBarBreakdown,
   renderSystemMetricsChart,
 } from '../charts.js';
@@ -38,6 +38,11 @@ const TIME_RANGES = [
   { hours: 168, days: 7, label: '7д' },
   { hours: 720, days: 30, label: '30д' },
   { hours: 2160, days: 90, label: '90д' },
+];
+
+const ROUTE_GROUP_BY = [
+  { id: 'route', label: 'По маршрутам' },
+  { id: 'client', label: 'По клиентам' },
 ];
 
 const ROUTE_CHART_METRICS = [
@@ -117,6 +122,27 @@ function pickRouteColor(route, idx) {
     return '#64748B';
   }
   return CHART_PALETTE[idx % CHART_PALETTE.length];
+}
+
+function pickClientColor(clientId, idx) {
+  if (clientId === '__other__') {
+    return '#64748B';
+  }
+  return CHART_PALETTE[idx % CHART_PALETTE.length];
+}
+
+function formatRouteActionTag(meta) {
+  if (!meta || typeof meta !== 'object') {
+    return '';
+  }
+  if (meta.kind === 'direct' || meta.id === 'direct') {
+    return 'DIRECT';
+  }
+  if (meta.kind === 'local' || meta.id === 'local') {
+    return 'LOCAL';
+  }
+  const action = String(meta.action || '').trim().toUpperCase();
+  return action || '';
 }
 
 function getTimeRangeConfig(hours) {
@@ -216,72 +242,257 @@ function buildRouteDirectory(dashboard, summaryItems, historyItems) {
   return { metaById, orderedIds, colorById };
 }
 
+function buildClientDirectory(clientsList, summaryItems, historyItems, includeOther = false) {
+  const metaById = new Map();
+  const orderedIds = [];
+
+  const register = (id, meta) => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    if (!orderedIds.includes(cleanId)) {
+      orderedIds.push(cleanId);
+    }
+    const defaultName = cleanId === '__other__' ? 'Прочие клиенты' : cleanId;
+    const existing = metaById.get(cleanId);
+    if (!existing) {
+      metaById.set(cleanId, {
+        id: cleanId,
+        name: String(meta?.name || defaultName),
+        ip: String(meta?.ip || ''),
+        online: Boolean(meta?.online),
+        isOther: cleanId === '__other__',
+      });
+    } else {
+      if ((!existing.name || existing.name === cleanId) && meta?.name) {
+        existing.name = String(meta.name);
+      }
+      if (!existing.ip && meta?.ip) {
+        existing.ip = String(meta.ip);
+      }
+      if (meta?.online && !existing.online) {
+        existing.online = true;
+      }
+    }
+  };
+
+  const clients = Array.isArray(clientsList) ? clientsList : [];
+  for (const c of clients) {
+    if (!c || !c.id) continue;
+    register(c.id, {
+      name: c.name || c.id,
+      ip: c.ip || '',
+      online: Boolean(c.online),
+    });
+  }
+
+  const summaries = Array.isArray(summaryItems) ? summaryItems : [];
+  for (const item of summaries) {
+    if (!item || !item.client_id) continue;
+    const cid = String(item.client_id);
+    register(cid, {
+      name: item.client_name || (cid === '__other__' ? 'Прочие клиенты' : cid),
+    });
+  }
+
+  const history = Array.isArray(historyItems) ? historyItems : [];
+  for (const item of history) {
+    if (!item || !item.client_id) continue;
+    const cid = String(item.client_id);
+    register(cid, {
+      name: cid === '__other__' ? 'Прочие клиенты' : cid,
+    });
+  }
+
+  if (includeOther && !metaById.has('__other__')) {
+    register('__other__', { name: 'Прочие клиенты' });
+  }
+
+  const colorById = new Map();
+  let paletteIdx = 0;
+  for (const id of orderedIds) {
+    if (id === '__other__') {
+      colorById.set(id, '#64748B');
+    } else {
+      colorById.set(id, pickClientColor(id, paletteIdx));
+      paletteIdx += 1;
+    }
+  }
+
+  return { metaById, orderedIds, colorById };
+}
+
+function formatSelectedClientsLabel(selectedIds, clientDir) {
+  if (!Array.isArray(selectedIds) || selectedIds.length === 0) {
+    return 'Все клиенты';
+  }
+  if (selectedIds.length === 1) {
+    const id = selectedIds[0];
+    const meta = clientDir?.metaById?.get(id);
+    return String(meta?.name || (id === '__other__' ? 'Прочие клиенты' : id));
+  }
+  return `Клиенты: ${selectedIds.length}`;
+}
+
+function formatSelectedRoutesLabel(selectedIds, routeDir) {
+  if (!Array.isArray(selectedIds) || selectedIds.length === 0) {
+    return 'Все маршруты';
+  }
+  if (selectedIds.length === 1) {
+    const id = selectedIds[0];
+    const meta = routeDir?.metaById?.get(id);
+    if (meta?.name) {
+      return String(meta.name);
+    }
+    if (id === 'direct') return 'Прямой выход (direct)';
+    if (id === 'local') return 'Локальный трафик VPN (local)';
+    return id;
+  }
+  return `Маршруты: ${selectedIds.length}`;
+}
+
+function getVolumeBucketSec(hours, granularity) {
+  if (granularity === 'hourly' || granularity === 'daily') {
+    return 0;
+  }
+  const h = Number(hours);
+  if (granularity === 'raw' || (Number.isFinite(h) && h > 0 && h <= 48)) {
+    if (!Number.isFinite(h) || h <= 0) return 1800;
+    if (h <= 1) return 120;
+    if (h <= 6) return 600;
+    if (h <= 24) return 1800;
+    return 3600;
+  }
+  return 0;
+}
+
+function bucketVolumePoints(pts, bucketSec, dir) {
+  const byBucket = new Map();
+  for (const p of pts) {
+    const rawTs = toFiniteNumber(p.ts);
+    if (rawTs === null) continue;
+    const tsSec = Math.abs(rawTs) >= 1e12 ? rawTs / 1000 : rawTs;
+    const bucketTs = Math.floor(tsSec / bucketSec) * bucketSec;
+    const rxBytes = toNonNegNumber(p.rx_bytes);
+    const txBytes = toNonNegNumber(p.tx_bytes);
+    const totalBytes =
+      p.total_bytes !== null && p.total_bytes !== undefined
+        ? toNonNegNumber(p.total_bytes)
+        : rxBytes + txBytes;
+
+    const prev = byBucket.get(bucketTs);
+    if (!prev) {
+      byBucket.set(bucketTs, {
+        ts: bucketTs,
+        rx_bytes: rxBytes,
+        tx_bytes: txBytes,
+        total_bytes: totalBytes,
+      });
+    } else {
+      prev.rx_bytes += rxBytes;
+      prev.tx_bytes += txBytes;
+      prev.total_bytes += totalBytes;
+    }
+  }
+
+  return Array.from(byBucket.values())
+    .sort((a, b) => a.ts - b.ts)
+    .map((b) => {
+      const value =
+        dir === 'rx' ? b.rx_bytes : dir === 'tx' ? b.tx_bytes : b.total_bytes;
+      return {
+        ts: b.ts,
+        value,
+        detail: formatBytesPair(b.rx_bytes, b.tx_bytes),
+      };
+    });
+}
+
 function buildClientRoutesChartSeries(
   historyItems,
   dashboard,
   summaryItems,
+  clientsList,
+  groupBy,
   metric,
-  dir
+  dir,
+  hours,
+  granularity
 ) {
-  const { metaById, orderedIds, colorById } = buildRouteDirectory(
-    dashboard,
-    summaryItems,
-    historyItems
-  );
+  const isClientMode = groupBy === 'client';
+  const dirInfo = isClientMode
+    ? buildClientDirectory(clientsList, summaryItems, historyItems)
+    : buildRouteDirectory(dashboard, summaryItems, historyItems);
+  const { metaById, orderedIds, colorById } = dirInfo;
 
-  const pointsByDir = new Map();
+  const pointsByGroup = new Map();
   const rawItems = Array.isArray(historyItems) ? historyItems : [];
   for (const item of rawItems) {
     if (!item || typeof item !== 'object') continue;
-    const did = String(item.direction_id || '').trim();
-    if (!did) continue;
-    if (!pointsByDir.has(did)) {
-      pointsByDir.set(did, []);
+    const groupKey = isClientMode
+      ? String(item.client_id || item.group_id || '').trim()
+      : String(item.direction_id || item.group_id || '').trim();
+    if (!groupKey) continue;
+    if (!pointsByGroup.has(groupKey)) {
+      pointsByGroup.set(groupKey, []);
     }
-    pointsByDir.get(did).push(item);
+    pointsByGroup.get(groupKey).push(item);
   }
 
   const seriesIds = [];
   for (const id of orderedIds) {
-    if (pointsByDir.has(id)) {
+    if (pointsByGroup.has(id)) {
       seriesIds.push(id);
     }
   }
-  for (const id of Array.from(pointsByDir.keys()).sort()) {
+  for (const id of Array.from(pointsByGroup.keys()).sort()) {
     if (!seriesIds.includes(id)) {
       seriesIds.push(id);
     }
   }
 
+  const volumeBucketSec =
+    metric === 'volume' ? getVolumeBucketSec(hours, granularity) : 0;
+
   return seriesIds.map((id, idx) => {
-    const meta = metaById.get(id) || { id, name: id, kind: 'route' };
-    const color = colorById.get(id) || pickRouteColor(meta, idx);
-    const pts = pointsByDir.get(id) || [];
+    const fallbackName = isClientMode && id === '__other__' ? 'Прочие клиенты' : id;
+    const meta = metaById.get(id) || {
+      id,
+      name: fallbackName,
+      kind: isClientMode ? 'client' : 'route',
+    };
+    const color =
+      colorById.get(id) ||
+      (isClientMode ? pickClientColor(id, idx) : pickRouteColor(meta, idx));
+    const pts = pointsByGroup.get(id) || [];
 
     if (metric === 'volume') {
+      const points =
+        volumeBucketSec > 0
+          ? bucketVolumePoints(pts, volumeBucketSec, dir)
+          : pts.map((p) => {
+              const rxBytes = toNonNegNumber(p.rx_bytes);
+              const txBytes = toNonNegNumber(p.tx_bytes);
+              const totalBytes =
+                p.total_bytes !== null && p.total_bytes !== undefined
+                  ? toNonNegNumber(p.total_bytes)
+                  : rxBytes + txBytes;
+              const value =
+                dir === 'rx' ? rxBytes : dir === 'tx' ? txBytes : totalBytes;
+              return {
+                ts: p.ts,
+                value,
+                detail: formatBytesPair(rxBytes, txBytes),
+              };
+            });
       return {
-        name: meta.name || id,
+        name: meta.name || fallbackName,
         color,
-        points: pts.map((p) => {
-          const rxBytes = toNonNegNumber(p.rx_bytes);
-          const txBytes = toNonNegNumber(p.tx_bytes);
-          const totalBytes =
-            p.total_bytes !== null && p.total_bytes !== undefined
-              ? toNonNegNumber(p.total_bytes)
-              : rxBytes + txBytes;
-          const value =
-            dir === 'rx' ? rxBytes : dir === 'tx' ? txBytes : totalBytes;
-          return {
-            ts: p.ts,
-            value,
-            detail: formatBytesPair(rxBytes, txBytes),
-          };
-        }),
+        points,
       };
     }
 
     return {
-      name: meta.name || id,
+      name: meta.name || fallbackName,
       color,
       points: pts.map((p) => {
         const rx = toFiniteNumber(p.rx_mbps);
@@ -796,7 +1007,12 @@ export function mountDashboard(container, ctx = {}) {
     hours: 24,
     tunnelMetric: 'speed',
     systemMode: 'resources',
-    selectedClientId: '',
+    routeGroupBy: 'route',
+    selectedClientIds: [],
+    selectedDirectionIds: [],
+    openDropdown: null,
+    clientSearch: '',
+    routeSearch: '',
     routeChartMetric: 'speed',
     routeChartDir: 'total',
     dashboard: null,
@@ -805,7 +1021,9 @@ export function mountDashboard(container, ctx = {}) {
     clientsList: [],
     clientRoutesSummary: [],
     clientRouteHistory: [],
+    clientRouteHistoryGroupBy: 'route',
     clientRouteGranularity: 'raw',
+    hasOtherClientData: false,
     hasLoaded: false,
     hasLayout: false,
     unmounted: false,
@@ -818,6 +1036,10 @@ export function mountDashboard(container, ctx = {}) {
   let routesChartHandle = null;
   let clientRoutesChartHandle = null;
   let refreshBtnLoading = false;
+  const lastRenderedListHtml = {
+    clients: '',
+    routes: '',
+  };
 
   function destroyCharts() {
     if (tunnelsChartHandle && typeof tunnelsChartHandle.destroy === 'function') {
@@ -918,6 +1140,12 @@ export function mountDashboard(container, ctx = {}) {
         btn.getAttribute('data-system-mode') === state.systemMode
       );
     });
+    container.querySelectorAll('[data-route-group-by]').forEach((btn) => {
+      btn.classList.toggle(
+        'active',
+        btn.getAttribute('data-route-group-by') === state.routeGroupBy
+      );
+    });
     container.querySelectorAll('[data-route-metric]').forEach((btn) => {
       btn.classList.toggle(
         'active',
@@ -932,43 +1160,271 @@ export function mountDashboard(container, ctx = {}) {
     });
   }
 
-  function syncClientSelectOptions() {
-    const selectEl = /** @type {HTMLSelectElement | null} */ (
-      container.querySelector('[data-route-client-select]')
-    );
-    if (!selectEl) {
+  function trackOtherClientPresence(summaryItems, historyItems) {
+    if (state.hasOtherClientData) {
       return;
     }
-    const clients = Array.isArray(state.clientsList) ? state.clientsList : [];
-    const knownIds = new Set();
-    const optionsParts = ['<option value="">Все клиенты</option>'];
+    const summaries = Array.isArray(summaryItems) ? summaryItems : [];
+    for (const item of summaries) {
+      if (item && String(item.client_id || '') === '__other__') {
+        state.hasOtherClientData = true;
+        return;
+      }
+    }
+    const history = Array.isArray(historyItems) ? historyItems : [];
+    for (const item of history) {
+      if (item && String(item.client_id || '') === '__other__') {
+        state.hasOtherClientData = true;
+        return;
+      }
+    }
+  }
 
-    for (const c of clients) {
-      if (!c || !c.id) continue;
-      const cid = String(c.id);
-      if (knownIds.has(cid)) continue;
-      knownIds.add(cid);
-      const name = String(c.name || cid);
-      const ip = c.ip ? ` (${c.ip})` : '';
-      const label = `${name}${ip}`;
-      const selected = cid === state.selectedClientId ? ' selected' : '';
-      optionsParts.push(`<option value="${escapeHtml(cid)}"${selected}>${escapeHtml(label)}</option>`);
+  function getClientDirectory() {
+    const clientHistory =
+      state.clientRouteHistoryGroupBy === 'client' ? state.clientRouteHistory : [];
+    const includeOther =
+      state.hasOtherClientData || state.selectedClientIds.includes('__other__');
+    return buildClientDirectory(
+      state.clientsList,
+      state.clientRoutesSummary,
+      clientHistory,
+      includeOther
+    );
+  }
+
+  function getRouteDirectory() {
+    const routeHistory =
+      state.clientRouteHistoryGroupBy === 'route' ? state.clientRouteHistory : [];
+    return buildRouteDirectory(
+      state.dashboard,
+      state.clientRoutesSummary,
+      routeHistory
+    );
+  }
+
+  function getClientOptions() {
+    const dir = getClientDirectory();
+    const ids = [...dir.orderedIds];
+    for (const selectedId of state.selectedClientIds) {
+      if (selectedId && !ids.includes(selectedId)) {
+        ids.push(selectedId);
+      }
+    }
+    return ids.map((id) => {
+      const meta = dir.metaById.get(id) || {
+        id,
+        name: id === '__other__' ? 'Прочие клиенты' : id,
+        ip: '',
+        online: false,
+        isOther: id === '__other__',
+      };
+      return {
+        id,
+        name: meta.name,
+        sub: meta.ip || (meta.isOther ? 'прочие' : ''),
+        online: Boolean(meta.online),
+        isOther: Boolean(meta.isOther),
+      };
+    });
+  }
+
+  function getRouteOptions() {
+    const dir = getRouteDirectory();
+    const ids = [...dir.orderedIds];
+    if (!ids.includes('direct')) {
+      ids.push('direct');
+    }
+    if (!ids.includes('local')) {
+      ids.push('local');
+    }
+    for (const selectedId of state.selectedDirectionIds) {
+      if (selectedId && !ids.includes(selectedId)) {
+        ids.push(selectedId);
+      }
+    }
+    return ids.map((id, idx) => {
+      const fallbackName =
+        id === 'direct'
+          ? 'Прямой выход (direct)'
+          : id === 'local'
+            ? 'Локальный трафик VPN (local)'
+            : id;
+      const meta = dir.metaById.get(id) || {
+        id,
+        name: fallbackName,
+        kind: id === 'direct' ? 'direct' : id === 'local' ? 'local' : 'route',
+        action: id === 'direct' ? 'direct' : id === 'local' ? 'local' : '',
+      };
+      return {
+        id,
+        name: meta.name || fallbackName,
+        sub: formatRouteActionTag(meta),
+        color: dir.colorById.get(id) || pickRouteColor(meta, idx),
+      };
+    });
+  }
+
+  function syncDropdownOpenState() {
+    for (const kind of ['clients', 'routes']) {
+      const rootEl = container.querySelector(`[data-multiselect="${kind}"]`);
+      const triggerEl = container.querySelector(`[data-multiselect-trigger="${kind}"]`);
+      const dropdownEl = container.querySelector(`[data-multiselect-dropdown="${kind}"]`);
+      const isOpen = state.openDropdown === kind;
+      if (rootEl) {
+        rootEl.classList.toggle('is-open', isOpen);
+      }
+      if (triggerEl) {
+        triggerEl.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      }
+      if (dropdownEl) {
+        dropdownEl.classList.toggle('hidden', !isOpen);
+      }
+    }
+  }
+
+  function syncMultiSelectTrigger(kind) {
+    const isClients = kind === 'clients';
+    const selectedIds = isClients ? state.selectedClientIds : state.selectedDirectionIds;
+    const labelText = isClients
+      ? formatSelectedClientsLabel(selectedIds, getClientDirectory())
+      : formatSelectedRoutesLabel(selectedIds, getRouteDirectory());
+    const hasFilter = selectedIds.length > 0;
+
+    const triggerEl = container.querySelector(`[data-multiselect-trigger="${kind}"]`);
+    const labelEl = container.querySelector(`[data-multiselect-label="${kind}"]`);
+    const countEl = container.querySelector(`[data-multiselect-count="${kind}"]`);
+    const resetEl = /** @type {HTMLButtonElement | null} */ (
+      container.querySelector(`[data-multiselect-reset="${kind}"]`)
+    );
+
+    if (labelEl) {
+      labelEl.textContent = labelText;
+    }
+    if (triggerEl) {
+      triggerEl.classList.toggle('is-filtered', hasFilter);
+      triggerEl.setAttribute('title', labelText);
+    }
+    if (countEl) {
+      countEl.textContent = hasFilter
+        ? `Выбрано: ${selectedIds.length}`
+        : isClients
+          ? 'Все клиенты'
+          : 'Все маршруты';
+    }
+    if (resetEl) {
+      resetEl.disabled = !hasFilter;
+    }
+  }
+
+  function renderMultiSelectList(kind) {
+    const listEl = /** @type {HTMLElement | null} */ (
+      container.querySelector(`[data-multiselect-list="${kind}"]`)
+    );
+    if (!listEl) {
+      return;
     }
 
-    if (state.selectedClientId && !knownIds.has(state.selectedClientId)) {
-      optionsParts.push(
-        `<option value="${escapeHtml(state.selectedClientId)}" selected>${escapeHtml(state.selectedClientId)}</option>`
-      );
+    const isClients = kind === 'clients';
+    const options = isClients ? getClientOptions() : getRouteOptions();
+    const selectedSet = new Set(
+      isClients ? state.selectedClientIds : state.selectedDirectionIds
+    );
+    const searchQuery = String(isClients ? state.clientSearch : state.routeSearch)
+      .trim()
+      .toLowerCase();
+
+    const searchWrapEl = container.querySelector(
+      `[data-multiselect-search-wrap="${kind}"]`
+    );
+    if (searchWrapEl) {
+      const showSearch = options.length > 6 || searchQuery.length > 0;
+      searchWrapEl.classList.toggle('hidden', !showSearch);
     }
 
-    selectEl.innerHTML = optionsParts.join('');
-    selectEl.value = state.selectedClientId;
+    const filtered = searchQuery
+      ? options.filter((opt) => {
+          const haystack = `${opt.name} ${opt.sub} ${opt.id}`.toLowerCase();
+          return haystack.includes(searchQuery);
+        })
+      : options;
+
+    const signature = filtered
+      .map((opt) =>
+        isClients
+          ? `${opt.id}|${opt.name}|${opt.sub}|${opt.online ? 1 : 0}|${opt.isOther ? 1 : 0}`
+          : `${opt.id}|${opt.name}|${opt.sub}|${opt.color || ''}`
+      )
+      .join('\n') || `__empty__:${searchQuery}`;
+
+    if (lastRenderedListHtml[kind] === signature) {
+      listEl.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+        if (input instanceof HTMLInputElement) {
+          input.checked = selectedSet.has(input.value);
+        }
+      });
+      return;
+    }
+
+    let html = '';
+    if (!filtered.length) {
+      html = `<div class="multi-select-empty">${
+        searchQuery
+          ? 'Ничего не найдено'
+          : isClients
+            ? 'Нет доступных клиентов'
+            : 'Нет доступных маршрутов'
+      }</div>`;
+    } else {
+      html = filtered
+        .map((opt) => {
+          const checked = selectedSet.has(opt.id) ? ' checked' : '';
+          let dotHtml = '';
+          if (isClients) {
+            if (!opt.isOther) {
+              dotHtml = `<span class="multi-select-dot ${opt.online ? 'is-online' : 'is-offline'}" title="${opt.online ? 'Онлайн' : 'Офлайн'}"></span>`;
+            }
+          } else if (opt.color) {
+            dotHtml = `<span class="multi-select-dot" style="background:${escapeHtml(opt.color)}"></span>`;
+          }
+          const subHtml = opt.sub
+            ? `<span class="multi-select-option-sub">${escapeHtml(opt.sub)}</span>`
+            : '';
+          return `
+            <label class="multi-select-option" title="${escapeHtml(opt.name)}">
+              <span class="multi-select-option-main">
+                <input type="checkbox" data-multiselect-checkbox="${kind}" value="${escapeHtml(opt.id)}"${checked} />
+                ${dotHtml}
+                <span class="multi-select-option-name">${escapeHtml(opt.name)}</span>
+              </span>
+              ${subHtml}
+            </label>
+          `;
+        })
+        .join('');
+    }
+
+    const prevScrollTop = listEl.scrollTop;
+    listEl.innerHTML = html;
+    listEl.scrollTop = prevScrollTop;
+    lastRenderedListHtml[kind] = signature;
+  }
+
+  function syncMultiSelects() {
+    syncMultiSelectTrigger('clients');
+    syncMultiSelectTrigger('routes');
+    renderMultiSelectList('clients');
+    renderMultiSelectList('routes');
+    syncDropdownOpenState();
   }
 
   function ensureLayout() {
     if (!bodyEl || state.hasLayout) {
       return;
     }
+
+    lastRenderedListHtml.clients = '';
+    lastRenderedListHtml.routes = '';
 
     const tunnelMetricTabsHtml = TUNNEL_METRICS.map(
       (m) =>
@@ -980,6 +1436,11 @@ export function mountDashboard(container, ctx = {}) {
         `<button type="button" class="${m.id === state.systemMode ? 'active' : ''}" data-system-mode="${m.id}">${escapeHtml(m.label)}</button>`
     ).join('');
 
+    const routeGroupByTabsHtml = ROUTE_GROUP_BY.map(
+      (g) =>
+        `<button type="button" class="${g.id === state.routeGroupBy ? 'active' : ''}" data-route-group-by="${g.id}">${escapeHtml(g.label)}</button>`
+    ).join('');
+
     const routeMetricTabsHtml = ROUTE_CHART_METRICS.map(
       (m) =>
         `<button type="button" class="${m.id === state.routeChartMetric ? 'active' : ''}" data-route-metric="${m.id}">${escapeHtml(m.label)}</button>`
@@ -989,6 +1450,9 @@ export function mountDashboard(container, ctx = {}) {
       (d) =>
         `<button type="button" class="${d.id === state.routeChartDir ? 'active' : ''}" data-route-dir="${d.id}">${escapeHtml(d.label)}</button>`
     ).join('');
+
+    const chevronSvg =
+      '<svg class="multi-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
 
     bodyEl.innerHTML = `
       <section class="kpi-grid" data-kpi-grid aria-label="Ключевые показатели"></section>
@@ -1029,17 +1493,63 @@ export function mountDashboard(container, ctx = {}) {
         </div>
       </section>
 
-      <section class="panel-card mb-4" aria-label="Скорость и объём по маршрутам">
+      <section class="panel-card panel-card-overflow mb-4" aria-label="Скорость и объём трафика">
         <div class="panel-header">
-          <h3 class="panel-title">${icon('route')}<span>Скорость и объём по маршрутам</span></h3>
+          <h3 class="panel-title">${icon('route')}<span>Скорость и объём трафика</span></h3>
           <div class="chart-controls">
-            <select class="select-sm" data-route-client-select aria-label="Фильтр по клиенту">
-              <option value="">Все клиенты</option>
-            </select>
-            <div class="time-range-tabs" role="group" aria-label="Метрика графика маршрутов">
+            <div class="time-range-tabs" role="group" aria-label="Группировка графика трафика">
+              ${routeGroupByTabsHtml}
+            </div>
+            <div class="multi-select" data-multiselect="clients">
+              <button
+                type="button"
+                class="multi-select-trigger"
+                data-multiselect-trigger="clients"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-label="Фильтр по клиентам"
+              >
+                <span class="multi-select-trigger-label" data-multiselect-label="clients">Все клиенты</span>
+                ${chevronSvg}
+              </button>
+              <div class="multi-select-dropdown hidden" data-multiselect-dropdown="clients" role="listbox" aria-multiselectable="true">
+                <div class="multi-select-header">
+                  <span class="multi-select-count" data-multiselect-count="clients">Все клиенты</span>
+                  <button type="button" class="multi-select-reset" data-multiselect-reset="clients" disabled>Сбросить (все)</button>
+                </div>
+                <div class="multi-select-search hidden" data-multiselect-search-wrap="clients">
+                  <input type="text" placeholder="Поиск клиента…" data-multiselect-search="clients" autocomplete="off" />
+                </div>
+                <div class="multi-select-list" data-multiselect-list="clients"></div>
+              </div>
+            </div>
+            <div class="multi-select" data-multiselect="routes">
+              <button
+                type="button"
+                class="multi-select-trigger"
+                data-multiselect-trigger="routes"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-label="Фильтр по маршрутам"
+              >
+                <span class="multi-select-trigger-label" data-multiselect-label="routes">Все маршруты</span>
+                ${chevronSvg}
+              </button>
+              <div class="multi-select-dropdown hidden" data-multiselect-dropdown="routes" role="listbox" aria-multiselectable="true">
+                <div class="multi-select-header">
+                  <span class="multi-select-count" data-multiselect-count="routes">Все маршруты</span>
+                  <button type="button" class="multi-select-reset" data-multiselect-reset="routes" disabled>Сбросить (все)</button>
+                </div>
+                <div class="multi-select-search hidden" data-multiselect-search-wrap="routes">
+                  <input type="text" placeholder="Поиск маршрута…" data-multiselect-search="routes" autocomplete="off" />
+                </div>
+                <div class="multi-select-list" data-multiselect-list="routes"></div>
+              </div>
+            </div>
+            <div class="time-range-tabs" role="group" aria-label="Метрика графика трафика">
               ${routeMetricTabsHtml}
             </div>
-            <div class="time-range-tabs" role="group" aria-label="Направление трафика маршрутов">
+            <div class="time-range-tabs" role="group" aria-label="Направление трафика">
               ${routeDirTabsHtml}
             </div>
           </div>
@@ -1053,7 +1563,7 @@ export function mountDashboard(container, ctx = {}) {
         <div class="panel-card">
           <div class="panel-header">
             <div class="flex items-center gap-2 flex-wrap">
-              <h3 class="panel-title">${icon('route')}<span>Распределение трафика по направлениям</span></h3>
+              <h3 class="panel-title">${icon('route')}<span data-routes-breakdown-title>Распределение трафика по маршрутам</span></h3>
               <span class="badge badge-neutral" data-routes-breakdown-scope></span>
             </div>
             <button type="button" class="btn btn-ghost btn-sm" data-nav-routes>
@@ -1113,12 +1623,20 @@ export function mountDashboard(container, ctx = {}) {
     if (!chartEl) {
       return;
     }
+    const historyItems =
+      state.clientRouteHistoryGroupBy === state.routeGroupBy
+        ? state.clientRouteHistory
+        : [];
     const series = buildClientRoutesChartSeries(
-      state.clientRouteHistory,
+      historyItems,
       state.dashboard,
       state.clientRoutesSummary,
+      state.clientsList,
+      state.routeGroupBy,
       state.routeChartMetric,
-      state.routeChartDir
+      state.routeChartDir,
+      state.hours,
+      state.clientRouteGranularity
     );
     const timeFormat =
       state.clientRouteGranularity === 'daily'
@@ -1126,14 +1644,16 @@ export function mountDashboard(container, ctx = {}) {
         : state.hours <= 24
           ? 'time'
           : 'datetime';
+    const isClientMode = state.routeGroupBy === 'client';
 
     if (state.routeChartMetric === 'volume') {
-      clientRoutesChartHandle = renderVolumeBarChart(chartEl, {
+      clientRoutesChartHandle = renderStackedAreaChart(chartEl, {
         series,
         height: 250,
-        stacked: true,
         timeFormat,
-        emptyText: 'Нет данных об объёме трафика по маршрутам за выбранный период',
+        emptyText: isClientMode
+          ? 'Нет данных об объёме трафика по клиентам за выбранный период'
+          : 'Нет данных об объёме трафика по маршрутам за выбранный период',
       });
     } else {
       clientRoutesChartHandle = renderLineChart(chartEl, {
@@ -1144,7 +1664,9 @@ export function mountDashboard(container, ctx = {}) {
         yMax: null,
         decimals: 2,
         timeFormat,
-        emptyText: 'Нет данных о скорости по маршрутам за выбранный период',
+        emptyText: isClientMode
+          ? 'Нет данных о скорости по клиентам за выбранный период'
+          : 'Нет данных о скорости по маршрутам за выбранный период',
       });
     }
   }
@@ -1155,32 +1677,113 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
 
+    const isClientMode = state.routeGroupBy === 'client';
+    const titleEl = container.querySelector('[data-routes-breakdown-title]');
+    if (titleEl) {
+      titleEl.textContent = isClientMode
+        ? 'Распределение трафика по клиентам'
+        : 'Распределение трафика по маршрутам';
+    }
+
+    const clientDir = getClientDirectory();
+    const routeDir = getRouteDirectory();
+
     const rangeCfg = getTimeRangeConfig(state.hours);
     const activeDays = rangeCfg.days;
-    const periodText = activeDays === 1 ? 'За 1д' : `За ${activeDays}д`;
-    const selectedClient = state.selectedClientId
-      ? (state.clientsList || []).find((c) => String(c.id) === state.selectedClientId)
-      : null;
-    const clientLabel = state.selectedClientId
-      ? String(selectedClient?.name || state.selectedClientId)
-      : 'Все клиенты';
+    const periodText = activeDays === 1 ? 'За 24ч' : `За ${activeDays}д`;
+    const clientLabel = formatSelectedClientsLabel(state.selectedClientIds, clientDir);
+    const routeLabel = formatSelectedRoutesLabel(state.selectedDirectionIds, routeDir);
 
     const scopeEl = container.querySelector('[data-routes-breakdown-scope]');
     if (scopeEl) {
-      scopeEl.textContent = `${periodText} · ${clientLabel}`;
+      scopeEl.textContent = `${periodText} · ${clientLabel} · ${routeLabel}`;
     }
-
-    const { metaById, orderedIds, colorById } = buildRouteDirectory(
-      state.dashboard,
-      state.clientRoutesSummary,
-      state.clientRouteHistory
-    );
 
     const summaryList = Array.isArray(state.clientRoutesSummary)
       ? state.clientRoutesSummary
       : [];
+    const hasAnyFilter =
+      state.selectedClientIds.length > 0 || state.selectedDirectionIds.length > 0;
 
-    if (summaryList.length > 0 || state.selectedClientId) {
+    if (isClientMode) {
+      const aggregatedByClient = new Map();
+      for (const item of summaryList) {
+        if (!item || !item.client_id) continue;
+        const cid = String(item.client_id);
+        const prev = aggregatedByClient.get(cid);
+        const rxBytes = toNonNegNumber(item.rx_bytes);
+        const txBytes = toNonNegNumber(item.tx_bytes);
+        const totalBytes =
+          item.total_bytes !== null && item.total_bytes !== undefined
+            ? toNonNegNumber(item.total_bytes)
+            : rxBytes + txBytes;
+        const rxMbps = toNonNegNumber(item.rx_mbps);
+        const txMbps = toNonNegNumber(item.tx_mbps);
+        const totalMbps =
+          item.total_mbps !== null && item.total_mbps !== undefined
+            ? toNonNegNumber(item.total_mbps)
+            : rxMbps + txMbps;
+        const defaultName = cid === '__other__' ? 'Прочие клиенты' : cid;
+
+        if (!prev) {
+          aggregatedByClient.set(cid, {
+            client_id: cid,
+            client_name: clientDir.metaById.get(cid)?.name || item.client_name || defaultName,
+            rx_bytes: rxBytes,
+            tx_bytes: txBytes,
+            total_bytes: totalBytes,
+            rx_mbps: rxMbps,
+            tx_mbps: txMbps,
+            total_mbps: totalMbps,
+          });
+        } else {
+          prev.rx_bytes += rxBytes;
+          prev.tx_bytes += txBytes;
+          prev.total_bytes += totalBytes;
+          prev.rx_mbps += rxMbps;
+          prev.tx_mbps += txMbps;
+          prev.total_mbps += totalMbps;
+        }
+      }
+
+      const orderedSummary = [];
+      for (const id of clientDir.orderedIds) {
+        if (aggregatedByClient.has(id)) {
+          orderedSummary.push(aggregatedByClient.get(id));
+        }
+      }
+      for (const [id, val] of aggregatedByClient.entries()) {
+        if (!clientDir.orderedIds.includes(id)) {
+          orderedSummary.push(val);
+        }
+      }
+
+      const items = orderedSummary.map((entry, idx) => ({
+        label: String(
+          entry.client_name ||
+            (entry.client_id === '__other__' ? 'Прочие клиенты' : entry.client_id) ||
+            `Клиент ${idx + 1}`
+        ),
+        sublabel: formatBytesPair(entry.rx_bytes, entry.tx_bytes),
+        bytes: entry.total_bytes,
+        mbps: entry.total_mbps,
+        color:
+          clientDir.colorById.get(entry.client_id) ||
+          pickClientColor(entry.client_id, idx),
+      }));
+
+      routesChartHandle = renderBarBreakdown(chartEl, {
+        items,
+        emptyText: hasAnyFilter
+          ? 'Нет данных о трафике по клиентам для выбранных фильтров'
+          : 'Нет данных о трафике по клиентам за выбранный период',
+      });
+      return;
+    }
+
+    const { metaById, orderedIds, colorById } = routeDir;
+
+    if (summaryList.length > 0 || hasAnyFilter) {
       const aggregatedByDir = new Map();
       for (const item of summaryList) {
         if (!item || !item.direction_id) continue;
@@ -1245,14 +1848,14 @@ export function mountDashboard(container, ctx = {}) {
 
       routesChartHandle = renderBarBreakdown(chartEl, {
         items,
-        emptyText: state.selectedClientId
-          ? 'Нет данных о трафике клиента за выбранный период'
-          : 'Нет данных о трафике по направлениям за выбранный период',
+        emptyText: hasAnyFilter
+          ? 'Нет данных о трафике по маршрутам для выбранных фильтров'
+          : 'Нет данных о трафике по маршрутам за выбранный период',
       });
       return;
     }
 
-    // Фоллбэк на dashboard.routes при отсутствии данных clientRoutesSummary для «Все клиенты»
+    // Фоллбэк на dashboard.routes при отсутствии данных clientRoutesSummary без фильтров
     const routes = Array.isArray(state.dashboard?.routes)
       ? state.dashboard.routes
       : [];
@@ -1269,7 +1872,7 @@ export function mountDashboard(container, ctx = {}) {
 
     routesChartHandle = renderBarBreakdown(chartEl, {
       items,
-      emptyText: 'Нет данных о трафике по направлениям',
+      emptyText: 'Нет данных о трафике по маршрутам',
     });
   }
 
@@ -1280,7 +1883,7 @@ export function mountDashboard(container, ctx = {}) {
 
     ensureLayout();
     syncMetricTabs();
-    syncClientSelectOptions();
+    syncMultiSelects();
 
     const kpiEl = bodyEl.querySelector('[data-kpi-grid]');
     if (kpiEl) {
@@ -1317,29 +1920,52 @@ export function mountDashboard(container, ctx = {}) {
     renderRoutesBreakdown();
   }
 
+  function buildClientRoutesRequestParams(requestedHours, activeDays) {
+    const clientIdsParam = state.selectedClientIds.length
+      ? state.selectedClientIds
+      : undefined;
+    const directionIdsParam = state.selectedDirectionIds.length
+      ? state.selectedDirectionIds
+      : undefined;
+
+    return {
+      summaryParams: {
+        client_id: clientIdsParam,
+        direction_id: directionIdsParam,
+        days: activeDays,
+      },
+      historyParams: {
+        type: 'client_routes',
+        group_by: state.routeGroupBy,
+        client_id: clientIdsParam,
+        direction_id: directionIdsParam,
+        ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
+      },
+    };
+  }
+
   async function refreshClientRoutesOnly() {
     if (state.unmounted) {
       return;
     }
     const crSeq = ++state.clientRoutesReqSeq;
     const requestedHours = state.hours;
+    const requestedGroupBy = state.routeGroupBy;
     const rangeCfg = getTimeRangeConfig(requestedHours);
     const activeDays = rangeCfg.days;
-    const clientIdParam = state.selectedClientId || undefined;
-    const historyParams = {
-      type: 'client_routes',
-      client_id: clientIdParam,
-      ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
-    };
+    const { summaryParams, historyParams } = buildClientRoutesRequestParams(
+      requestedHours,
+      activeDays
+    );
 
     try {
       const [summaryRes, histRes] = await Promise.all([
         api
-          .getMetricsClientRoutes({ client_id: clientIdParam, days: activeDays })
+          .getMetricsClientRoutes(summaryParams)
           .catch(() => ({ items: [] })),
         api
           .getMetricsHistory(historyParams)
-          .catch(() => ({ items: [], granularity: 'raw' })),
+          .catch(() => ({ items: [], granularity: 'raw', group_by: requestedGroupBy })),
       ]);
 
       if (state.unmounted || crSeq !== state.clientRoutesReqSeq) {
@@ -1348,9 +1974,12 @@ export function mountDashboard(container, ctx = {}) {
 
       state.clientRoutesSummary = Array.isArray(summaryRes?.items) ? summaryRes.items : [];
       state.clientRouteHistory = Array.isArray(histRes?.items) ? histRes.items : [];
+      state.clientRouteHistoryGroupBy = String(histRes?.group_by || requestedGroupBy);
       state.clientRouteGranularity = String(histRes?.granularity || 'raw');
+      trackOtherClientPresence(state.clientRoutesSummary, state.clientRouteHistory);
 
       if (state.hasLayout) {
+        syncMultiSelects();
         renderClientRoutesChart();
         renderRoutesBreakdown();
       }
@@ -1367,15 +1996,14 @@ export function mountDashboard(container, ctx = {}) {
     const reqId = ++state.requestSeq;
     const crSeq = ++state.clientRoutesReqSeq;
     const requestedHours = state.hours;
+    const requestedGroupBy = state.routeGroupBy;
     const rangeCfg = getTimeRangeConfig(requestedHours);
     const activeDays = rangeCfg.days;
     const detailHours = Math.min(requestedHours, DETAIL_RETENTION_HOURS);
-    const clientIdParam = state.selectedClientId || undefined;
-    const clientRouteHistoryParams = {
-      type: 'client_routes',
-      client_id: clientIdParam,
-      ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
-    };
+    const { summaryParams, historyParams } = buildClientRoutesRequestParams(
+      requestedHours,
+      activeDays
+    );
 
     if (!silent) {
       setRefreshButtonLoading(true);
@@ -1400,11 +2028,11 @@ export function mountDashboard(container, ctx = {}) {
         api.getMetricsHistory({ type: 'system', hours: detailHours }),
         api.listClients({ days: activeDays }).catch(() => ({ clients: [] })),
         api
-          .getMetricsClientRoutes({ client_id: clientIdParam, days: activeDays })
+          .getMetricsClientRoutes(summaryParams)
           .catch(() => ({ items: [] })),
         api
-          .getMetricsHistory(clientRouteHistoryParams)
-          .catch(() => ({ items: [], granularity: 'raw' })),
+          .getMetricsHistory(historyParams)
+          .catch(() => ({ items: [], granularity: 'raw', group_by: requestedGroupBy })),
       ]);
 
       if (state.unmounted || reqId !== state.requestSeq) {
@@ -1422,7 +2050,11 @@ export function mountDashboard(container, ctx = {}) {
         state.clientRouteHistory = Array.isArray(clientRouteHistRes?.items)
           ? clientRouteHistRes.items
           : [];
+        state.clientRouteHistoryGroupBy = String(
+          clientRouteHistRes?.group_by || requestedGroupBy
+        );
         state.clientRouteGranularity = String(clientRouteHistRes?.granularity || 'raw');
+        trackOtherClientPresence(state.clientRoutesSummary, state.clientRouteHistory);
       }
       state.hasLoaded = true;
 
@@ -1468,21 +2100,106 @@ export function mountDashboard(container, ctx = {}) {
 
   function handleChange(event) {
     const target = event.target;
-    if (!(target instanceof HTMLSelectElement)) {
+    if (!(target instanceof HTMLInputElement)) {
       return;
     }
-    if (target.matches('[data-route-client-select]') && container.contains(target)) {
-      const nextClientId = target.value || '';
-      if (nextClientId !== state.selectedClientId) {
-        state.selectedClientId = nextClientId;
-        refreshClientRoutesOnly();
+    const kind = target.getAttribute('data-multiselect-checkbox');
+    if (!kind || !container.contains(target)) {
+      return;
+    }
+    const itemId = target.value;
+    if (!itemId) {
+      return;
+    }
+    const currentList =
+      kind === 'clients' ? state.selectedClientIds : state.selectedDirectionIds;
+    const nextList = target.checked
+      ? currentList.includes(itemId)
+        ? currentList
+        : [...currentList, itemId]
+      : currentList.filter((id) => id !== itemId);
+
+    if (kind === 'clients') {
+      state.selectedClientIds = nextList;
+    } else if (kind === 'routes') {
+      state.selectedDirectionIds = nextList;
+    } else {
+      return;
+    }
+
+    syncMultiSelectTrigger(kind);
+    renderMultiSelectList(kind);
+    refreshClientRoutesOnly();
+  }
+
+  function handleInput(event) {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement)) {
+      return;
+    }
+    const kind = target.getAttribute('data-multiselect-search');
+    if (!kind || !container.contains(target)) {
+      return;
+    }
+    if (kind === 'clients') {
+      state.clientSearch = target.value || '';
+      renderMultiSelectList('clients');
+    } else if (kind === 'routes') {
+      state.routeSearch = target.value || '';
+      renderMultiSelectList('routes');
+    }
+  }
+
+  function handleDocumentClick(event) {
+    if (!state.openDropdown) {
+      return;
+    }
+    const target = event.target;
+    if (target instanceof Element) {
+      const insideMultiSelect = target.closest('[data-multiselect]');
+      if (insideMultiSelect && container.contains(insideMultiSelect)) {
+        return;
       }
+    }
+    state.openDropdown = null;
+    syncDropdownOpenState();
+  }
+
+  function handleDocumentKeydown(event) {
+    if (event.key === 'Escape' && state.openDropdown) {
+      state.openDropdown = null;
+      syncDropdownOpenState();
     }
   }
 
   function handleClick(event) {
     const target = event.target;
     if (!(target instanceof Element)) {
+      return;
+    }
+
+    const triggerBtn = target.closest('[data-multiselect-trigger]');
+    if (triggerBtn && container.contains(triggerBtn)) {
+      const kind = triggerBtn.getAttribute('data-multiselect-trigger');
+      if (kind === 'clients' || kind === 'routes') {
+        state.openDropdown = state.openDropdown === kind ? null : kind;
+        syncMultiSelects();
+      }
+      return;
+    }
+
+    const resetBtn = target.closest('[data-multiselect-reset]');
+    if (resetBtn && container.contains(resetBtn)) {
+      const kind = resetBtn.getAttribute('data-multiselect-reset');
+      if (kind === 'clients' && state.selectedClientIds.length > 0) {
+        state.selectedClientIds = [];
+        syncMultiSelects();
+        refreshClientRoutesOnly();
+      } else if (kind === 'routes' && state.selectedDirectionIds.length > 0) {
+        state.selectedDirectionIds = [];
+        syncMultiSelects();
+        refreshClientRoutesOnly();
+      }
       return;
     }
 
@@ -1521,6 +2238,21 @@ export function mountDashboard(container, ctx = {}) {
         state.systemMode = nextMode;
         syncMetricTabs();
         renderSystemChart();
+      }
+      return;
+    }
+
+    const routeGroupBtn = target.closest('[data-route-group-by]');
+    if (routeGroupBtn && container.contains(routeGroupBtn)) {
+      const nextGroupBy = routeGroupBtn.getAttribute('data-route-group-by');
+      if (
+        (nextGroupBy === 'route' || nextGroupBy === 'client') &&
+        nextGroupBy !== state.routeGroupBy
+      ) {
+        state.routeGroupBy = nextGroupBy;
+        syncMetricTabs();
+        renderRoutesBreakdown();
+        refreshClientRoutesOnly();
       }
       return;
     }
@@ -1565,6 +2297,9 @@ export function mountDashboard(container, ctx = {}) {
 
   container.addEventListener('click', handleClick);
   container.addEventListener('change', handleChange);
+  container.addEventListener('input', handleInput);
+  document.addEventListener('click', handleDocumentClick);
+  document.addEventListener('keydown', handleDocumentKeydown);
   refresh(false);
 
   return {
@@ -1575,6 +2310,9 @@ export function mountDashboard(container, ctx = {}) {
       state.clientRoutesReqSeq += 1;
       container.removeEventListener('click', handleClick);
       container.removeEventListener('change', handleChange);
+      container.removeEventListener('input', handleInput);
+      document.removeEventListener('click', handleDocumentClick);
+      document.removeEventListener('keydown', handleDocumentKeydown);
       destroyCharts();
       container.innerHTML = '';
     },
