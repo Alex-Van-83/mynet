@@ -391,9 +391,10 @@ class TestMyNetAPI(unittest.TestCase):
             session_ttl=3600,
         )
 
-        # Fake /proc directory for HealthMonitor system metrics
+        # Fake /proc and /host/sys/class/net directories for HealthMonitor system metrics
         self.proc_dir = self.tmp_dir / "proc"
         self.proc_dir.mkdir()
+        self.host_sys_net_dir = self.tmp_dir / "host_sys_net"
         (self.proc_dir / "loadavg").write_text("0.42 0.35 0.28 1/120 1234\n", encoding="utf-8")
         (self.proc_dir / "meminfo").write_text(
             "MemTotal:        2048000 kB\n"
@@ -503,6 +504,7 @@ class TestMyNetAPI(unittest.TestCase):
             self.metrics_db,
             env=self.env,
             proc_root=self.proc_dir,
+            host_sys_net_root=self.host_sys_net_dir,
             time_fn=lambda: float(self.now_ts),
         )
 
@@ -655,6 +657,8 @@ class TestMyNetAPI(unittest.TestCase):
             ("GET", "/api/status"),
             ("POST", "/api/apply"),
             ("GET", "/api/diagnostics"),
+            ("GET", "/api/system/network"),
+            ("PUT", "/api/system/network"),
         ]
         for method, path in protected:
             with self.subTest(method=method, path=path):
@@ -998,11 +1002,18 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(r_routes.status, 200)
         self.assertEqual(len(r_routes.json()["items"]), 1)
 
-        # type=system
+        # type=system (safe even before any HealthMonitor tick)
         r_sys = self._request("GET", "/api/metrics/history?type=system&hours=12", cookie=cookie)
         self.assertEqual(r_sys.status, 200)
-        self.assertEqual(len(r_sys.json()["items"]), 1)
-        self.assertAlmostEqual(r_sys.json()["items"][0]["cpu_pct"], 42.75)
+        sys_hist_body = r_sys.json()
+        self.assertEqual(sys_hist_body["type"], "system")
+        self.assertEqual(sys_hist_body["hours"], 12)
+        self.assertIsNone(sys_hist_body["net_iface"])
+        self.assertIsNone(sys_hist_body["net_source"])
+        self.assertIsNone(sys_hist_body["net_capacity_mbps"])
+        self.assertEqual(sys_hist_body["net_capacity_source"], "unknown")
+        self.assertEqual(len(sys_hist_body["items"]), 1)
+        self.assertAlmostEqual(sys_hist_body["items"][0]["cpu_pct"], 42.75)
 
         # type=daily + clamping days=999 -> 90
         r_daily = self._request(
@@ -1093,6 +1104,259 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertIsNone(items[0]["cpu_pct"])
         self.assertEqual(items[1]["cpu_pct"], 25.0)
+
+    def _write_host_sys_net_iface(
+        self,
+        iface: str,
+        *,
+        rx_bytes: int,
+        tx_bytes: int,
+        speed: str | None = None,
+        operstate: str = "up",
+        has_device: bool = True,
+    ) -> None:
+        iface_dir = self.host_sys_net_dir / iface
+        stats_dir = iface_dir / "statistics"
+        stats_dir.mkdir(parents=True, exist_ok=True)
+        (stats_dir / "rx_bytes").write_text(f"{rx_bytes}\n", encoding="utf-8")
+        (stats_dir / "tx_bytes").write_text(f"{tx_bytes}\n", encoding="utf-8")
+        (iface_dir / "operstate").write_text(f"{operstate}\n", encoding="utf-8")
+        if has_device:
+            (iface_dir / "device").mkdir(exist_ok=True)
+        speed_path = iface_dir / "speed"
+        if speed is None:
+            if speed_path.exists():
+                speed_path.unlink()
+        else:
+            speed_path.write_text(f"{speed}\n", encoding="utf-8")
+
+    def test_system_network_endpoints_and_history_metadata(self) -> None:
+        _, cookie = self._login()
+
+        # 1. Cold start (before any HealthMonitor tick): detects host NIC from /host/sys/class/net
+        self._write_host_sys_net_iface(
+            "eth0",
+            rx_bytes=1_000_000,
+            tx_bytes=500_000,
+            speed="1000",
+        )
+        cold_get = self._request("GET", "/api/system/network", cookie=cookie)
+        self.assertEqual(cold_get.status, 200)
+        cold_body = cold_get.json()
+        self.assertEqual(cold_body["server"], {"network_capacity_mbps": None})
+        self.assertEqual(cold_body["runtime"]["net_iface"], "eth0")
+        self.assertEqual(cold_body["runtime"]["net_source"], "host")
+        self.assertEqual(cold_body["runtime"]["net_link_speed_mbps"], 1000.0)
+        self.assertEqual(cold_body["runtime"]["net_capacity_mbps"], 1000.0)
+        self.assertEqual(cold_body["runtime"]["net_capacity_source"], "detected")
+        self.assertIsNone(cold_body["runtime"]["env_capacity_mbps"])
+        self.assertIsNone(cold_body["runtime"]["net_rx_mbps"])
+        self.assertIsNone(cold_body["runtime"]["net_tx_mbps"])
+        self.assertIsNone(cold_body["runtime"]["net_total_mbps"])
+        self.assertIsNone(cold_body["runtime"]["net_used_pct"])
+
+        # 2. Tick 1 (baseline) + Tick 2 (+125 MB RX, +62.5 MB TX over 10s -> 100 / 50 Mbps)
+        self.health_monitor.run_once()
+        self.now_ts += 10
+        self.runner.now_ts = self.now_ts
+        self._write_host_sys_net_iface(
+            "eth0",
+            rx_bytes=1_000_000 + 125_000_000,
+            tx_bytes=500_000 + 62_500_000,
+            speed="1000",
+        )
+        self.health_monitor.run_once()
+
+        # Check live metrics in /api/metrics/system and /api/dashboard
+        sys_before = self._request("GET", "/api/metrics/system", cookie=cookie)
+        self.assertEqual(sys_before.status, 200)
+        sys_snap = sys_before.json()["system"]
+        self.assertEqual(sys_snap["net_iface"], "eth0")
+        self.assertEqual(sys_snap["net_source"], "host")
+        self.assertEqual(sys_snap["net_rx_mbps"], 100.0)
+        self.assertEqual(sys_snap["net_tx_mbps"], 50.0)
+        self.assertEqual(sys_snap["net_total_mbps"], 150.0)
+        self.assertEqual(sys_snap["net_link_speed_mbps"], 1000.0)
+        self.assertEqual(sys_snap["net_capacity_mbps"], 1000.0)
+        self.assertEqual(sys_snap["net_capacity_source"], "detected")
+        self.assertEqual(sys_snap["net_used_pct"], 10.0)
+
+        dash_before = self._request("GET", "/api/dashboard", cookie=cookie)
+        self.assertEqual(dash_before.status, 200)
+        self.assertEqual(dash_before.json()["system"]["net_capacity_mbps"], 1000.0)
+        self.assertEqual(dash_before.json()["system"]["net_used_pct"], 10.0)
+
+        # 3. PUT /api/system/network -> persists setting, refreshes runtime immediately,
+        # recalculates net_used_pct in /api/metrics/system & /api/dashboard, and NEVER calls apply_engine.apply()
+        with (
+            mock.patch.object(
+                self.apply_engine,
+                "apply",
+                wraps=self.apply_engine.apply,
+            ) as spy_apply,
+            mock.patch.object(
+                self.apply_engine,
+                "apply_routing_only",
+                wraps=self.apply_engine.apply_routing_only,
+            ) as spy_apply_routing,
+        ):
+            put_resp = self._request(
+                "PUT",
+                "/api/system/network",
+                json_body={"network_capacity_mbps": 500},
+                cookie=cookie,
+            )
+            self.assertEqual(put_resp.status, 200)
+            put_body = put_resp.json()
+            self.assertTrue(put_body["ok"])
+            self.assertEqual(put_body["server"], {"network_capacity_mbps": 500})
+            self.assertEqual(put_body["runtime"]["net_capacity_mbps"], 500.0)
+            self.assertEqual(put_body["runtime"]["net_capacity_source"], "manual")
+            self.assertEqual(put_body["runtime"]["net_rx_mbps"], 100.0)
+            self.assertEqual(put_body["runtime"]["net_tx_mbps"], 50.0)
+            self.assertEqual(put_body["runtime"]["net_total_mbps"], 150.0)
+            self.assertEqual(put_body["runtime"]["net_used_pct"], 20.0)
+            spy_apply.assert_not_called()
+            spy_apply_routing.assert_not_called()
+
+        self.assertEqual(self.store.get_server_settings(), {"network_capacity_mbps": 500})
+
+        # Immediate recalculation reflected in /api/metrics/system, /api/dashboard, and GET /api/system/network
+        sys_after = self._request("GET", "/api/metrics/system", cookie=cookie)
+        self.assertEqual(sys_after.status, 200)
+        self.assertEqual(sys_after.json()["system"]["net_capacity_mbps"], 500.0)
+        self.assertEqual(sys_after.json()["system"]["net_capacity_source"], "manual")
+        self.assertEqual(sys_after.json()["system"]["net_used_pct"], 20.0)
+
+        dash_after = self._request("GET", "/api/dashboard", cookie=cookie)
+        self.assertEqual(dash_after.status, 200)
+        self.assertEqual(dash_after.json()["system"]["net_capacity_mbps"], 500.0)
+        self.assertEqual(dash_after.json()["system"]["net_capacity_source"], "manual")
+        self.assertEqual(dash_after.json()["system"]["net_used_pct"], 20.0)
+
+        get_after = self._request("GET", "/api/system/network", cookie=cookie)
+        self.assertEqual(get_after.status, 200)
+        self.assertEqual(get_after.json()["server"], {"network_capacity_mbps": 500})
+        self.assertEqual(get_after.json()["runtime"]["net_capacity_mbps"], 500.0)
+        self.assertEqual(get_after.json()["runtime"]["net_capacity_source"], "manual")
+        self.assertEqual(get_after.json()["runtime"]["net_used_pct"], 20.0)
+
+        # Wrapped payload {"server": {"network_capacity_mbps": ...}} is also supported
+        put_wrapped = self._request(
+            "PUT",
+            "/api/system/network",
+            json_body={"server": {"network_capacity_mbps": 250}},
+            cookie=cookie,
+        )
+        self.assertEqual(put_wrapped.status, 200)
+        self.assertEqual(put_wrapped.json()["server"], {"network_capacity_mbps": 250})
+        self.assertEqual(put_wrapped.json()["runtime"]["net_capacity_mbps"], 250.0)
+        self.assertEqual(put_wrapped.json()["runtime"]["net_capacity_source"], "manual")
+        self.assertEqual(put_wrapped.json()["runtime"]["net_used_pct"], 40.0)
+
+        # 4. GET /api/metrics/history?type=system returns root network metadata and item net_* fields
+        hist_resp = self._request("GET", "/api/metrics/history?type=system&hours=12", cookie=cookie)
+        self.assertEqual(hist_resp.status, 200)
+        hist_body = hist_resp.json()
+        self.assertEqual(hist_body["type"], "system")
+        self.assertEqual(hist_body["hours"], 12)
+        self.assertEqual(hist_body["net_iface"], "eth0")
+        self.assertEqual(hist_body["net_source"], "host")
+        self.assertEqual(hist_body["net_capacity_mbps"], 250.0)
+        self.assertEqual(hist_body["net_capacity_source"], "manual")
+        self.assertEqual(len(hist_body["items"]), 2)
+        self.assertIsNone(hist_body["items"][0]["net_rx_mbps"])
+        self.assertIsNone(hist_body["items"][0]["net_tx_mbps"])
+        self.assertIsNone(hist_body["items"][0]["net_rx_bytes_delta"])
+        self.assertIsNone(hist_body["items"][0]["net_tx_bytes_delta"])
+        self.assertEqual(hist_body["items"][1]["net_rx_mbps"], 100.0)
+        self.assertEqual(hist_body["items"][1]["net_tx_mbps"], 50.0)
+        self.assertEqual(hist_body["items"][1]["net_rx_bytes_delta"], 125_000_000)
+        self.assertEqual(hist_body["items"][1]["net_tx_bytes_delta"], 62_500_000)
+
+        # 5. Resetting manual capacity to null / "" falls back to detected -> env -> unknown
+        reset_detected = self._request(
+            "PUT",
+            "/api/system/network",
+            json_body={"network_capacity_mbps": None},
+            cookie=cookie,
+        )
+        self.assertEqual(reset_detected.status, 200)
+        self.assertEqual(reset_detected.json()["server"], {"network_capacity_mbps": None})
+        self.assertEqual(reset_detected.json()["runtime"]["net_capacity_mbps"], 1000.0)
+        self.assertEqual(reset_detected.json()["runtime"]["net_capacity_source"], "detected")
+        self.assertEqual(reset_detected.json()["runtime"]["net_used_pct"], 10.0)
+
+        # Fallback to env when SERVER_NETWORK_CAPACITY_MBPS is configured
+        self.health_monitor._env = EnvConfig(
+            healthcheck_interval=15,
+            healthcheck_ping_target="1.1.1.1",
+            webui_port=8080,
+            session_ttl=3600,
+            server_network_capacity_mbps=200.0,
+        )
+        reset_env = self._request(
+            "PUT",
+            "/api/system/network",
+            json_body={"network_capacity_mbps": ""},
+            cookie=cookie,
+        )
+        self.assertEqual(reset_env.status, 200)
+        self.assertEqual(reset_env.json()["server"], {"network_capacity_mbps": None})
+        self.assertEqual(reset_env.json()["runtime"]["env_capacity_mbps"], 200.0)
+        self.assertEqual(reset_env.json()["runtime"]["net_capacity_mbps"], 200.0)
+        self.assertEqual(reset_env.json()["runtime"]["net_capacity_source"], "env")
+        self.assertEqual(reset_env.json()["runtime"]["net_used_pct"], 50.0)
+
+        # Fallback to unknown when neither manual, env, nor detected speed is available
+        self.health_monitor._env = self.env
+        self.now_ts += 10
+        self.runner.now_ts = self.now_ts
+        self._write_host_sys_net_iface(
+            "eth0",
+            rx_bytes=1_000_000 + 250_000_000,
+            tx_bytes=500_000 + 125_000_000,
+            speed="-1",
+        )
+        self.health_monitor.run_once()
+        reset_unknown = self._request(
+            "PUT",
+            "/api/system/network",
+            json_body={"network_capacity_mbps": None},
+            cookie=cookie,
+        )
+        self.assertEqual(reset_unknown.status, 200)
+        self.assertEqual(reset_unknown.json()["server"], {"network_capacity_mbps": None})
+        self.assertIsNone(reset_unknown.json()["runtime"]["net_link_speed_mbps"])
+        self.assertIsNone(reset_unknown.json()["runtime"]["net_capacity_mbps"])
+        self.assertEqual(reset_unknown.json()["runtime"]["net_capacity_source"], "unknown")
+        self.assertIsNone(reset_unknown.json()["runtime"]["net_used_pct"])
+
+        # 6. Validation errors -> 400 Bad Request with code="VALIDATION_ERROR"
+        self.store.update_server_settings({"network_capacity_mbps": 500})
+        invalid_payloads: list[dict[str, Any]] = [
+            {"network_capacity_mbps": 0},
+            {"network_capacity_mbps": -10},
+            {"network_capacity_mbps": 200000},
+            {"network_capacity_mbps": "bad"},
+            {"network_capacity_mbps": True},
+            {"network_capacity_mbps": False},
+            {"server": "invalid"},
+            {"server": None},
+        ]
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                bad_resp = self._request(
+                    "PUT",
+                    "/api/system/network",
+                    json_body=payload,
+                    cookie=cookie,
+                )
+                self.assertEqual(bad_resp.status, 400)
+                self.assertEqual(bad_resp.json()["code"], "VALIDATION_ERROR")
+
+        # Persisted setting remains intact after validation errors
+        self.assertEqual(self.store.get_server_settings(), {"network_capacity_mbps": 500})
 
     # ------------------------------------------------------------------
     # Clients, Status, Apply & Diagnostics tests

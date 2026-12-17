@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import ipaddress
 import logging
+import math
 import os
 import re
 
@@ -15,8 +16,10 @@ from mynet.constants import (
     DEFAULT_DYNAMIC_IPSET_TTL,
     MAX_DNS_LISTEN_PORT,
     MAX_DYNAMIC_IPSET_TTL,
+    MAX_SERVER_NETWORK_CAPACITY_MBPS,
     MIN_DNS_LISTEN_PORT,
     MIN_DYNAMIC_IPSET_TTL,
+    MIN_SERVER_NETWORK_CAPACITY_MBPS,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,9 +47,15 @@ class EnvConfig:
     dns_upstream_servers: tuple[str, ...] = DEFAULT_DNS_UPSTREAM_SERVERS
     dns_listen_port: int = DEFAULT_DNS_LISTEN_PORT
     dns_dynamic_default_ttl: int = DEFAULT_DYNAMIC_IPSET_TTL
+    server_network_capacity_mbps: float | None = None
 
-    def to_env_dict(self) -> dict[str, int | str]:
+    def to_env_dict(self) -> dict[str, int | float | str]:
         """Return uppercase environment variable mapping."""
+        if self.server_network_capacity_mbps is None:
+            capacity_value: int | float | str = ""
+        else:
+            val = float(self.server_network_capacity_mbps)
+            capacity_value = int(val) if val.is_integer() else val
         return {
             "IPSET_UPDATE_INTERVAL": self.ipset_update_interval,
             "IPSET_FETCH_TIMEOUT": self.ipset_fetch_timeout,
@@ -58,6 +67,7 @@ class EnvConfig:
             "DNS_UPSTREAM_SERVERS": ",".join(self.dns_upstream_servers),
             "DNS_LISTEN_PORT": self.dns_listen_port,
             "DNS_DYNAMIC_DEFAULT_TTL": self.dns_dynamic_default_ttl,
+            "SERVER_NETWORK_CAPACITY_MBPS": capacity_value,
         }
 
 
@@ -173,6 +183,63 @@ def _parse_ipv4_list(
     return tuple(result)
 
 
+def _parse_optional_positive_float(
+    env: Mapping[str, str],
+    var_name: str,
+    *,
+    min_value: float,
+    max_value: float | None = None,
+    strict: bool,
+) -> float | None:
+    raw = env.get(var_name)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        msg = f"Invalid float value for {var_name}: {raw!r}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning("%s; falling back to None", msg)
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+
+    if "_" in stripped:
+        msg = f"Invalid float value for {var_name}: {raw!r}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning("%s; falling back to None", msg)
+        return None
+
+    try:
+        value = float(stripped)
+    except ValueError as exc:
+        msg = f"Invalid float value for {var_name}: {raw!r}"
+        if strict:
+            raise ValueError(msg) from exc
+        logger.warning("%s; falling back to None", msg)
+        return None
+
+    if (
+        not math.isfinite(value)
+        or value <= 0
+        or value < min_value
+        or (max_value is not None and value > max_value)
+    ):
+        bounds = (
+            f"{min_value:g}..{max_value:g}"
+            if max_value is not None
+            else f">= {min_value:g}"
+        )
+        msg = f"Out-of-range value for {var_name}: {raw!r} (expected {bounds})"
+        if strict:
+            raise ValueError(msg)
+        logger.warning("%s; falling back to None", msg)
+        return None
+
+    return round(value, 2)
+
+
 def load_env_config(
     environ: Mapping[str, str] | None = None,
     *,
@@ -256,6 +323,13 @@ def load_env_config(
             DEFAULT_DYNAMIC_IPSET_TTL,
             min_value=MIN_DYNAMIC_IPSET_TTL,
             max_value=MAX_DYNAMIC_IPSET_TTL,
+            strict=strict,
+        ),
+        server_network_capacity_mbps=_parse_optional_positive_float(
+            env,
+            "SERVER_NETWORK_CAPACITY_MBPS",
+            min_value=MIN_SERVER_NETWORK_CAPACITY_MBPS,
+            max_value=MAX_SERVER_NETWORK_CAPACITY_MBPS,
             strict=strict,
         ),
     )

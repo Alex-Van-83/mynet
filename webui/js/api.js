@@ -196,6 +196,9 @@ export const api = {
   getMetricsSystem: () => apiRequest('GET', '/api/metrics/system'),
   getMetricsHistory: (params) =>
     apiRequest('GET', '/api/metrics/history', { query: params }),
+  getSystemNetwork: () => apiRequest('GET', '/api/system/network'),
+  updateSystemNetwork: (payload) =>
+    apiRequest('PUT', '/api/system/network', { body: payload }),
 
   // Клиенты
   listClients: (params) => apiRequest('GET', '/api/clients', { query: params }),

@@ -8,6 +8,7 @@ import { api } from '../api.js';
 import {
   escapeHtml,
   showToast,
+  openModal,
   formatBytes,
   formatMbps,
   formatDuration,
@@ -71,9 +72,24 @@ const TUNNEL_METRICS = [
 const MULTISELECT_KINDS = ['clients', 'routes', 'tunnel-clients', 'tunnel-routes'];
 
 const SYSTEM_MODES = [
-  { id: 'resources', label: 'CPU, RAM и Conntrack (%)' },
-  { id: 'load', label: 'CPU Load Average' },
+  {
+    id: 'resources',
+    label: 'Ресурсы (%)',
+    title: 'CPU, RAM и Conntrack (%) + Сеть (%)',
+  },
+  {
+    id: 'network',
+    label: 'Сеть',
+    title: 'Сетевая загрузка входного сервера (Мбит/с)',
+  },
+  {
+    id: 'load',
+    label: 'Load Avg',
+    title: 'CPU Load Average (1m / 5m / 15m)',
+  },
 ];
+
+const NETWORK_CAPACITY_PRESETS = [100, 200, 500, 1000, 2500, 10000];
 
 const INCIDENT_REASON_LABELS = {
   ping_timeout: 'Таймаут пинга',
@@ -178,6 +194,376 @@ function formatSpeedPair(rxMbps, txMbps) {
 
 function formatBytesPair(rxBytes, txBytes) {
   return `↓ ${formatBytes(toNonNegNumber(rxBytes))} / ↑ ${formatBytes(toNonNegNumber(txBytes))}`;
+}
+
+function formatCapacityMbps(mbps) {
+  const num = toFiniteNumber(mbps);
+  if (num === null || num <= 0) {
+    return 'Не задан';
+  }
+  if (num >= 1000) {
+    const gbps = num / 1000;
+    const isExact = Math.abs(num % 1000) < 1e-6;
+    return `${gbps.toFixed(isExact ? 0 : 1)} Гбит/с`;
+  }
+  return `${Number(num.toFixed(1))} Мбит/с`;
+}
+
+function formatCapacitySourceLabel(source) {
+  const key = String(source ?? '').trim().toLowerCase();
+  if (key === 'manual') return 'вручную';
+  if (key === 'env') return 'ENV';
+  if (key === 'detected') return 'авто (ОС)';
+  return 'не задан';
+}
+
+function computeServerNetworkPeriodStats(items, systemSnapshot, historyMeta = null) {
+  const list = Array.isArray(items) ? items : [];
+  const sys = systemSnapshot && typeof systemSnapshot === 'object' ? systemSnapshot : {};
+  const meta = historyMeta && typeof historyMeta === 'object' ? historyMeta : {};
+
+  let curRx = toFiniteNumber(sys.net_rx_mbps);
+  let curTx = toFiniteNumber(sys.net_tx_mbps);
+  if (curRx !== null && curRx < 0) curRx = 0;
+  if (curTx !== null && curTx < 0) curTx = 0;
+
+  let lastItemTs = -Infinity;
+  let lastItemRx = null;
+  let lastItemTx = null;
+  let peakRx = null;
+  let peakTx = null;
+  let sumRxBytes = 0;
+  let sumTxBytes = 0;
+
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+
+    const rxRaw = toFiniteNumber(item.net_rx_mbps);
+    const txRaw = toFiniteNumber(item.net_tx_mbps);
+    const rx = rxRaw !== null ? Math.max(0, rxRaw) : null;
+    const tx = txRaw !== null ? Math.max(0, txRaw) : null;
+
+    if (rx !== null || tx !== null) {
+      const ts = toFiniteNumber(item.ts);
+      if (ts === null || ts >= lastItemTs) {
+        if (ts !== null) {
+          lastItemTs = ts;
+        }
+        lastItemRx = rx;
+        lastItemTx = tx;
+      }
+    }
+    if (rx !== null && (peakRx === null || rx > peakRx)) {
+      peakRx = rx;
+    }
+    if (tx !== null && (peakTx === null || tx > peakTx)) {
+      peakTx = tx;
+    }
+
+    sumRxBytes += toNonNegNumber(item.net_rx_bytes_delta);
+    sumTxBytes += toNonNegNumber(item.net_tx_bytes_delta);
+  }
+
+  if (curRx === null && curTx === null && (lastItemRx !== null || lastItemTx !== null)) {
+    curRx = lastItemRx;
+    curTx = lastItemTx;
+  }
+
+  if (curRx !== null && (peakRx === null || curRx > peakRx)) {
+    peakRx = curRx;
+  }
+  if (curTx !== null && (peakTx === null || curTx > peakTx)) {
+    peakTx = curTx;
+  }
+
+  const peakDir =
+    peakRx !== null || peakTx !== null ? Math.max(peakRx ?? 0, peakTx ?? 0) : null;
+
+  const rawSysCap = toFiniteNumber(sys.net_capacity_mbps);
+  const rawMetaCap = toFiniteNumber(meta.net_capacity_mbps);
+  const capacityMbps =
+    rawSysCap !== null && rawSysCap > 0
+      ? rawSysCap
+      : rawMetaCap !== null && rawMetaCap > 0
+        ? rawMetaCap
+        : null;
+
+  const sysCapSource =
+    typeof sys.net_capacity_source === 'string' && sys.net_capacity_source.trim()
+      ? sys.net_capacity_source.trim()
+      : '';
+  const metaCapSource =
+    typeof meta.net_capacity_source === 'string' && meta.net_capacity_source.trim()
+      ? meta.net_capacity_source.trim()
+      : '';
+  const capacitySource =
+    capacityMbps !== null
+      ? sysCapSource && sysCapSource !== 'unknown'
+        ? sysCapSource
+        : metaCapSource && metaCapSource !== 'unknown'
+          ? metaCapSource
+          : 'unknown'
+      : sysCapSource || metaCapSource || 'unknown';
+
+  const iface =
+    (typeof sys.net_iface === 'string' && sys.net_iface.trim()) ||
+    (typeof meta.net_iface === 'string' && meta.net_iface.trim()) ||
+    null;
+  const source =
+    (typeof sys.net_source === 'string' && sys.net_source.trim()) ||
+    (typeof meta.net_source === 'string' && meta.net_source.trim()) ||
+    null;
+
+  const hasCurrent = curRx !== null || curTx !== null;
+  const curPeakDir = hasCurrent ? Math.max(curRx ?? 0, curTx ?? 0) : null;
+
+  const curUsedPct =
+    capacityMbps !== null && curPeakDir !== null
+      ? (curPeakDir / capacityMbps) * 100
+      : null;
+  const peakUsedPct =
+    capacityMbps !== null && peakDir !== null
+      ? (peakDir / capacityMbps) * 100
+      : null;
+  const freeMbps =
+    capacityMbps !== null && curPeakDir !== null
+      ? Math.max(0, capacityMbps - curPeakDir)
+      : null;
+
+  return {
+    curRx,
+    curTx,
+    peakRx,
+    peakTx,
+    peakDir,
+    sumRxBytes,
+    sumTxBytes,
+    capacityMbps,
+    capacitySource,
+    iface,
+    source,
+    curUsedPct,
+    peakUsedPct,
+    freeMbps,
+  };
+}
+
+function renderServerNetworkSummaryHtml(stats) {
+  const cap = stats.capacityMbps;
+  const ifaceLabel = stats.iface ? `Канал (${stats.iface})` : 'Канал';
+  const ifaceTitle =
+    stats.source === 'amnezia'
+      ? 'Источник сетевых счётчиков: контейнер Amnezia (фоллбэк)'
+      : stats.source === 'host'
+        ? 'Источник сетевых счётчиков: внешний интерфейс главного хоста'
+        : '';
+
+  const capValHtml =
+    cap !== null
+      ? `<span>${escapeHtml(formatCapacityMbps(cap))}</span>` +
+        `<span class="text-muted" style="font-weight:500;font-size:11.5px;">(${escapeHtml(formatCapacitySourceLabel(stats.capacitySource))})</span>` +
+        `<button type="button" class="server-net-cap-btn" data-edit-server-net-capacity title="Настроить пропускную способность канала">${icon('edit')}<span>Изменить</span></button>`
+      : `<span class="text-muted">Не задан</span>` +
+        `<button type="button" class="server-net-cap-btn is-unset" data-edit-server-net-capacity title="Настроить пропускную способность канала">${icon('edit')}<span>Задать канал</span></button>`;
+
+  const hasCurrent = stats.curRx !== null || stats.curTx !== null;
+  let curHtml = '<span class="text-muted">—</span>';
+  if (hasCurrent) {
+    let pctHtml = '';
+    if (stats.curUsedPct !== null) {
+      const pctCls =
+        stats.curUsedPct >= 90
+          ? 'text-danger'
+          : stats.curUsedPct >= 75
+            ? 'text-warning'
+            : 'text-success';
+      pctHtml = `<span class="${pctCls}">(${escapeHtml(formatPercent(stats.curUsedPct))})</span>`;
+    }
+    curHtml = `<span>${escapeHtml(formatSpeedPair(stats.curRx, stats.curTx))}</span>${pctHtml}`;
+  }
+
+  const hasPeak = stats.peakRx !== null || stats.peakTx !== null;
+  let peakHtml = '<span class="text-muted">—</span>';
+  if (hasPeak) {
+    let peakPctHtml = '';
+    if (stats.peakUsedPct !== null) {
+      const peakPctCls =
+        stats.peakUsedPct >= 90
+          ? 'text-danger'
+          : stats.peakUsedPct >= 75
+            ? 'text-warning'
+            : 'text-secondary';
+      peakPctHtml = `<span class="${peakPctCls}">(${escapeHtml(formatPercent(stats.peakUsedPct))})</span>`;
+    }
+    peakHtml = `<span>${escapeHtml(formatSpeedPair(stats.peakRx, stats.peakTx))}</span>${peakPctHtml}`;
+  }
+
+  const freeStatHtml =
+    cap !== null
+      ? `
+        <div class="server-net-stat">
+          <span class="server-net-stat-label">Свободно</span>
+          <span class="server-net-stat-val mono">${
+            stats.freeMbps !== null
+              ? escapeHtml(`~${formatSpeedNum(stats.freeMbps)} Мбит/с`)
+              : '<span class="text-muted">—</span>'
+          }</span>
+        </div>
+      `
+      : '';
+
+  const volumeStatHtml =
+    stats.sumRxBytes + stats.sumTxBytes > 0
+      ? `
+        <div class="server-net-stat">
+          <span class="server-net-stat-label">Объём</span>
+          <span class="server-net-stat-val mono">${escapeHtml(formatBytesPair(stats.sumRxBytes, stats.sumTxBytes))}</span>
+        </div>
+      `
+      : '';
+
+  return `
+    <div class="server-net-stat"${ifaceTitle ? ` title="${escapeHtml(ifaceTitle)}"` : ''}>
+      <span class="server-net-stat-label">${escapeHtml(ifaceLabel)}</span>
+      <span class="server-net-stat-val mono">${capValHtml}</span>
+    </div>
+    <div class="server-net-stat">
+      <span class="server-net-stat-label">Сейчас</span>
+      <span class="server-net-stat-val mono">${curHtml}</span>
+    </div>
+    <div class="server-net-stat">
+      <span class="server-net-stat-label">Пик</span>
+      <span class="server-net-stat-val mono">${peakHtml}</span>
+    </div>
+    ${freeStatHtml}
+    ${volumeStatHtml}
+  `;
+}
+
+function extractSystemNetworkInfo(apiRes, fallbackSystem, fallbackMeta) {
+  const res = apiRes && typeof apiRes === 'object' ? apiRes : null;
+  const sys = fallbackSystem && typeof fallbackSystem === 'object' ? fallbackSystem : {};
+  const meta = fallbackMeta && typeof fallbackMeta === 'object' ? fallbackMeta : {};
+  const rt =
+    res && res.runtime && typeof res.runtime === 'object'
+      ? res.runtime
+      : res && res.system && typeof res.system === 'object'
+        ? res.system
+        : {};
+  const srv = res && res.server && typeof res.server === 'object' ? res.server : {};
+
+  const manualRaw =
+    'network_capacity_mbps' in srv
+      ? srv.network_capacity_mbps
+      : res && 'network_capacity_mbps' in res
+        ? res.network_capacity_mbps
+        : sys.net_capacity_source === 'manual'
+          ? sys.net_capacity_mbps
+          : meta.net_capacity_source === 'manual'
+            ? meta.net_capacity_mbps
+            : null;
+  const manualCap = toFiniteNumber(manualRaw);
+
+  const envRaw =
+    res && 'env_network_capacity_mbps' in res
+      ? res.env_network_capacity_mbps
+      : res && res.env && typeof res.env === 'object'
+        ? (res.env.network_capacity_mbps ?? res.env.SERVER_NETWORK_CAPACITY_MBPS ?? null)
+        : res && 'env_capacity_mbps' in res
+          ? res.env_capacity_mbps
+          : null;
+  const envCap = toFiniteNumber(envRaw);
+
+  const iface =
+    (typeof rt.net_iface === 'string' && rt.net_iface.trim()) ||
+    (typeof sys.net_iface === 'string' && sys.net_iface.trim()) ||
+    (typeof meta.net_iface === 'string' && meta.net_iface.trim()) ||
+    null;
+
+  const netSource =
+    (typeof rt.net_source === 'string' && rt.net_source.trim()) ||
+    (typeof sys.net_source === 'string' && sys.net_source.trim()) ||
+    (typeof meta.net_source === 'string' && meta.net_source.trim()) ||
+    null;
+
+  const linkSpeedRaw =
+    'net_link_speed_mbps' in rt ? rt.net_link_speed_mbps : sys.net_link_speed_mbps;
+  const linkSpeed = toFiniteNumber(linkSpeedRaw);
+
+  const effCapRaw =
+    'net_capacity_mbps' in rt
+      ? rt.net_capacity_mbps
+      : 'net_capacity_mbps' in sys
+        ? sys.net_capacity_mbps
+        : meta.net_capacity_mbps;
+  const effCap = toFiniteNumber(effCapRaw);
+
+  const capSource =
+    (typeof rt.net_capacity_source === 'string' && rt.net_capacity_source.trim()) ||
+    (typeof sys.net_capacity_source === 'string' && sys.net_capacity_source.trim()) ||
+    (typeof meta.net_capacity_source === 'string' && meta.net_capacity_source.trim()) ||
+    'unknown';
+
+  return {
+    iface,
+    netSource,
+    linkSpeedMbps: linkSpeed !== null && linkSpeed > 0 ? linkSpeed : null,
+    manualMbps: manualCap !== null && manualCap > 0 ? manualCap : null,
+    envMbps: envCap !== null && envCap > 0 ? envCap : null,
+    effectiveMbps: effCap !== null && effCap > 0 ? effCap : null,
+    capacitySource: capSource,
+  };
+}
+
+function renderNetworkCapacityInfoHtml(info) {
+  const ifaceText = info.iface
+    ? `${info.iface}${
+        info.netSource === 'amnezia'
+          ? ' (Amnezia, фоллбэк)'
+          : info.netSource === 'host'
+            ? ' (хост)'
+            : ''
+      }`
+    : 'не определён';
+
+  const osSpeedText =
+    info.linkSpeedMbps !== null
+      ? formatCapacityMbps(info.linkSpeedMbps)
+      : 'ОС не сообщает скорость виртуального NIC';
+
+  const activeLimitText =
+    info.effectiveMbps !== null
+      ? `${formatCapacityMbps(info.effectiveMbps)} (${formatCapacitySourceLabel(info.capacitySource)})`
+      : 'Не задан';
+
+  const envRowHtml =
+    info.envMbps !== null
+      ? `
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-muted">ENV (SERVER_NETWORK_CAPACITY_MBPS):</span>
+          <span class="mono text-primary">${escapeHtml(formatCapacityMbps(info.envMbps))}</span>
+        </div>
+      `
+      : '';
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:5px;font-size:12.5px;">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-muted">Интерфейс:</span>
+        <span class="mono text-primary">${escapeHtml(ifaceText)}</span>
+      </div>
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-muted">Скорость NIC (ОС):</span>
+        <span class="mono ${info.linkSpeedMbps !== null ? 'text-primary' : 'text-secondary'}">${escapeHtml(osSpeedText)}</span>
+      </div>
+      ${envRowHtml}
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-muted">Активный лимит:</span>
+        <span class="mono text-primary">${escapeHtml(activeLimitText)}</span>
+      </div>
+    </div>
+  `;
 }
 
 function buildRouteDirectory(dashboard, summaryItems, historyItems) {
@@ -622,6 +1008,22 @@ function renderKpiCardsHtml(dashboard) {
       ? `${Math.round(ctCount).toLocaleString('ru-RU')} / ${Math.round(ctMax).toLocaleString('ru-RU')}`
       : '—';
 
+  const netRx = toFiniteNumber(system.net_rx_mbps);
+  const netTx = toFiniteNumber(system.net_tx_mbps);
+  const netCapRaw = toFiniteNumber(system.net_capacity_mbps);
+  const netCap = netCapRaw !== null && netCapRaw > 0 ? netCapRaw : null;
+  let netUsedPct = toFiniteNumber(system.net_used_pct);
+  if (netUsedPct === null && netCap !== null && (netRx !== null || netTx !== null)) {
+    netUsedPct = (Math.max(0, netRx ?? 0, netTx ?? 0) / netCap) * 100;
+  }
+  let netText = '—';
+  if (netRx !== null || netTx !== null) {
+    netText = `↓ ${formatSpeedNum(netRx)} / ↑ ${formatSpeedNum(netTx)} Мбит/с`;
+    if (netCap !== null) {
+      netText += ` (${formatPercent(netUsedPct)} от ${formatCapacityMbps(netCap)})`;
+    }
+  }
+
   const ramBarCls =
     memPct !== null && memPct >= 90
       ? 'is-danger'
@@ -630,7 +1032,8 @@ function renderKpiCardsHtml(dashboard) {
         : '';
   const peakServerPct = Math.max(
     cpuPct !== null ? cpuPct : -1,
-    memPct !== null ? memPct : -1
+    memPct !== null ? memPct : -1,
+    netUsedPct !== null ? netUsedPct : -1
   );
   const serverIconCls =
     peakServerPct >= 90
@@ -710,6 +1113,7 @@ function renderKpiCardsHtml(dashboard) {
         <span class="kpi-sub-line mono">${escapeHtml(serverFirstSubLine)}</span>
         <span class="kpi-sub-line mono">RAM: ${escapeHtml(ramText)}</span>
         <span class="kpi-sub-line mono">Conntrack: ${escapeHtml(conntrackText)}</span>
+        <span class="kpi-sub-line mono">Сеть: ${escapeHtml(netText)}</span>
       </div>
       ${
         hasMem && memPct !== null
@@ -1505,6 +1909,7 @@ export function mountDashboard(container, ctx = {}) {
     tunnelsTrafficGroupBy: 'tunnel',
     tunnelsTrafficGranularity: 'raw',
     systemHistory: [],
+    systemHistoryMeta: null,
     clientsList: [],
     clientRoutesSummary: [],
     clientRouteHistory: [],
@@ -1992,7 +2397,7 @@ export function mountDashboard(container, ctx = {}) {
 
     const systemModeTabsHtml = SYSTEM_MODES.map(
       (m) =>
-        `<button type="button" class="${m.id === state.systemMode ? 'active' : ''}" data-system-mode="${m.id}">${escapeHtml(m.label)}</button>`
+        `<button type="button" class="${m.id === state.systemMode ? 'active' : ''}" data-system-mode="${m.id}"${m.title ? ` title="${escapeHtml(m.title)}"` : ''}>${escapeHtml(m.label)}</button>`
     ).join('');
 
     const routeGroupByTabsHtml = ROUTE_GROUP_BY.map(
@@ -2090,6 +2495,7 @@ export function mountDashboard(container, ctx = {}) {
             </div>
           </div>
           <div class="panel-body">
+            <div class="server-net-summary hidden" data-system-network-summary></div>
             <div class="chart-box" data-chart-system></div>
           </div>
         </div>
@@ -2408,12 +2814,383 @@ export function mountDashboard(container, ctx = {}) {
       }
     }
     const detailHours = Math.min(state.hours, DETAIL_RETENTION_HOURS);
+    const timeFormat = detailHours <= 24 ? 'time' : 'datetime';
+    const rawSysCap = toFiniteNumber(state.dashboard?.system?.net_capacity_mbps);
+    const rawMetaCap = toFiniteNumber(state.systemHistoryMeta?.net_capacity_mbps);
+    const netCapacityMbps =
+      rawSysCap !== null && rawSysCap > 0
+        ? rawSysCap
+        : rawMetaCap !== null && rawMetaCap > 0
+          ? rawMetaCap
+          : null;
+
+    const netSummaryEl = container.querySelector('[data-system-network-summary]');
+
+    if (state.systemMode === 'network') {
+      if (netSummaryEl) {
+        const netStats = computeServerNetworkPeriodStats(
+          state.systemHistory,
+          state.dashboard?.system,
+          state.systemHistoryMeta
+        );
+        netSummaryEl.innerHTML = renderServerNetworkSummaryHtml(netStats);
+        netSummaryEl.classList.remove('hidden');
+      }
+      systemChartHandle = renderSystemMetricsChart(chartEl, {
+        items: state.systemHistory,
+        mode: 'network',
+        netCapacityMbps,
+        height: 215,
+        timeFormat,
+        emptyText: 'Нет сетевых метрик за выбранный период',
+      });
+      return;
+    }
+
+    if (netSummaryEl) {
+      netSummaryEl.classList.add('hidden');
+      netSummaryEl.innerHTML = '';
+    }
     systemChartHandle = renderSystemMetricsChart(chartEl, {
       items: state.systemHistory,
       mode: state.systemMode,
+      netCapacityMbps,
       height: 230,
-      timeFormat: detailHours <= 24 ? 'time' : 'datetime',
+      timeFormat,
       emptyText: 'Нет системных метрик за выбранный период',
+    });
+  }
+
+  function openNetworkCapacityModal() {
+    const initialInfo = extractSystemNetworkInfo(
+      null,
+      state.dashboard?.system,
+      state.systemHistoryMeta
+    );
+    const initialInputValue =
+      initialInfo.manualMbps !== null ? String(initialInfo.manualMbps) : '';
+
+    const presetsHtml = NETWORK_CAPACITY_PRESETS.map((preset) => {
+      const isActive =
+        initialInfo.manualMbps !== null && Math.abs(initialInfo.manualMbps - preset) < 1e-6;
+      return `<button type="button" class="net-preset-btn${isActive ? ' active' : ''}" data-net-preset="${preset}">${escapeHtml(formatCapacityMbps(preset))}</button>`;
+    }).join('');
+
+    const bodyHtml = `
+      <div class="kv-item mb-3" data-net-cap-info>
+        ${renderNetworkCapacityInfoHtml(initialInfo)}
+      </div>
+
+      <form id="modal-server-net-cap-form" novalidate>
+        <div class="form-group">
+          <label class="form-label" for="modal-server-net-cap">Пропускная способность канала (Мбит/с)</label>
+          <input
+            type="number"
+            id="modal-server-net-cap"
+            class="form-input mono"
+            min="1"
+            max="100000"
+            step="any"
+            placeholder="Авто (ОС / ENV)"
+            value="${escapeHtml(initialInputValue)}"
+          />
+          <p class="form-hint">Оставьте пустым для использования ENV или автоопределения ОС. Диапазон: 1–100 000 Мбит/с.</p>
+        </div>
+
+        <div class="form-group">
+          <span class="form-label">Быстрый выбор</span>
+          <div class="net-preset-group" data-net-cap-presets>
+            ${presetsHtml}
+          </div>
+        </div>
+
+        <div class="alert-banner alert-banner-danger mt-3 hidden" data-net-cap-error role="alert"></div>
+      </form>
+    `;
+
+    const footerHtml = `
+      <div class="flex items-center justify-between gap-2 flex-wrap" style="width:100%">
+        <button type="button" class="btn btn-ghost btn-sm" data-net-cap-reset>Сбросить на авто</button>
+        <div class="flex items-center gap-2">
+          <button type="button" class="btn btn-secondary" data-modal-close>Отмена</button>
+          <button type="submit" form="modal-server-net-cap-form" class="btn btn-primary" data-net-cap-save>
+            ${icon('check')}
+            <span>Сохранить</span>
+          </button>
+        </div>
+      </div>
+    `;
+
+    openModal({
+      title: 'Пропускная способность канала',
+      subtitle: 'Используется для расчёта % загрузки сети входного сервера (Full-Duplex)',
+      size: 'sm',
+      bodyHtml,
+      footerHtml,
+      onMount: ({ el, close }) => {
+        const formEl = /** @type {HTMLFormElement | null} */ (
+          el.querySelector('#modal-server-net-cap-form')
+        );
+        const infoEl = /** @type {HTMLElement | null} */ (
+          el.querySelector('[data-net-cap-info]')
+        );
+        const inputEl = /** @type {HTMLInputElement | null} */ (
+          el.querySelector('#modal-server-net-cap')
+        );
+        const errorEl = /** @type {HTMLElement | null} */ (
+          el.querySelector('[data-net-cap-error]')
+        );
+        const saveBtn = /** @type {HTMLButtonElement | null} */ (
+          el.querySelector('[data-net-cap-save]')
+        );
+        const resetBtn = /** @type {HTMLButtonElement | null} */ (
+          el.querySelector('[data-net-cap-reset]')
+        );
+        const presetBtns = Array.from(el.querySelectorAll('[data-net-preset]'));
+
+        let saving = false;
+        let inputTouched = false;
+
+        const setModalError = (msg) => {
+          if (!errorEl) return;
+          if (!msg) {
+            errorEl.textContent = '';
+            errorEl.classList.add('hidden');
+            return;
+          }
+          errorEl.innerHTML = `${icon('alert')}<span>${escapeHtml(msg)}</span>`;
+          errorEl.classList.remove('hidden');
+        };
+
+        const syncPresetActive = () => {
+          const val = inputEl ? toFiniteNumber(inputEl.value.trim().replace(',', '.')) : null;
+          for (const btn of presetBtns) {
+            const presetVal = Number(btn.getAttribute('data-net-preset'));
+            btn.classList.toggle(
+              'active',
+              val !== null && Number.isFinite(presetVal) && Math.abs(val - presetVal) < 1e-6
+            );
+          }
+        };
+
+        const setBusy = (busy, sourceAction) => {
+          saving = busy;
+          if (inputEl) inputEl.disabled = busy;
+          if (saveBtn) {
+            saveBtn.disabled = busy;
+            saveBtn.innerHTML =
+              busy && sourceAction === 'save'
+                ? '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>'
+                : `${icon('check')}<span>Сохранить</span>`;
+          }
+          if (resetBtn) {
+            resetBtn.disabled = busy;
+            resetBtn.textContent =
+              busy && sourceAction === 'reset' ? 'Сброс…' : 'Сбросить на авто';
+          }
+          for (const btn of presetBtns) {
+            if (btn instanceof HTMLButtonElement) {
+              btn.disabled = busy;
+            }
+          }
+        };
+
+        const submitCapacity = async (capacityVal, sourceAction) => {
+          if (saving) return;
+          setModalError('');
+          setBusy(true, sourceAction);
+
+          try {
+            const res = await api.updateSystemNetwork({
+              network_capacity_mbps: capacityVal,
+            });
+            if (state.unmounted) {
+              close();
+              return;
+            }
+
+            const rt =
+              res && res.runtime && typeof res.runtime === 'object' ? res.runtime : null;
+            if (!state.dashboard || typeof state.dashboard !== 'object') {
+              state.dashboard = {};
+            }
+            const prevSys =
+              state.dashboard.system && typeof state.dashboard.system === 'object'
+                ? state.dashboard.system
+                : {};
+
+            if (rt) {
+              const mergedSys = { ...prevSys, ...rt };
+              if (!('net_used_pct' in rt)) {
+                const effCap = toFiniteNumber(mergedSys.net_capacity_mbps);
+                const rx = toFiniteNumber(mergedSys.net_rx_mbps);
+                const tx = toFiniteNumber(mergedSys.net_tx_mbps);
+                mergedSys.net_used_pct =
+                  effCap !== null && effCap > 0 && (rx !== null || tx !== null)
+                    ? (Math.max(0, rx ?? 0, tx ?? 0) / effCap) * 100
+                    : null;
+              }
+              state.dashboard.system = mergedSys;
+            } else {
+              const rx = toFiniteNumber(prevSys.net_rx_mbps);
+              const tx = toFiniteNumber(prevSys.net_tx_mbps);
+              const nextPct =
+                capacityVal !== null && (rx !== null || tx !== null)
+                  ? (Math.max(0, rx ?? 0, tx ?? 0) / capacityVal) * 100
+                  : null;
+              state.dashboard.system = {
+                ...prevSys,
+                net_capacity_mbps: capacityVal,
+                net_capacity_source: capacityVal !== null ? 'manual' : 'unknown',
+                net_used_pct: nextPct,
+              };
+            }
+
+            const updatedSys = state.dashboard.system;
+            state.systemHistoryMeta = {
+              net_iface: updatedSys.net_iface ?? state.systemHistoryMeta?.net_iface ?? null,
+              net_source: updatedSys.net_source ?? state.systemHistoryMeta?.net_source ?? null,
+              net_capacity_mbps:
+                'net_capacity_mbps' in updatedSys
+                  ? updatedSys.net_capacity_mbps
+                  : capacityVal,
+              net_capacity_source:
+                updatedSys.net_capacity_source ??
+                (capacityVal !== null ? 'manual' : 'unknown'),
+            };
+
+            if (state.hasLayout) {
+              const kpiEl = bodyEl ? bodyEl.querySelector('[data-kpi-grid]') : null;
+              if (kpiEl) {
+                kpiEl.innerHTML = renderKpiCardsHtml(state.dashboard);
+              }
+              renderSystemChart();
+            }
+
+            close();
+
+            if (capacityVal === null) {
+              const effCap = toFiniteNumber(updatedSys.net_capacity_mbps);
+              if (effCap !== null && effCap > 0) {
+                showToast(
+                  `Включено автоопределение канала: ${formatCapacityMbps(effCap)} (${formatCapacitySourceLabel(updatedSys.net_capacity_source)})`,
+                  'success'
+                );
+              } else {
+                showToast('Ручной лимит канала сброшен (автоопределение)', 'success');
+              }
+            } else {
+              showToast(
+                `Пропускная способность канала сохранена: ${formatCapacityMbps(capacityVal)}`,
+                'success'
+              );
+            }
+          } catch (err) {
+            if (err && err.status === 401) {
+              close();
+              return;
+            }
+            if (!el.isConnected) {
+              return;
+            }
+            setModalError(formatApiError(err));
+            setBusy(false, sourceAction);
+          }
+        };
+
+        if (inputEl) {
+          inputEl.addEventListener('input', () => {
+            inputTouched = true;
+            setModalError('');
+            syncPresetActive();
+          });
+        }
+
+        el.addEventListener('click', (ev) => {
+          const t = ev.target;
+          if (!(t instanceof Element)) return;
+
+          const presetBtn = t.closest('[data-net-preset]');
+          if (presetBtn && el.contains(presetBtn)) {
+            const presetVal = presetBtn.getAttribute('data-net-preset');
+            if (presetVal && inputEl) {
+              inputTouched = true;
+              inputEl.value = presetVal;
+              setModalError('');
+              syncPresetActive();
+            }
+            return;
+          }
+
+          const resetTarget = t.closest('[data-net-cap-reset]');
+          if (resetTarget && el.contains(resetTarget)) {
+            inputTouched = true;
+            if (inputEl) {
+              inputEl.value = '';
+            }
+            syncPresetActive();
+            submitCapacity(null, 'reset');
+          }
+        });
+
+        if (formEl) {
+          formEl.addEventListener('submit', (ev) => {
+            ev.preventDefault();
+            if (inputEl && inputEl.validity && inputEl.validity.badInput) {
+              setModalError(
+                'Укажите корректное число от 1 до 100 000 Мбит/с либо оставьте поле пустым для автоопределения.'
+              );
+              inputEl.focus();
+              return;
+            }
+            const raw = inputEl ? inputEl.value.trim() : '';
+            if (!raw) {
+              submitCapacity(null, 'save');
+              return;
+            }
+            const parsed = Number(raw.replace(',', '.'));
+            if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100000) {
+              setModalError(
+                'Укажите число от 1 до 100 000 Мбит/с либо оставьте поле пустым для автоопределения.'
+              );
+              if (inputEl) {
+                inputEl.focus();
+              }
+              return;
+            }
+            submitCapacity(parsed, 'save');
+          });
+        }
+
+        // Фоновое уточнение параметров (интерфейс, скорость ОС, ENV) из GET /api/system/network
+        api
+          .getSystemNetwork()
+          .then((netRes) => {
+            if (!el.isConnected || state.unmounted) {
+              return;
+            }
+            const freshInfo = extractSystemNetworkInfo(
+              netRes,
+              state.dashboard?.system,
+              state.systemHistoryMeta
+            );
+            if (infoEl) {
+              infoEl.innerHTML = renderNetworkCapacityInfoHtml(freshInfo);
+            }
+            if (!inputTouched && !saving && inputEl) {
+              inputEl.value =
+                freshInfo.manualMbps !== null ? String(freshInfo.manualMbps) : '';
+              syncPresetActive();
+            }
+          })
+          .catch(() => {
+            // При недоступности эндпоинта оставляем уже отображённые данные из state.dashboard.system
+          });
+
+        if (inputEl) {
+          inputEl.focus();
+        }
+      },
     });
   }
 
@@ -2921,6 +3698,12 @@ export function mountDashboard(container, ctx = {}) {
       state.dashboard = dashboardRes && typeof dashboardRes === 'object' ? dashboardRes : {};
       state.tunnelHistory = Array.isArray(tunnelHistRes?.items) ? tunnelHistRes.items : [];
       state.systemHistory = Array.isArray(systemHistRes?.items) ? systemHistRes.items : [];
+      state.systemHistoryMeta = {
+        net_iface: systemHistRes?.net_iface ?? null,
+        net_source: systemHistRes?.net_source ?? null,
+        net_capacity_mbps: systemHistRes?.net_capacity_mbps ?? null,
+        net_capacity_source: systemHistRes?.net_capacity_source ?? 'unknown',
+      };
       state.clientsList = Array.isArray(clientsRes?.clients) ? clientsRes.clients : [];
       if (crSeq === state.clientRoutesReqSeq) {
         state.clientRoutesSummary = Array.isArray(clientRoutesSummaryRes?.items)
@@ -3199,11 +3982,20 @@ export function mountDashboard(container, ctx = {}) {
     const systemModeBtn = target.closest('[data-system-mode]');
     if (systemModeBtn && container.contains(systemModeBtn)) {
       const nextMode = systemModeBtn.getAttribute('data-system-mode');
-      if (nextMode && nextMode !== state.systemMode) {
+      if (
+        (nextMode === 'resources' || nextMode === 'network' || nextMode === 'load') &&
+        nextMode !== state.systemMode
+      ) {
         state.systemMode = nextMode;
         syncMetricTabs();
         renderSystemChart();
       }
+      return;
+    }
+
+    const editNetCapBtn = target.closest('[data-edit-server-net-capacity]');
+    if (editNetCapBtn && container.contains(editNetCapBtn)) {
+      openNetworkCapacityModal();
       return;
     }
 

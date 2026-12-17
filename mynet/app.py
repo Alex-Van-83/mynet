@@ -17,6 +17,7 @@ from mynet.auth import AuthManager
 from mynet.constants import (
     DEFAULT_AUTH_PATH,
     DEFAULT_DOMAIN_GROUPS_DIR,
+    DEFAULT_HOST_SYS_NET_ROOT,
     DEFAULT_INITIAL_PASSWORD_PATH,
     DEFAULT_IPSETS_DIR,
     DEFAULT_METRICS_DB_PATH,
@@ -93,6 +94,7 @@ class MyNetApp:
         events_process_factory: Callable[[Sequence[str]], Any] | None = None,
         traffic_log_process_factory: Callable[..., Any] | None = None,
         proc_root: str | Path = "/proc",
+        host_sys_net_root: str | Path = DEFAULT_HOST_SYS_NET_ROOT,
         enable_watchers: bool = True,
         enable_healthcheck: bool = True,
     ) -> None:
@@ -153,6 +155,7 @@ class MyNetApp:
             env=self.env,
             rules_executor=self.rules_executor,
             proc_root=proc_root,
+            host_sys_net_root=host_sys_net_root,
         )
         self.ipset_updater: IPSetUpdater = IPSetUpdater(
             self.store,

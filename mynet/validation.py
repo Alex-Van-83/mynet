@@ -34,8 +34,10 @@ from mynet.constants import (
     IPSET_TMP_PREFIX,
     MAX_DNS_LISTEN_PORT,
     MAX_DYNAMIC_IPSET_TTL,
+    MAX_SERVER_NETWORK_CAPACITY_MBPS,
     MIN_DNS_LISTEN_PORT,
     MIN_DYNAMIC_IPSET_TTL,
+    MIN_SERVER_NETWORK_CAPACITY_MBPS,
     PROTOCOLS,
     ROUTE_ACTIONS,
     SUGGESTED_ALT_SUBNET,
@@ -60,6 +62,7 @@ __all__ = [
     "validate_ipset_id",
     "validate_ipset_payload",
     "validate_route_payload",
+    "validate_server_payload",
     "validate_table_payload",
     "validate_traffic_log_payload",
 ]
@@ -1120,6 +1123,96 @@ def validate_traffic_log_payload(
         "enabled": enabled,
         "sni_enabled": sni_enabled,
     }
+
+
+def validate_server_payload(payload: Any) -> dict[str, Any]:
+    """Validate and normalize server settings (``server``)."""
+    if not isinstance(payload, Mapping):
+        raise BadRequestError(
+            "Настройки сервера должны быть JSON-объектом",
+            code="VALIDATION_ERROR",
+            details={"field": "server"},
+        )
+
+    raw_capacity = payload.get("network_capacity_mbps", None)
+    normalized_capacity: int | float | None
+
+    if raw_capacity is None:
+        normalized_capacity = None
+    elif isinstance(raw_capacity, bool):
+        raise BadRequestError(
+            "Поле «server.network_capacity_mbps» должно быть числом или null",
+            code="VALIDATION_ERROR",
+            details={"field": "server.network_capacity_mbps", "value": raw_capacity},
+        )
+    elif isinstance(raw_capacity, str):
+        cleaned = raw_capacity.strip()
+        if not cleaned:
+            normalized_capacity = None
+        else:
+            if "_" in cleaned:
+                raise BadRequestError(
+                    f"Некорректное значение пропускной способности канала: {raw_capacity!r}",
+                    code="VALIDATION_ERROR",
+                    details={"field": "server.network_capacity_mbps", "value": raw_capacity},
+                )
+            try:
+                parsed_value = float(cleaned)
+            except ValueError as exc:
+                raise BadRequestError(
+                    f"Пропускная способность канала должна быть числом: {raw_capacity!r}",
+                    code="VALIDATION_ERROR",
+                    details={"field": "server.network_capacity_mbps", "value": raw_capacity},
+                ) from exc
+            normalized_capacity = _normalize_server_capacity(parsed_value, raw_capacity)
+    elif isinstance(raw_capacity, (int, float)):
+        try:
+            parsed_value = float(raw_capacity)
+        except OverflowError as exc:
+            raise BadRequestError(
+                f"Пропускная способность канала выходит за допустимые пределы: {raw_capacity!r}",
+                code="VALIDATION_ERROR",
+                details={"field": "server.network_capacity_mbps", "value": raw_capacity},
+            ) from exc
+        normalized_capacity = _normalize_server_capacity(parsed_value, raw_capacity)
+    else:
+        raise BadRequestError(
+            "Поле «server.network_capacity_mbps» должно быть числом или null",
+            code="VALIDATION_ERROR",
+            details={"field": "server.network_capacity_mbps", "value": raw_capacity},
+        )
+
+    return {
+        "network_capacity_mbps": normalized_capacity,
+    }
+
+
+def _normalize_server_capacity(parsed_value: float, raw_value: Any) -> int | float:
+    if not math.isfinite(parsed_value):
+        raise BadRequestError(
+            f"Пропускная способность канала должна быть конечным числом: {raw_value!r}",
+            code="VALIDATION_ERROR",
+            details={"field": "server.network_capacity_mbps", "value": raw_value},
+        )
+    if (
+        parsed_value <= 0
+        or parsed_value < MIN_SERVER_NETWORK_CAPACITY_MBPS
+        or parsed_value > MAX_SERVER_NETWORK_CAPACITY_MBPS
+    ):
+        raise BadRequestError(
+            f"Пропускная способность канала должна быть в диапазоне от "
+            f"{MIN_SERVER_NETWORK_CAPACITY_MBPS:g} до "
+            f"{MAX_SERVER_NETWORK_CAPACITY_MBPS:g} Мбит/с: {raw_value!r}",
+            code="VALIDATION_ERROR",
+            details={
+                "field": "server.network_capacity_mbps",
+                "value": raw_value,
+                "min": MIN_SERVER_NETWORK_CAPACITY_MBPS,
+                "max": MAX_SERVER_NETWORK_CAPACITY_MBPS,
+            },
+        )
+    rounded = round(parsed_value, 2)
+    return int(rounded) if rounded.is_integer() else rounded
 
 
 def _has_non_empty_entries(raw_seq: Any, field_name: str) -> bool:

@@ -158,9 +158,34 @@ class TestSetupWebUIScript(unittest.TestCase):
     def test_mounts_required_volumes(self) -> None:
         text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
         self.assertIn("/var/run/docker.sock:/var/run/docker.sock", text)
+        self.assertIn("-v /sys:/host/sys:ro", text)
         self.assertIn("/configs:/app/configs", text)
         self.assertIn("/data:/app/data", text)
         self.assertIn(":/app/.ui_secret", text)
+
+        docker_run_d_cmds = [
+            cmd for cmd in _extract_docker_run_commands(text) if "docker run -d" in cmd
+        ]
+        self.assertEqual(len(docker_run_d_cmds), 1)
+        tokens = shlex.split(docker_run_d_cmds[0], posix=True)
+        volume_args = [
+            tokens[idx + 1]
+            for idx, tok in enumerate(tokens)
+            if tok == "-v" and idx + 1 < len(tokens)
+        ]
+        self.assertIn("/sys:/host/sys:ro", volume_args)
+
+    def test_supports_server_network_capacity_mbps_env_var(self) -> None:
+        text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
+        supported_match = re.search(r"SUPPORTED_ENV_VARS=\((.*?)\)", text, re.DOTALL)
+        self.assertIsNotNone(supported_match, "Массив SUPPORTED_ENV_VARS не найден в setup-webui.sh")
+        assert supported_match is not None
+        self.assertIn("SERVER_NETWORK_CAPACITY_MBPS", supported_match.group(1))
+
+        usage_match = re.search(r"usage\(\)\s*\{.*?^EOF$", text, re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(usage_match, "Функция usage() не найдена в setup-webui.sh")
+        assert usage_match is not None
+        self.assertIn("SERVER_NETWORK_CAPACITY_MBPS", usage_match.group(0))
 
     def test_install_does_not_autogenerate_initial_password(self) -> None:
         text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")

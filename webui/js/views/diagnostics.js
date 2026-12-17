@@ -68,6 +68,23 @@ const ENV_DESCRIPTIONS = [
     label: 'TTL записей динамического ipset по умолчанию',
     format: (val) => `${val} с (${formatDuration(val)})`,
   },
+  {
+    key: 'SERVER_NETWORK_CAPACITY_MBPS',
+    label: 'Пропускная способность сетевого канала сервера по умолчанию',
+    formatEmpty: true,
+    format: (val) => {
+      if (val === null || val === undefined || val === '') {
+        return 'Не задана (автоопределение ОС)';
+      }
+      const num = Number(val);
+      if (!Number.isFinite(num) || num <= 0) {
+        return String(val);
+      }
+      return num >= 1000
+        ? `${num} Мбит/с (${(num / 1000).toFixed(num % 1000 === 0 ? 0 : 1)} Гбит/с)`
+        : `${num} Мбит/с`;
+    },
+  },
 ];
 
 const DIAGNOSTIC_SECTIONS = [
@@ -87,6 +104,236 @@ const DEFAULT_DNS_UPSTREAMS = ['1.1.1.1', '8.8.8.8'];
 const DEFAULT_DNS_PORT = 5353;
 const MIN_DNS_PORT = 1024;
 const MAX_DNS_PORT = 65535;
+
+const MIN_SERVER_NET_CAPACITY_MBPS = 1;
+const MAX_SERVER_NET_CAPACITY_MBPS = 100000;
+const SERVER_NET_CAPACITY_PRESETS = [
+  { value: 100, label: '100 Мбит/с' },
+  { value: 200, label: '200 Мбит/с' },
+  { value: 500, label: '500 Мбит/с' },
+  { value: 1000, label: '1 Гбит/с' },
+  { value: 2500, label: '2.5 Гбит/с' },
+  { value: 10000, label: '10 Гбит/с' },
+];
+
+/**
+ * Преобразует значение в конечное положительное число или null.
+ * @param {any} value
+ * @returns {number | null}
+ */
+function toOptionalPositiveNumber(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/**
+ * Преобразует значение в конечное неотрицательное число или null.
+ * @param {any} value
+ * @returns {number | null}
+ */
+function toOptionalNonNegNumber(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+/**
+ * Форматирует числовое значение скорости (без единиц измерения).
+ * @param {number} mbps
+ * @returns {string}
+ */
+function formatNetSpeedNum(mbps) {
+  const safe = Number.isFinite(mbps) && mbps > 0 ? mbps : 0;
+  return safe < 10 ? safe.toFixed(2) : safe.toFixed(1);
+}
+
+/**
+ * Форматирует пропускную способность в Мбит/с с разделителями тысяч.
+ * @param {number | null | undefined} mbps
+ * @returns {string}
+ */
+function formatCapacityMbpsValue(mbps) {
+  const num = toOptionalPositiveNumber(mbps);
+  if (num === null) {
+    return '—';
+  }
+  const formatted = Number.isInteger(num)
+    ? num.toLocaleString('ru-RU')
+    : num.toLocaleString('ru-RU', { maximumFractionDigits: 2 });
+  return `${formatted} Мбит/с`;
+}
+
+/**
+ * Компактно форматирует пропускную способность канала (Мбит/с или Гбит/с).
+ * @param {number | null | undefined} mbps
+ * @returns {string}
+ */
+function formatCapacityCompact(mbps) {
+  const num = toOptionalPositiveNumber(mbps);
+  if (num === null) {
+    return '—';
+  }
+  if (num >= 1000) {
+    const gbps = num / 1000;
+    const gbpsText = Number.isInteger(gbps)
+      ? gbps.toLocaleString('ru-RU')
+      : Number(gbps.toFixed(2)).toString();
+    return `${gbpsText} Гбит/с`;
+  }
+  const mbpsText = Number.isInteger(num)
+    ? num.toLocaleString('ru-RU')
+    : Number(num.toFixed(2)).toString();
+  return `${mbpsText} Мбит/с`;
+}
+
+/**
+ * Возвращает человекочитаемое название источника эффективной пропускной способности.
+ * @param {string | null | undefined} source
+ * @returns {string}
+ */
+function formatCapacitySourceLabel(source) {
+  switch (String(source ?? '').trim().toLowerCase()) {
+    case 'manual':
+      return 'вручную';
+    case 'env':
+      return 'ENV';
+    case 'detected':
+      return 'ОС';
+    default:
+      return '';
+  }
+}
+
+/**
+ * Форматирует подпись отслеживаемого сетевого интерфейса входного сервера.
+ * @param {string | null | undefined} iface
+ * @param {string | null | undefined} source
+ * @returns {string}
+ */
+function formatNetInterfaceLabel(iface, source) {
+  const cleanIface = typeof iface === 'string' ? iface.trim() : '';
+  if (!cleanIface) {
+    return '—';
+  }
+  const cleanSource = String(source ?? '').trim().toLowerCase();
+  if (cleanSource === 'host') {
+    return `${cleanIface} (главный хост)`;
+  }
+  if (cleanSource === 'amnezia') {
+    return `${cleanIface} (контейнер Amnezia)`;
+  }
+  return cleanIface;
+}
+
+/**
+ * Извлекает настройки и живые параметры сетевого канала из ответа GET/PUT /api/system/network.
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {{
+ *   server: { network_capacity_mbps: number | null },
+ *   env_capacity_mbps: number | null,
+ *   runtime: Record<string, any>
+ * }}
+ */
+function extractServerNetworkPayload(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const serverSrc = src.server && typeof src.server === 'object' ? src.server : src;
+  const rtSrc =
+    src.runtime && typeof src.runtime === 'object'
+      ? src.runtime
+      : src.system && typeof src.system === 'object'
+        ? src.system
+        : src.status && typeof src.status === 'object'
+          ? src.status
+          : {};
+
+  const manualCapacity = toOptionalPositiveNumber(serverSrc.network_capacity_mbps);
+  const envCapacity = toOptionalPositiveNumber(
+    src.env_capacity_mbps ??
+      rtSrc.env_capacity_mbps ??
+      src.env?.SERVER_NETWORK_CAPACITY_MBPS
+  );
+
+  const netIfaceRaw = rtSrc.net_iface ?? rtSrc.iface ?? null;
+  const netIface =
+    typeof netIfaceRaw === 'string' && netIfaceRaw.trim() ? netIfaceRaw.trim() : null;
+
+  const netSourceRaw = rtSrc.net_source ?? rtSrc.source ?? null;
+  const netSource =
+    typeof netSourceRaw === 'string' && netSourceRaw.trim()
+      ? netSourceRaw.trim().toLowerCase()
+      : null;
+
+  const linkSpeedMbps = toOptionalPositiveNumber(
+    rtSrc.net_link_speed_mbps ?? rtSrc.link_speed_mbps
+  );
+  const rxMbps = toOptionalNonNegNumber(rtSrc.net_rx_mbps ?? rtSrc.rx_mbps);
+  const txMbps = toOptionalNonNegNumber(rtSrc.net_tx_mbps ?? rtSrc.tx_mbps);
+  const totalMbps = toOptionalNonNegNumber(rtSrc.net_total_mbps ?? rtSrc.total_mbps);
+
+  let capacityMbps = toOptionalPositiveNumber(
+    rtSrc.net_capacity_mbps ?? rtSrc.capacity_mbps
+  );
+  const capacitySourceRaw = rtSrc.net_capacity_source ?? rtSrc.capacity_source ?? null;
+  let capacitySource =
+    typeof capacitySourceRaw === 'string' && capacitySourceRaw.trim()
+      ? capacitySourceRaw.trim().toLowerCase()
+      : null;
+
+  if (capacityMbps === null) {
+    if (manualCapacity !== null) {
+      capacityMbps = manualCapacity;
+      capacitySource = capacitySource || 'manual';
+    } else if (envCapacity !== null) {
+      capacityMbps = envCapacity;
+      capacitySource = capacitySource || 'env';
+    } else if (linkSpeedMbps !== null) {
+      capacityMbps = linkSpeedMbps;
+      capacitySource = capacitySource || 'detected';
+    }
+  }
+  if (!capacitySource) {
+    capacitySource = capacityMbps !== null ? 'detected' : 'unknown';
+  }
+
+  let usedPct = toOptionalNonNegNumber(rtSrc.net_used_pct ?? rtSrc.used_pct);
+  if (
+    usedPct === null &&
+    capacityMbps !== null &&
+    capacityMbps > 0 &&
+    (rxMbps !== null || txMbps !== null)
+  ) {
+    const peakMbps = Math.max(rxMbps ?? 0, txMbps ?? 0);
+    usedPct = (peakMbps / capacityMbps) * 100;
+  }
+
+  return {
+    server: {
+      network_capacity_mbps: manualCapacity,
+    },
+    env_capacity_mbps: envCapacity,
+    runtime: {
+      net_iface: netIface,
+      net_source: netSource,
+      net_rx_mbps: rxMbps,
+      net_tx_mbps: txMbps,
+      net_total_mbps:
+        totalMbps !== null
+          ? totalMbps
+          : rxMbps !== null || txMbps !== null
+            ? (rxMbps ?? 0) + (txMbps ?? 0)
+            : null,
+      net_link_speed_mbps: linkSpeedMbps,
+      net_capacity_mbps: capacityMbps,
+      net_capacity_source: capacitySource,
+      net_used_pct: usedPct,
+    },
+  };
+}
 
 /**
  * Проверяет корректность IPv4-адреса.
@@ -404,6 +651,7 @@ export function mountDiagnostics(container, ctx = {}) {
   let diagLoading = true;
   let dnsLoading = true;
   let tlogLoading = true;
+  let serverNetLoading = true;
   let applying = false;
   let refreshingAll = false;
   let changingPassword = false;
@@ -412,11 +660,14 @@ export function mountDiagnostics(container, ctx = {}) {
   let savingTlog = false;
   let clearingTlog = false;
   let tlogDirty = false;
+  let savingServerNet = false;
+  let serverNetDirty = false;
 
   let statusSeq = 0;
   let diagSeq = 0;
   let dnsSeq = 0;
   let tlogSeq = 0;
+  let serverNetSeq = 0;
 
   /** @type {Record<string, any> | null} */
   let statusData = null;
@@ -437,6 +688,11 @@ export function mountDiagnostics(container, ctx = {}) {
   let tlogState = null;
   /** @type {string | null} */
   let tlogError = null;
+
+  /** @type {{ server: { network_capacity_mbps: number | null }, env_capacity_mbps: number | null, runtime: Record<string, any> } | null} */
+  let serverNetState = null;
+  /** @type {string | null} */
+  let serverNetError = null;
 
   let activeSectionKey = DIAGNOSTIC_SECTIONS[0].key;
 
@@ -504,6 +760,17 @@ export function mountDiagnostics(container, ctx = {}) {
         </div>
         <div class="panel-body" id="diag-tlog-body"></div>
       </article>
+
+      <section class="panel-card mb-4" aria-label="Сетевой канал входного сервера">
+        <div class="panel-header">
+          <h3 class="panel-title">
+            ${icon('activity')}
+            <span>Сетевой канал входного сервера</span>
+          </h3>
+          <div id="diag-server-network-badge" class="flex items-center gap-2 flex-wrap"></div>
+        </div>
+        <div class="panel-body" id="diag-server-network-body" data-server-network-body></div>
+      </section>
 
       <article class="panel-card mb-4">
         <div class="panel-header">
@@ -645,6 +912,12 @@ export function mountDiagnostics(container, ctx = {}) {
   const dnsBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-dns-body'));
   const tlogBadgeEl = /** @type {HTMLElement} */ (container.querySelector('#diag-tlog-badge'));
   const tlogBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-tlog-body'));
+  const serverNetBadgeEl = /** @type {HTMLElement} */ (
+    container.querySelector('#diag-server-network-badge')
+  );
+  const serverNetBodyEl = /** @type {HTMLElement} */ (
+    container.querySelector('[data-server-network-body]')
+  );
 
   const terminalMetaEl = /** @type {HTMLElement} */ (container.querySelector('#diag-terminal-meta'));
   const refreshTermBtn = /** @type {HTMLButtonElement} */ (container.querySelector('#btn-diag-refresh-terminal'));
@@ -850,7 +1123,7 @@ export function mountDiagnostics(container, ctx = {}) {
             ${ENV_DESCRIPTIONS.map((item) => {
               const rawVal = env[item.key];
               const hasVal = rawVal !== undefined && rawVal !== null && rawVal !== '';
-              const formattedVal = hasVal ? item.format(rawVal) : '—';
+              const formattedVal = hasVal || item.formatEmpty ? item.format(rawVal) : '—';
               return `
                 <tr>
                   <td class="mono" style="font-size: 12.5px; color: var(--accent);">${escapeHtml(item.key)}</td>
@@ -1868,6 +2141,508 @@ export function mountDiagnostics(container, ctx = {}) {
     }
   }
 
+  /**
+   * Формирует HTML-сетку .kv-grid с живыми параметрами сетевого канала входного сервера.
+   * @param {number | null} envCap
+   * @param {Record<string, any>} rt
+   * @returns {string}
+   */
+  function buildServerNetworkRuntimeHtml(envCap, rt) {
+    const ifaceLabel = formatNetInterfaceLabel(rt.net_iface, rt.net_source);
+    const hasIface = Boolean(rt.net_iface);
+
+    const hasLinkSpeed = rt.net_link_speed_mbps !== null;
+    const linkSpeedLabel = hasLinkSpeed
+      ? formatCapacityMbpsValue(rt.net_link_speed_mbps)
+      : 'Не определена (виртуальный NIC)';
+
+    const hasEnvCap = envCap !== null;
+    const envCapLabel = hasEnvCap ? formatCapacityMbpsValue(envCap) : 'Не задана';
+
+    const hasActiveCap = rt.net_capacity_mbps !== null;
+    const sourceLabel = formatCapacitySourceLabel(rt.net_capacity_source);
+    const activeCapLabel = hasActiveCap
+      ? sourceLabel
+        ? `${formatCapacityCompact(rt.net_capacity_mbps)} (${sourceLabel})`
+        : formatCapacityCompact(rt.net_capacity_mbps)
+      : 'Авто не определено';
+
+    const hasSpeed = rt.net_rx_mbps !== null || rt.net_tx_mbps !== null;
+    const speedSummary = hasSpeed
+      ? `↓ ${formatNetSpeedNum(rt.net_rx_mbps ?? 0)} / ↑ ${formatNetSpeedNum(rt.net_tx_mbps ?? 0)} Мбит/с${
+          rt.net_used_pct !== null ? ` (${rt.net_used_pct.toFixed(1)}%)` : ''
+        }`
+      : 'Ожидание замера…';
+
+    const usedPct = rt.net_used_pct;
+    const speedSubCls =
+      usedPct !== null && usedPct >= 90
+        ? 'text-danger'
+        : usedPct !== null && usedPct >= 75
+          ? 'text-warning'
+          : '';
+
+    return `
+      <div class="kv-grid">
+        <div class="kv-item">
+          <div class="kv-key">Отслеживаемый интерфейс</div>
+          <div class="kv-val mono ${hasIface ? '' : 'text-muted'}">${escapeHtml(ifaceLabel)}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Скорость линка (ОС)</div>
+          <div class="kv-val mono ${hasLinkSpeed ? '' : 'text-muted'}">${escapeHtml(linkSpeedLabel)}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Переменная ENV</div>
+          <div class="kv-val mono ${hasEnvCap ? '' : 'text-muted'}">${escapeHtml(envCapLabel)}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Активный лимит и загрузка</div>
+          <div class="kv-val mono ${hasActiveCap ? '' : 'text-warning'}">${escapeHtml(activeCapLabel)}</div>
+          <div class="cell-sub mono ${speedSubCls}">${escapeHtml(speedSummary)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  /**
+   * Синхронизирует подсветку кнопок-пресетов и доступность кнопки сброса с текущим вводом.
+   */
+  function syncServerNetFormControls() {
+    const form = /** @type {HTMLFormElement | null} */ (
+      serverNetBodyEl.querySelector('#diag-server-network-form')
+    );
+    if (!form) {
+      return;
+    }
+
+    const capacityInput = /** @type {HTMLInputElement | null} */ (
+      form.querySelector('#diag-server-net-capacity')
+    );
+    const resetBtn = /** @type {HTMLButtonElement | null} */ (
+      form.querySelector('#btn-server-net-reset')
+    );
+
+    const rawValue = (capacityInput?.value ?? '').trim().replace(',', '.');
+    const badInput = Boolean(capacityInput?.validity?.badInput);
+    const parsed = rawValue !== '' && !badInput ? Number(rawValue) : null;
+    const activeVal = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+
+    form.querySelectorAll('.net-preset-btn[data-net-preset]').forEach((btn) => {
+      const presetVal = Number(btn.getAttribute('data-net-preset'));
+      const isActive = activeVal !== null && presetVal === activeVal;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    });
+
+    if (resetBtn) {
+      const hasSavedManual =
+        serverNetState?.server?.network_capacity_mbps !== null &&
+        serverNetState?.server?.network_capacity_mbps !== undefined;
+      const hasInputValue = rawValue !== '' || badInput;
+      resetBtn.disabled = savingServerNet || (!hasSavedManual && !hasInputValue);
+    }
+  }
+
+  function renderServerNetworkSection({ preserveFormValues = false } = {}) {
+    if (unmounted) {
+      return;
+    }
+
+    if (serverNetLoading && !serverNetState) {
+      serverNetBadgeEl.innerHTML = '';
+      serverNetBodyEl.innerHTML = renderLoadingState(
+        'Загрузка параметров сетевого канала сервера…'
+      );
+      return;
+    }
+
+    if (serverNetError && !serverNetState) {
+      serverNetBadgeEl.innerHTML = statusBadge('ERROR');
+      serverNetBodyEl.innerHTML = `
+        <div class="alert-banner alert-banner-danger items-center justify-between flex-wrap">
+          <div class="flex items-center gap-2">
+            ${icon('alert')}
+            <span>${escapeHtml(serverNetError)}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="reload-server-net">
+            ${icon('refresh')}
+            <span>Повторить</span>
+          </button>
+        </div>
+      `;
+      return;
+    }
+
+    const manualCapacity = serverNetState?.server?.network_capacity_mbps ?? null;
+    const envCapacity = serverNetState?.env_capacity_mbps ?? null;
+    const rt = serverNetState?.runtime || {
+      net_iface: null,
+      net_source: null,
+      net_rx_mbps: null,
+      net_tx_mbps: null,
+      net_total_mbps: null,
+      net_link_speed_mbps: null,
+      net_capacity_mbps: null,
+      net_capacity_source: 'unknown',
+      net_used_pct: null,
+    };
+
+    if (rt.net_capacity_mbps !== null) {
+      const sourceLabel = formatCapacitySourceLabel(rt.net_capacity_source);
+      const badgeLabel = sourceLabel
+        ? `${formatCapacityCompact(rt.net_capacity_mbps)} (${sourceLabel})`
+        : formatCapacityCompact(rt.net_capacity_mbps);
+      const capBadgeCls =
+        rt.net_capacity_source === 'detected' ? 'badge-online' : 'badge-accent';
+
+      let loadBadgeHtml = '';
+      if (rt.net_used_pct !== null) {
+        const loadCls =
+          rt.net_used_pct >= 90
+            ? 'badge-danger'
+            : rt.net_used_pct >= 75
+              ? 'badge-warning'
+              : 'badge-neutral';
+        loadBadgeHtml = `<span class="badge ${loadCls} mono">Загрузка: ${escapeHtml(rt.net_used_pct.toFixed(1))}%</span>`;
+      }
+
+      serverNetBadgeEl.innerHTML = `
+        <span class="badge ${capBadgeCls}"><span class="status-dot"></span>${escapeHtml(badgeLabel)}</span>
+        ${loadBadgeHtml}
+      `;
+    } else {
+      serverNetBadgeEl.innerHTML = `
+        <span class="badge badge-warning"><span class="status-dot"></span>Авто не определено</span>
+      `;
+    }
+
+    const runtimeHtml = buildServerNetworkRuntimeHtml(envCapacity, rt);
+
+    // При фоновом обновлении не сбрасываем незавершённый ввод пользователя
+    const existingForm = /** @type {HTMLFormElement | null} */ (
+      serverNetBodyEl.querySelector('#diag-server-network-form')
+    );
+    if (preserveFormValues && serverNetDirty && existingForm) {
+      const runtimeBox = serverNetBodyEl.querySelector('[data-server-network-runtime-box]');
+      if (runtimeBox) {
+        runtimeBox.innerHTML = runtimeHtml;
+      }
+      syncServerNetFormControls();
+      return;
+    }
+
+    serverNetBodyEl.innerHTML = `
+      <div data-server-network-runtime-box class="mb-4">
+        ${runtimeHtml}
+      </div>
+
+      <form id="diag-server-network-form" novalidate>
+        <div class="form-group">
+          <label class="form-label" for="diag-server-net-capacity">
+            <span>Пропускная способность канала (Мбит/с)</span>
+            <span class="text-muted mono">${MIN_SERVER_NET_CAPACITY_MBPS}..${MAX_SERVER_NET_CAPACITY_MBPS.toLocaleString('ru-RU')} Мбит/с</span>
+          </label>
+          <input
+            id="diag-server-net-capacity"
+            name="network_capacity_mbps"
+            type="number"
+            class="form-input mono"
+            style="max-width: 320px;"
+            min="${MIN_SERVER_NET_CAPACITY_MBPS}"
+            max="${MAX_SERVER_NET_CAPACITY_MBPS}"
+            step="any"
+            placeholder="Авто (ОС / ENV)"
+            value="${manualCapacity !== null ? escapeHtml(manualCapacity) : ''}"
+            ${savingServerNet ? 'disabled' : ''}
+          >
+          <div class="net-preset-group mt-2" role="group" aria-label="Быстрые пресеты пропускной способности">
+            ${SERVER_NET_CAPACITY_PRESETS.map((preset) => {
+              const isActive = manualCapacity !== null && manualCapacity === preset.value;
+              return `
+                <button
+                  type="button"
+                  class="net-preset-btn${isActive ? ' active' : ''}"
+                  data-net-preset="${preset.value}"
+                  aria-pressed="${isActive ? 'true' : 'false'}"
+                  title="${preset.value} Мбит/с"
+                  ${savingServerNet ? 'disabled' : ''}
+                >
+                  ${escapeHtml(preset.label)}
+                </button>
+              `;
+            }).join('')}
+          </div>
+          <p class="form-hint">
+            Задайте тарифную пропускную способность канала хостера в Мбит/с или оставьте поле пустым для автоопределения.
+          </p>
+        </div>
+
+        <div class="alert-banner alert-banner-info mb-3">
+          ${icon('info')}
+          <div>
+            <strong>Расчёт загрузки (Full-Duplex):</strong>
+            <span class="mono">max(RX, TX) / канал × 100%</span> — транзитный VPN-трафик не удваивает загрузку канала.
+            <strong>Приоритет:</strong>
+            Вручную в Web-UI → <span class="mono">ENV SERVER_NETWORK_CAPACITY_MBPS</span> → Автоопределение ОС.
+          </div>
+        </div>
+
+        <div id="diag-server-net-error" class="alert-banner alert-banner-danger mb-3 hidden" role="alert"></div>
+
+        <div class="flex items-center gap-3 flex-wrap">
+          <button type="submit" id="btn-server-net-save" class="btn btn-primary" ${savingServerNet ? 'disabled' : ''}>
+            ${savingServerNet ? '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>' : `${icon('check')}<span>Сохранить</span>`}
+          </button>
+          <button
+            type="button"
+            id="btn-server-net-reset"
+            class="btn btn-secondary"
+            data-action="reset-server-net"
+            ${savingServerNet || manualCapacity === null ? 'disabled' : ''}
+          >
+            ${icon('refresh')}
+            <span>Сбросить на авто</span>
+          </button>
+        </div>
+      </form>
+    `;
+  }
+
+  function showServerNetFormError(message) {
+    const errEl = serverNetBodyEl.querySelector('#diag-server-net-error');
+    if (!errEl) {
+      return;
+    }
+    if (!message) {
+      errEl.classList.add('hidden');
+      errEl.innerHTML = '';
+      return;
+    }
+    errEl.innerHTML = `${icon('alert')}<span>${escapeHtml(message)}</span>`;
+    errEl.classList.remove('hidden');
+  }
+
+  async function loadServerNetworkSettings({ silent = false } = {}) {
+    if (typeof api.getSystemNetwork !== 'function') {
+      serverNetLoading = false;
+      serverNetError = 'API параметров сетевого канала сервера недоступен.';
+      renderServerNetworkSection();
+      return;
+    }
+
+    const seq = ++serverNetSeq;
+    if (!silent && !serverNetState) {
+      serverNetLoading = true;
+      serverNetError = null;
+      renderServerNetworkSection();
+    }
+
+    try {
+      const res = await api.getSystemNetwork();
+      if (unmounted || seq !== serverNetSeq) {
+        return;
+      }
+      serverNetState = extractServerNetworkPayload(res);
+      serverNetLoading = false;
+      serverNetError = null;
+      renderServerNetworkSection({ preserveFormValues: silent });
+    } catch (err) {
+      if (unmounted || seq !== serverNetSeq) {
+        return;
+      }
+      const message = formatApiError(err);
+      serverNetLoading = false;
+      serverNetError = message;
+      if (silent && serverNetState) {
+        showToast(message, 'error');
+      } else {
+        renderServerNetworkSection();
+      }
+    }
+  }
+
+  /**
+   * Сохраняет ручное значение пропускной способности (или сбрасывает на null).
+   * @param {number | null} capacityValue
+   * @param {{ isReset?: boolean }} [options]
+   */
+  async function saveServerNetworkCapacity(capacityValue, { isReset = false } = {}) {
+    if (savingServerNet || unmounted) {
+      return;
+    }
+
+    showServerNetFormError('');
+
+    if (typeof api.updateSystemNetwork !== 'function') {
+      const msg = 'API сохранения параметров сетевого канала сервера недоступен.';
+      showServerNetFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const form = /** @type {HTMLFormElement | null} */ (
+      serverNetBodyEl.querySelector('#diag-server-network-form')
+    );
+    const capacityInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#diag-server-net-capacity')
+    );
+    const saveBtn = /** @type {HTMLButtonElement | null} */ (
+      form?.querySelector('#btn-server-net-save')
+    );
+    const resetBtn = /** @type {HTMLButtonElement | null} */ (
+      form?.querySelector('#btn-server-net-reset')
+    );
+
+    savingServerNet = true;
+    if (capacityInput) {
+      capacityInput.disabled = true;
+    }
+    form?.querySelectorAll('.net-preset-btn[data-net-preset]').forEach((btn) => {
+      if (btn instanceof HTMLButtonElement) {
+        btn.disabled = true;
+      }
+    });
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      if (!isReset) {
+        saveBtn.innerHTML =
+          '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>';
+      }
+    }
+    if (resetBtn) {
+      resetBtn.disabled = true;
+      if (isReset) {
+        resetBtn.innerHTML =
+          '<span class="spinner" aria-hidden="true"></span><span>Сброс…</span>';
+      }
+    }
+
+    let succeeded = false;
+    let needsRefresh = false;
+
+    try {
+      const res = await api.updateSystemNetwork({
+        network_capacity_mbps: capacityValue,
+      });
+      if (unmounted) {
+        return;
+      }
+
+      serverNetDirty = false;
+      if (res && typeof res === 'object') {
+        serverNetState = extractServerNetworkPayload(res);
+        needsRefresh = !res.runtime;
+      } else {
+        needsRefresh = true;
+      }
+      succeeded = true;
+
+      showToast('Настройка сетевого канала сохранена', 'success');
+    } catch (err) {
+      if (!unmounted) {
+        const msg = formatApiError(err);
+        showServerNetFormError(msg);
+        showToast(msg, 'error', 6500);
+      }
+    } finally {
+      savingServerNet = false;
+      if (!unmounted) {
+        if (succeeded) {
+          renderServerNetworkSection();
+        } else {
+          const curForm = serverNetBodyEl.querySelector('#diag-server-network-form');
+          if (curForm) {
+            const curInput = curForm.querySelector('#diag-server-net-capacity');
+            if (curInput instanceof HTMLInputElement) {
+              curInput.disabled = false;
+            }
+            curForm.querySelectorAll('.net-preset-btn[data-net-preset]').forEach((btn) => {
+              if (btn instanceof HTMLButtonElement) {
+                btn.disabled = false;
+              }
+            });
+            const curSaveBtn = curForm.querySelector('#btn-server-net-save');
+            if (curSaveBtn instanceof HTMLButtonElement) {
+              curSaveBtn.disabled = false;
+              curSaveBtn.innerHTML = `${icon('check')}<span>Сохранить</span>`;
+            }
+            const curResetBtn = curForm.querySelector('#btn-server-net-reset');
+            if (curResetBtn instanceof HTMLButtonElement) {
+              curResetBtn.innerHTML = `${icon('refresh')}<span>Сбросить на авто</span>`;
+            }
+            syncServerNetFormControls();
+          }
+        }
+      }
+    }
+
+    if (succeeded && needsRefresh && !unmounted) {
+      await loadServerNetworkSettings({ silent: true });
+    }
+  }
+
+  async function handleServerNetworkSubmit(event) {
+    event.preventDefault();
+    if (savingServerNet || unmounted) {
+      return;
+    }
+
+    showServerNetFormError('');
+
+    const form = /** @type {HTMLFormElement | null} */ (
+      serverNetBodyEl.querySelector('#diag-server-network-form')
+    );
+    const capacityInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#diag-server-net-capacity')
+    );
+
+    if (capacityInput?.validity?.badInput) {
+      showServerNetFormError(
+        `Введите корректное число от ${MIN_SERVER_NET_CAPACITY_MBPS} до ${MAX_SERVER_NET_CAPACITY_MBPS.toLocaleString('ru-RU')} Мбит/с.`
+      );
+      capacityInput.focus();
+      return;
+    }
+
+    const rawValue = (capacityInput?.value ?? '').trim().replace(',', '.');
+    /** @type {number | null} */
+    let capacityValue = null;
+
+    if (rawValue !== '') {
+      const parsed = Number(rawValue);
+      if (
+        !Number.isFinite(parsed) ||
+        parsed < MIN_SERVER_NET_CAPACITY_MBPS ||
+        parsed > MAX_SERVER_NET_CAPACITY_MBPS
+      ) {
+        showServerNetFormError(
+          `Пропускная способность канала должна быть числом от ${MIN_SERVER_NET_CAPACITY_MBPS} до ${MAX_SERVER_NET_CAPACITY_MBPS.toLocaleString('ru-RU')} Мбит/с (или оставьте поле пустым для автоопределения).`
+        );
+        capacityInput?.focus();
+        return;
+      }
+      capacityValue = parsed;
+    }
+
+    await saveServerNetworkCapacity(capacityValue, { isReset: false });
+  }
+
+  async function handleServerNetworkReset() {
+    if (savingServerNet || unmounted) {
+      return;
+    }
+
+    const capacityInput = /** @type {HTMLInputElement | null} */ (
+      serverNetBodyEl.querySelector('#diag-server-net-capacity')
+    );
+    if (capacityInput) {
+      capacityInput.value = '';
+    }
+    syncServerNetFormControls();
+    await saveServerNetworkCapacity(null, { isReset: true });
+  }
+
   async function refreshAll({ silent = false } = {}) {
     if (refreshingAll || unmounted) {
       return;
@@ -1883,6 +2658,7 @@ export function mountDiagnostics(container, ctx = {}) {
         loadStatus({ silent }),
         loadDnsSettings({ silent }),
         loadTrafficLogSettings({ silent }),
+        loadServerNetworkSettings({ silent }),
         loadDiagnostics({ silent }),
       ]);
     } finally {
@@ -1922,6 +2698,7 @@ export function mountDiagnostics(container, ctx = {}) {
         loadStatus({ silent: true }),
         loadDnsSettings({ silent: true }),
         loadTrafficLogSettings({ silent: true }),
+        loadServerNetworkSettings({ silent: true }),
         loadDiagnostics({ silent: true }),
       ]);
       if (typeof ctx.refreshStatus === 'function') {
@@ -2147,6 +2924,50 @@ export function mountDiagnostics(container, ctx = {}) {
     }
   };
 
+  const onServerNetBodySubmit = (event) => {
+    const target = event.target;
+    if (target instanceof HTMLFormElement && target.id === 'diag-server-network-form') {
+      handleServerNetworkSubmit(event);
+    }
+  };
+
+  const onServerNetBodyClick = (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (target.closest('[data-action="reload-server-net"]')) {
+      loadServerNetworkSettings({ silent: false });
+      return;
+    }
+    const presetBtn = target.closest('.net-preset-btn[data-net-preset]');
+    if (presetBtn && !savingServerNet) {
+      const presetVal = presetBtn.getAttribute('data-net-preset');
+      const capacityInput = /** @type {HTMLInputElement | null} */ (
+        serverNetBodyEl.querySelector('#diag-server-net-capacity')
+      );
+      if (capacityInput && presetVal) {
+        capacityInput.value = presetVal;
+        serverNetDirty = true;
+        showServerNetFormError('');
+        syncServerNetFormControls();
+      }
+      return;
+    }
+    if (target.closest('[data-action="reset-server-net"]')) {
+      handleServerNetworkReset();
+    }
+  };
+
+  const onServerNetBodyInput = (event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.id === 'diag-server-net-capacity') {
+      serverNetDirty = true;
+      showServerNetFormError('');
+      syncServerNetFormControls();
+    }
+  };
+
   refreshAllBtn.addEventListener('click', onRefreshAllClick);
   applyBtn.addEventListener('click', handleApply);
   refreshTermBtn.addEventListener('click', onRefreshTerminalClick);
@@ -2159,6 +2980,10 @@ export function mountDiagnostics(container, ctx = {}) {
   tlogBodyEl.addEventListener('submit', onTlogBodySubmit);
   tlogBodyEl.addEventListener('click', onTlogBodyClick);
   tlogBodyEl.addEventListener('change', onTlogBodyChange);
+  serverNetBodyEl.addEventListener('submit', onServerNetBodySubmit);
+  serverNetBodyEl.addEventListener('click', onServerNetBodyClick);
+  serverNetBodyEl.addEventListener('input', onServerNetBodyInput);
+  serverNetBodyEl.addEventListener('change', onServerNetBodyInput);
   passwordForm.addEventListener('submit', handlePasswordSubmit);
   passwordForm.addEventListener('click', onPasswordFormClick);
   currentPasswordInput.addEventListener('input', onPasswordInput);
@@ -2169,6 +2994,7 @@ export function mountDiagnostics(container, ctx = {}) {
   loadStatus({ silent: false });
   loadDnsSettings({ silent: false });
   loadTrafficLogSettings({ silent: false });
+  loadServerNetworkSettings({ silent: false });
   loadDiagnostics({ silent: false });
 
   return {
@@ -2187,6 +3013,10 @@ export function mountDiagnostics(container, ctx = {}) {
       tlogBodyEl.removeEventListener('submit', onTlogBodySubmit);
       tlogBodyEl.removeEventListener('click', onTlogBodyClick);
       tlogBodyEl.removeEventListener('change', onTlogBodyChange);
+      serverNetBodyEl.removeEventListener('submit', onServerNetBodySubmit);
+      serverNetBodyEl.removeEventListener('click', onServerNetBodyClick);
+      serverNetBodyEl.removeEventListener('input', onServerNetBodyInput);
+      serverNetBodyEl.removeEventListener('change', onServerNetBodyInput);
       passwordForm.removeEventListener('submit', handlePasswordSubmit);
       passwordForm.removeEventListener('click', onPasswordFormClick);
       currentPasswordInput.removeEventListener('input', onPasswordInput);

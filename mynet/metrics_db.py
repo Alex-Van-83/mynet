@@ -240,7 +240,11 @@ class MetricsDB:
                     mem_available_kb INTEGER NOT NULL,
                     conntrack_count INTEGER,
                     conntrack_max INTEGER,
-                    cpu_pct REAL
+                    cpu_pct REAL,
+                    net_rx_mbps REAL,
+                    net_tx_mbps REAL,
+                    net_rx_bytes_delta INTEGER,
+                    net_tx_bytes_delta INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_system_points_ts
                     ON system_points (ts);
@@ -368,6 +372,7 @@ class MetricsDB:
             )
             self._migrate_client_route_tables_to_3d()
             self._migrate_system_points_cpu()
+            self._migrate_system_points_network()
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_cr_points_iface_ts
@@ -403,6 +408,39 @@ class MetricsDB:
 
         try:
             self._conn.execute("ALTER TABLE system_points ADD COLUMN cpu_pct REAL")
+            if started_tx:
+                self._conn.commit()
+        except Exception:
+            if started_tx and self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+
+    def _migrate_system_points_network(self) -> None:
+        """Idempotently add nullable network columns to legacy system_points tables."""
+        cols = self._table_columns("system_points")
+        missing = [
+            (name, col_type)
+            for name, col_type in (
+                ("net_rx_mbps", "REAL"),
+                ("net_tx_mbps", "REAL"),
+                ("net_rx_bytes_delta", "INTEGER"),
+                ("net_tx_bytes_delta", "INTEGER"),
+            )
+            if name not in cols
+        ]
+        if not missing:
+            return
+
+        started_tx = False
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+
+        try:
+            for name, col_type in missing:
+                self._conn.execute(
+                    f"ALTER TABLE system_points ADD COLUMN {name} {col_type}"
+                )
             if started_tx:
                 self._conn.commit()
         except Exception:
@@ -951,12 +989,20 @@ class MetricsDB:
         conntrack_count: int | None,
         conntrack_max: int | None,
         cpu_pct: float | None = None,
+        net_rx_mbps: float | None = None,
+        net_tx_mbps: float | None = None,
+        net_rx_bytes_delta: int | None = None,
+        net_tx_bytes_delta: int | None = None,
     ) -> None:
         """Record an entry-server resource usage sample."""
         ts_int = int(ts)
         ct_count = None if conntrack_count is None else int(conntrack_count)
         ct_max = None if conntrack_max is None else int(conntrack_max)
         cpu_val = None if cpu_pct is None else round(max(0.0, min(100.0, float(cpu_pct))), 2)
+        net_rx_val = None if net_rx_mbps is None else round(max(0.0, float(net_rx_mbps)), 4)
+        net_tx_val = None if net_tx_mbps is None else round(max(0.0, float(net_tx_mbps)), 4)
+        net_rx_b = None if net_rx_bytes_delta is None else max(0, int(net_rx_bytes_delta))
+        net_tx_b = None if net_tx_bytes_delta is None else max(0, int(net_tx_bytes_delta))
 
         with self._lock, self._conn:
             self._conn.execute(
@@ -964,9 +1010,11 @@ class MetricsDB:
                 INSERT INTO system_points (
                     ts, load1, load5, load15,
                     mem_total_kb, mem_used_kb, mem_available_kb,
-                    conntrack_count, conntrack_max, cpu_pct
+                    conntrack_count, conntrack_max, cpu_pct,
+                    net_rx_mbps, net_tx_mbps,
+                    net_rx_bytes_delta, net_tx_bytes_delta
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts_int,
@@ -979,6 +1027,10 @@ class MetricsDB:
                     ct_count,
                     ct_max,
                     cpu_val,
+                    net_rx_val,
+                    net_tx_val,
+                    net_rx_b,
+                    net_tx_b,
                 ),
             )
 
@@ -1318,7 +1370,9 @@ class MetricsDB:
                 SELECT
                     id, ts, load1, load5, load15,
                     mem_total_kb, mem_used_kb, mem_available_kb,
-                    conntrack_count, conntrack_max, cpu_pct
+                    conntrack_count, conntrack_max, cpu_pct,
+                    net_rx_mbps, net_tx_mbps,
+                    net_rx_bytes_delta, net_tx_bytes_delta
                 FROM system_points
                 WHERE ts >= ?
                 ORDER BY ts ASC, id ASC

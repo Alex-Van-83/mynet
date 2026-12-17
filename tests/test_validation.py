@@ -33,6 +33,7 @@ from mynet.validation import (
     validate_ipset_id,
     validate_ipset_payload,
     validate_route_payload,
+    validate_server_payload,
     validate_table_payload,
     validate_traffic_log_payload,
 )
@@ -1292,6 +1293,85 @@ class DomainGroupAndDnsValidationTests(unittest.TestCase):
                 with self.assertRaises(BadRequestError) as ctx:
                     validate_traffic_log_payload(bad, existing=existing)
                 self.assertEqual(ctx.exception.http_status, 400)
+                self.assertTrue(ctx.exception.message)
+
+    def test_validate_server_payload(self) -> None:
+        # Missing key, None, empty/whitespace string -> None
+        for payload in (
+            {},
+            {"network_capacity_mbps": None},
+            {"network_capacity_mbps": ""},
+            {"network_capacity_mbps": "   "},
+            {"network_capacity_mbps": None, "extra": "ignored"},
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    validate_server_payload(payload),
+                    {"network_capacity_mbps": None},
+                )
+
+        # Valid numeric and string inputs, boundaries, and rounding/type normalization
+        valid_cases: list[tuple[Any, int | float, type]] = [
+            (1, 1, int),
+            ("1", 1, int),
+            (1.0, 1, int),
+            (1000, 1000, int),
+            (1000.0, 1000, int),
+            ("500", 500, int),
+            (" 500.00 ", 500, int),
+            ("250.5", 250.5, float),
+            (250.567, 250.57, float),
+            (100000, 100000, int),
+            ("100000", 100000, int),
+            (100000.0, 100000, int),
+        ]
+        for raw_val, expected_val, expected_type in valid_cases:
+            with self.subTest(raw_val=raw_val):
+                res = validate_server_payload({"network_capacity_mbps": raw_val, "extra": 1})
+                self.assertEqual(res, {"network_capacity_mbps": expected_val})
+                self.assertIs(type(res["network_capacity_mbps"]), expected_type)
+
+        # Non-mapping payload rejected
+        for bad_payload in (None, [], "1000", 1000, True):
+            with self.subTest(bad_payload=bad_payload):
+                with self.assertRaises(BadRequestError) as ctx:
+                    validate_server_payload(bad_payload)
+                self.assertEqual(ctx.exception.http_status, 400)
+                self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
+
+        # Invalid network_capacity_mbps values rejected
+        invalid_values: list[Any] = [
+            True,
+            False,
+            0,
+            0.5,
+            0.999,
+            -5,
+            100000.01,
+            100001,
+            "0",
+            "-5",
+            "100001",
+            "bad",
+            "100,5",
+            "1_000",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            10**400,
+            [],
+            {},
+        ]
+        for bad_val in invalid_values:
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(BadRequestError) as ctx:
+                    validate_server_payload({"network_capacity_mbps": bad_val})
+                self.assertEqual(ctx.exception.http_status, 400)
+                self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
+                self.assertEqual(ctx.exception.details.get("field"), "server.network_capacity_mbps")
                 self.assertTrue(ctx.exception.message)
 
 

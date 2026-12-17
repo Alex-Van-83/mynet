@@ -636,6 +636,21 @@ export function renderLineChart(containerEl, options = {}) {
   const showArea = options.area === undefined ? true : Boolean(options.area);
   const decimals = Number.isInteger(options.decimals) ? options.decimals : 1;
 
+  const rawRefLine =
+    options.referenceLine && typeof options.referenceLine === 'object'
+      ? options.referenceLine
+      : null;
+  const refVal = rawRefLine ? toFiniteNumber(rawRefLine.value) : null;
+  const hasValidRefLine = refVal !== null && refVal > 0;
+  const refColor = hasValidRefLine
+    ? sanitizeColor(rawRefLine.color, '#F59E0B')
+    : '#F59E0B';
+  const refLabel =
+    hasValidRefLine && rawRefLine.label !== undefined && rawRefLine.label !== null
+      ? String(rawRefLine.label).trim()
+      : '';
+  const refIncludeInScale = hasValidRefLine && rawRefLine.includeInScale === true;
+
   const rawSeries = Array.isArray(options.series) ? options.series : [];
   const normalizedSeries = rawSeries.map((s, idx) => {
     const fallbackColor = CHART_PALETTE[idx % CHART_PALETTE.length];
@@ -730,7 +745,8 @@ export function renderLineChart(containerEl, options = {}) {
     }
 
     const allTimestamps = Array.from(tsSet).sort((a, b) => a - b);
-    const yScale = computeYScale(visibleValues, yMinOpt, yMaxOpt);
+    const scaleValues = refIncludeInScale ? [...visibleValues, refVal] : visibleValues;
+    const yScale = computeYScale(scaleValues, yMinOpt, yMaxOpt);
     const xSpan = xMax - xMin;
     const resolvedTimeFormat = timeFormatOpt || (xSpan <= 36 * 3600 * 1000 ? 'time' : 'datetime');
 
@@ -795,6 +811,21 @@ export function renderLineChart(containerEl, options = {}) {
         `<text x="${(padLeft - 8).toFixed(1)}" y="11" text-anchor="end" ` +
           `fill="${THEME.textDim}" font-size="10">${escapeHtml(yUnit)}</text>`
       );
+    }
+
+    let refLineMarkup = '';
+    if (hasValidRefLine && refVal >= yScale.min && refVal <= yScale.max) {
+      const refY = mapY(refVal);
+      const refYStr = refY.toFixed(1);
+      const refX2Str = (padLeft + plotW).toFixed(1);
+      const refLabelY = (refY - 4 >= 10 ? refY - 4 : refY + 11).toFixed(1);
+      refLineMarkup =
+        `<line x1="${padLeft}" y1="${refYStr}" x2="${refX2Str}" y2="${refYStr}" ` +
+          `stroke="${refColor}" stroke-width="1.25" stroke-dasharray="5 4" opacity="0.85"/>` +
+        (refLabel
+          ? `<text x="${(padLeft + plotW - 2).toFixed(1)}" y="${refLabelY}" text-anchor="end" ` +
+              `font-size="10" font-weight="600" fill="${refColor}">${escapeHtml(refLabel)}</text>`
+          : '');
     }
 
     // X axis labels (4-6 labels depending on width, or 1 for single timestamp)
@@ -889,6 +920,7 @@ export function renderLineChart(containerEl, options = {}) {
         `<g class="chart-grid">${gridParts.join('')}</g>` +
         `<g class="chart-x-axis">${xAxisParts.join('')}</g>` +
         `<g class="chart-areas">${areaParts.join('')}</g>` +
+        (refLineMarkup ? `<g class="chart-reference-line">${refLineMarkup}</g>` : '') +
         `<g class="chart-lines">${lineParts.join('')}</g>` +
         `<g class="chart-single-dots">${singleDotParts.join('')}</g>` +
         `<g class="chart-hover-layer">` +
@@ -2153,8 +2185,16 @@ export function renderBarBreakdown(containerEl, options = {}) {
   return { destroy: () => cleanupContainer(containerEl) };
 }
 
+function formatCapacityLabel(cap) {
+  if (cap >= 1000) {
+    const gbps = cap / 1000;
+    return `Лимит ${gbps.toFixed(cap % 1000 === 0 ? 0 : 1)} Гбит/с`;
+  }
+  return `Лимит ${Math.round(cap)} Мбит/с`;
+}
+
 /**
- * Отрисовка системных метрик входного сервера (CPU/RAM/Conntrack % или CPU Load Average).
+ * Отрисовка системных метрик входного сервера (CPU/RAM/Conntrack/Сеть %, сеть в Мбит/с или CPU Load Average).
  */
 export function renderSystemMetricsChart(containerEl, options = {}) {
   if (!containerEl) return null;
@@ -2163,10 +2203,18 @@ export function renderSystemMetricsChart(containerEl, options = {}) {
   const height = Number.isFinite(Number(options.height)) && Number(options.height) >= 80
     ? Number(options.height)
     : 210;
-  const mode = options.mode === 'load' ? 'load' : 'resources';
-  const emptyText = typeof options.emptyText === 'string' && options.emptyText
-    ? options.emptyText
-    : 'Нет системных метрик за выбранный период';
+  const mode =
+    options.mode === 'load'
+      ? 'load'
+      : options.mode === 'network'
+        ? 'network'
+        : 'resources';
+  const rawCap = toFiniteNumber(options.netCapacityMbps);
+  const netCapacityMbps = rawCap !== null && rawCap > 0 ? rawCap : null;
+  const area = options.area === undefined ? true : Boolean(options.area);
+  const customEmptyText =
+    typeof options.emptyText === 'string' && options.emptyText ? options.emptyText : '';
+  const defaultSystemEmpty = customEmptyText || 'Нет системных метрик за выбранный период';
 
   if (mode === 'load') {
     const load1Points = [];
@@ -2194,15 +2242,76 @@ export function renderSystemMetricsChart(containerEl, options = {}) {
       yMin: 0,
       yMax: null,
       timeFormat: options.timeFormat,
-      emptyText,
-      area: options.area === undefined ? true : Boolean(options.area),
+      emptyText: defaultSystemEmpty,
+      area,
       decimals: 2,
+    });
+  }
+
+  if (mode === 'network') {
+    const rxPoints = [];
+    const txPoints = [];
+    let peakMbps = 0;
+
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || typeof item !== 'object') continue;
+      const ts = toFiniteNumber(item.ts);
+      if (ts === null) continue;
+
+      const rawRx = toFiniteNumber(item.net_rx_mbps);
+      const rawTx = toFiniteNumber(item.net_tx_mbps);
+      const rxVal = rawRx !== null ? Math.max(0, rawRx) : null;
+      const txVal = rawTx !== null ? Math.max(0, rawTx) : null;
+
+      if (rxVal !== null && rxVal > peakMbps) peakMbps = rxVal;
+      if (txVal !== null && txVal > peakMbps) peakMbps = txVal;
+
+      const rxDetail =
+        rxVal !== null && netCapacityMbps !== null
+          ? `${((rxVal / netCapacityMbps) * 100).toFixed(1)}% от канала`
+          : '';
+      const txDetail =
+        txVal !== null && netCapacityMbps !== null
+          ? `${((txVal / netCapacityMbps) * 100).toFixed(1)}% от канала`
+          : '';
+
+      rxPoints.push({ ts, value: rxVal, detail: rxDetail });
+      txPoints.push({ ts, value: txVal, detail: txDetail });
+    }
+
+    const referenceLine =
+      netCapacityMbps !== null && peakMbps >= netCapacityMbps * 0.35
+        ? {
+            value: netCapacityMbps,
+            label: formatCapacityLabel(netCapacityMbps),
+            color: '#F59E0B',
+            includeInScale: true,
+          }
+        : null;
+
+    return renderLineChart(containerEl, {
+      series: [
+        { name: '↓ Входящий (RX)', color: CHART_PALETTE[0], points: rxPoints },
+        { name: '↑ Исходящий (TX)', color: CHART_PALETTE[1], points: txPoints },
+      ],
+      height,
+      yUnit: 'Мбит/с',
+      yMin: 0,
+      yMax: null,
+      timeFormat: options.timeFormat,
+      emptyText: customEmptyText || 'Нет сетевых метрик за выбранный период',
+      area,
+      decimals: 2,
+      referenceLine,
     });
   }
 
   const cpuPoints = [];
   const ramPoints = [];
   const ctPoints = [];
+  const netPoints = [];
+  let hasNetPoint = false;
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -2230,21 +2339,50 @@ export function renderSystemMetricsChart(containerEl, options = {}) {
     cpuPoints.push({ ts, value: cpuPct });
     ramPoints.push({ ts, value: ramPct });
     ctPoints.push({ ts, value: ctPct });
+
+    if (netCapacityMbps !== null) {
+      const rawRx = toFiniteNumber(item.net_rx_mbps);
+      const rawTx = toFiniteNumber(item.net_tx_mbps);
+      const rx = rawRx !== null ? Math.max(0, rawRx) : null;
+      const tx = rawTx !== null ? Math.max(0, rawTx) : null;
+
+      if (rx === null && tx === null) {
+        netPoints.push({ ts, value: null });
+      } else {
+        hasNetPoint = true;
+        const rxNum = rx ?? 0;
+        const txNum = tx ?? 0;
+        const peakDir = Math.max(rxNum, txNum);
+        const rawPct = (peakDir / netCapacityMbps) * 100;
+        const clampedPct = Math.max(0, Math.min(100, rawPct));
+        let detail = `↓ ${rxNum.toFixed(1)} / ↑ ${txNum.toFixed(1)} Мбит/с`;
+        if (rawPct > 100) {
+          detail += ` (${rawPct.toFixed(1)}%)`;
+        }
+        netPoints.push({ ts, value: clampedPct, detail });
+      }
+    }
+  }
+
+  const series = [
+    { name: 'CPU', color: CHART_PALETTE[3], points: cpuPoints },
+    { name: 'RAM', color: CHART_PALETTE[0], points: ramPoints },
+    { name: 'Conntrack', color: CHART_PALETTE[2], points: ctPoints },
+  ];
+
+  if (netCapacityMbps !== null && hasNetPoint) {
+    series.push({ name: 'Сеть', color: CHART_PALETTE[1], points: netPoints });
   }
 
   return renderLineChart(containerEl, {
-    series: [
-      { name: 'CPU', color: CHART_PALETTE[3], points: cpuPoints },
-      { name: 'RAM', color: CHART_PALETTE[0], points: ramPoints },
-      { name: 'Conntrack', color: CHART_PALETTE[2], points: ctPoints },
-    ],
+    series,
     height,
     yUnit: '%',
     yMin: 0,
     yMax: 100,
     timeFormat: options.timeFormat,
-    emptyText,
-    area: options.area === undefined ? true : Boolean(options.area),
+    emptyText: defaultSystemEmpty,
+    area,
     decimals: 1,
   });
 }

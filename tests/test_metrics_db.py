@@ -1920,6 +1920,378 @@ class MetricsDBTests(unittest.TestCase):
                 self.assertIsNone(hist_reopen[0]["cpu_pct"])
                 self.assertEqual(hist_reopen[1]["cpu_pct"], 42.5)
 
+    def test_system_points_network_recording_default_rounding_and_clamping(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = self.base_ts
+
+            # 1) Backward-compatible call without network kwargs -> all 4 fields are None
+            db.record_system_sample(
+                now - 300,
+                load1=0.20,
+                load5=0.18,
+                load15=0.15,
+                mem_total_kb=2_000_000,
+                mem_used_kb=500_000,
+                mem_available_kb=1_500_000,
+                conntrack_count=100,
+                conntrack_max=65536,
+                cpu_pct=12.5,
+            )
+            # 2) Valid network values with rounding to 4 decimals
+            db.record_system_sample(
+                now - 240,
+                load1=0.50,
+                load5=0.40,
+                load15=0.30,
+                mem_total_kb=2_000_000,
+                mem_used_kb=600_000,
+                mem_available_kb=1_400_000,
+                conntrack_count=200,
+                conntrack_max=65536,
+                cpu_pct=35.0,
+                net_rx_mbps=123.45678,
+                net_tx_mbps=45.67891,
+                net_rx_bytes_delta=15_000_000,
+                net_tx_bytes_delta=5_500_000,
+            )
+            # 3) Negative values clamped to 0.0 / 0
+            db.record_system_sample(
+                now - 180,
+                load1=0.30,
+                load5=0.25,
+                load15=0.20,
+                mem_total_kb=2_000_000,
+                mem_used_kb=550_000,
+                mem_available_kb=1_450_000,
+                conntrack_count=120,
+                conntrack_max=65536,
+                net_rx_mbps=-5.25,
+                net_tx_mbps=-0.001,
+                net_rx_bytes_delta=-100,
+                net_tx_bytes_delta=-1,
+            )
+            # 4) Explicit zero values stay 0.0 / 0 (distinct from None)
+            db.record_system_sample(
+                now - 120,
+                load1=0.15,
+                load5=0.12,
+                load15=0.10,
+                mem_total_kb=2_000_000,
+                mem_used_kb=450_000,
+                mem_available_kb=1_550_000,
+                conntrack_count=90,
+                conntrack_max=65536,
+                net_rx_mbps=0.0,
+                net_tx_mbps=0.0,
+                net_rx_bytes_delta=0,
+                net_tx_bytes_delta=0,
+            )
+            # 5) Partial network fields leave omitted ones as None
+            db.record_system_sample(
+                now - 60,
+                load1=0.22,
+                load5=0.20,
+                load15=0.18,
+                mem_total_kb=2_000_000,
+                mem_used_kb=520_000,
+                mem_available_kb=1_480_000,
+                conntrack_count=110,
+                conntrack_max=65536,
+                net_rx_mbps=10.5,
+                net_tx_bytes_delta=4096,
+            )
+
+            rows = db.get_system_history(hours=24, now_ts=now)
+            self.assertEqual(len(rows), 5)
+
+            # Row 0: defaults -> None
+            for key in (
+                "net_rx_mbps",
+                "net_tx_mbps",
+                "net_rx_bytes_delta",
+                "net_tx_bytes_delta",
+            ):
+                self.assertIn(key, rows[0])
+                self.assertIsNone(rows[0][key])
+
+            # Row 1: valid values & types
+            self.assertIsInstance(rows[1]["net_rx_mbps"], float)
+            self.assertIsInstance(rows[1]["net_tx_mbps"], float)
+            self.assertIsInstance(rows[1]["net_rx_bytes_delta"], int)
+            self.assertIsInstance(rows[1]["net_tx_bytes_delta"], int)
+            self.assertEqual(rows[1]["net_rx_mbps"], 123.4568)
+            self.assertEqual(rows[1]["net_tx_mbps"], 45.6789)
+            self.assertEqual(rows[1]["net_rx_bytes_delta"], 15_000_000)
+            self.assertEqual(rows[1]["net_tx_bytes_delta"], 5_500_000)
+
+            # Row 2: negative values clamped to 0.0 / 0
+            self.assertIsInstance(rows[2]["net_rx_mbps"], float)
+            self.assertIsInstance(rows[2]["net_tx_mbps"], float)
+            self.assertIsInstance(rows[2]["net_rx_bytes_delta"], int)
+            self.assertIsInstance(rows[2]["net_tx_bytes_delta"], int)
+            self.assertEqual(rows[2]["net_rx_mbps"], 0.0)
+            self.assertEqual(rows[2]["net_tx_mbps"], 0.0)
+            self.assertEqual(rows[2]["net_rx_bytes_delta"], 0)
+            self.assertEqual(rows[2]["net_tx_bytes_delta"], 0)
+
+            # Row 3: explicit zeros
+            self.assertEqual(rows[3]["net_rx_mbps"], 0.0)
+            self.assertEqual(rows[3]["net_tx_mbps"], 0.0)
+            self.assertEqual(rows[3]["net_rx_bytes_delta"], 0)
+            self.assertEqual(rows[3]["net_tx_bytes_delta"], 0)
+
+            # Row 4: partial fields
+            self.assertEqual(rows[4]["net_rx_mbps"], 10.5)
+            self.assertIsNone(rows[4]["net_tx_mbps"])
+            self.assertIsNone(rows[4]["net_rx_bytes_delta"])
+            self.assertEqual(rows[4]["net_tx_bytes_delta"], 4096)
+
+    def test_migrate_legacy_system_points_adds_network_columns_idempotently(self) -> None:
+        net_cols = (
+            "net_rx_mbps",
+            "net_tx_mbps",
+            "net_rx_bytes_delta",
+            "net_tx_bytes_delta",
+        )
+
+        # Case A: legacy DB predating both cpu_pct and net_* columns
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_pre_cpu.db"
+            legacy_ts = self.base_ts - 600
+            new_ts = self.base_ts - 60
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE system_points (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts INTEGER NOT NULL,
+                        load1 REAL NOT NULL,
+                        load5 REAL NOT NULL,
+                        load15 REAL NOT NULL,
+                        mem_total_kb INTEGER NOT NULL,
+                        mem_used_kb INTEGER NOT NULL,
+                        mem_available_kb INTEGER NOT NULL,
+                        conntrack_count INTEGER,
+                        conntrack_max INTEGER
+                    );
+                    CREATE INDEX idx_system_points_ts
+                        ON system_points (ts);
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO system_points (
+                        ts, load1, load5, load15,
+                        mem_total_kb, mem_used_kb, mem_available_kb,
+                        conntrack_count, conntrack_max
+                    )
+                    VALUES (?, 0.40, 0.30, 0.20, 4096000, 1024000, 3072000, 210, 65536)
+                    """,
+                    (legacy_ts,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with MetricsDB(db_path) as db:
+                cols = {
+                    row["name"]
+                    for row in db._conn.execute("PRAGMA table_info(system_points)").fetchall()
+                }
+                self.assertIn("cpu_pct", cols)
+                for col in net_cols:
+                    self.assertIn(col, cols)
+
+                hist_before = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_before), 1)
+                self.assertEqual(hist_before[0]["ts"], legacy_ts)
+                self.assertIsNone(hist_before[0]["cpu_pct"])
+                for col in net_cols:
+                    self.assertIsNone(hist_before[0][col])
+
+                db.record_system_sample(
+                    new_ts,
+                    load1=0.90,
+                    load5=0.80,
+                    load15=0.70,
+                    mem_total_kb=4096000,
+                    mem_used_kb=1500000,
+                    mem_available_kb=2596000,
+                    conntrack_count=350,
+                    conntrack_max=65536,
+                    cpu_pct=51.25,
+                    net_rx_mbps=88.1234,
+                    net_tx_mbps=77.5678,
+                    net_rx_bytes_delta=11_015_425,
+                    net_tx_bytes_delta=9_695_975,
+                )
+
+                hist_after = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_after), 2)
+                for col in net_cols:
+                    self.assertIsNone(hist_after[0][col])
+                self.assertEqual(hist_after[1]["cpu_pct"], 51.25)
+                self.assertEqual(hist_after[1]["net_rx_mbps"], 88.1234)
+                self.assertEqual(hist_after[1]["net_tx_mbps"], 77.5678)
+                self.assertEqual(hist_after[1]["net_rx_bytes_delta"], 11_015_425)
+                self.assertEqual(hist_after[1]["net_tx_bytes_delta"], 9_695_975)
+
+            with MetricsDB(db_path) as db2:
+                db2._init_schema()
+                db2._migrate_system_points_network()
+                hist_reopen = db2.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_reopen), 2)
+                for col in net_cols:
+                    self.assertIsNone(hist_reopen[0][col])
+                self.assertEqual(hist_reopen[1]["net_rx_mbps"], 88.1234)
+                self.assertEqual(hist_reopen[1]["net_tx_bytes_delta"], 9_695_975)
+
+        # Case B: legacy DB with cpu_pct, but without net_* columns
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_with_cpu.db"
+            legacy_ts = self.base_ts - 900
+            new_ts = self.base_ts - 30
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE system_points (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts INTEGER NOT NULL,
+                        load1 REAL NOT NULL,
+                        load5 REAL NOT NULL,
+                        load15 REAL NOT NULL,
+                        mem_total_kb INTEGER NOT NULL,
+                        mem_used_kb INTEGER NOT NULL,
+                        mem_available_kb INTEGER NOT NULL,
+                        conntrack_count INTEGER,
+                        conntrack_max INTEGER,
+                        cpu_pct REAL
+                    );
+                    CREATE INDEX idx_system_points_ts
+                        ON system_points (ts);
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO system_points (
+                        ts, load1, load5, load15,
+                        mem_total_kb, mem_used_kb, mem_available_kb,
+                        conntrack_count, conntrack_max, cpu_pct
+                    )
+                    VALUES (?, 0.65, 0.50, 0.40, 8192000, 2048000, 6144000, 512, 131072, 28.75)
+                    """,
+                    (legacy_ts,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with MetricsDB(db_path) as db:
+                cols = {
+                    row["name"]
+                    for row in db._conn.execute("PRAGMA table_info(system_points)").fetchall()
+                }
+                for col in net_cols:
+                    self.assertIn(col, cols)
+
+                hist_before = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_before), 1)
+                self.assertEqual(hist_before[0]["ts"], legacy_ts)
+                self.assertEqual(hist_before[0]["cpu_pct"], 28.75)
+                self.assertEqual(hist_before[0]["conntrack_count"], 512)
+                for col in net_cols:
+                    self.assertIsNone(hist_before[0][col])
+
+                db.record_system_sample(
+                    new_ts,
+                    load1=1.10,
+                    load5=0.95,
+                    load15=0.80,
+                    mem_total_kb=8192000,
+                    mem_used_kb=2500000,
+                    mem_available_kb=5692000,
+                    conntrack_count=640,
+                    conntrack_max=131072,
+                    cpu_pct=33.5,
+                    net_rx_mbps=215.75,
+                    net_tx_mbps=210.25,
+                    net_rx_bytes_delta=404_531_250,
+                    net_tx_bytes_delta=394_218_750,
+                )
+
+                hist_after = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_after), 2)
+                self.assertEqual(hist_after[0]["cpu_pct"], 28.75)
+                for col in net_cols:
+                    self.assertIsNone(hist_after[0][col])
+                self.assertEqual(hist_after[1]["net_rx_mbps"], 215.75)
+                self.assertEqual(hist_after[1]["net_tx_mbps"], 210.25)
+                self.assertEqual(hist_after[1]["net_rx_bytes_delta"], 404_531_250)
+                self.assertEqual(hist_after[1]["net_tx_bytes_delta"], 394_218_750)
+
+            with MetricsDB(db_path) as db2:
+                db2._init_schema()
+                db2._migrate_system_points_network()
+                hist_reopen = db2.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_reopen), 2)
+                self.assertEqual(hist_reopen[0]["cpu_pct"], 28.75)
+                for col in net_cols:
+                    self.assertIsNone(hist_reopen[0][col])
+                self.assertEqual(hist_reopen[1]["net_rx_mbps"], 215.75)
+                self.assertEqual(hist_reopen[1]["net_tx_mbps"], 210.25)
+
+        # Case C: partially migrated DB (only net_rx_mbps already present)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_partial_net.db"
+            legacy_ts = self.base_ts - 300
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE system_points (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts INTEGER NOT NULL,
+                        load1 REAL NOT NULL,
+                        load5 REAL NOT NULL,
+                        load15 REAL NOT NULL,
+                        mem_total_kb INTEGER NOT NULL,
+                        mem_used_kb INTEGER NOT NULL,
+                        mem_available_kb INTEGER NOT NULL,
+                        conntrack_count INTEGER,
+                        conntrack_max INTEGER,
+                        cpu_pct REAL,
+                        net_rx_mbps REAL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO system_points (
+                        ts, load1, load5, load15,
+                        mem_total_kb, mem_used_kb, mem_available_kb,
+                        conntrack_count, conntrack_max, cpu_pct, net_rx_mbps
+                    )
+                    VALUES (?, 0.1, 0.1, 0.1, 1000, 500, 500, 10, 100, 5.0, 12.34)
+                    """,
+                    (legacy_ts,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with MetricsDB(db_path) as db:
+                hist = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist), 1)
+                self.assertEqual(hist[0]["net_rx_mbps"], 12.34)
+                self.assertIsNone(hist[0]["net_tx_mbps"])
+                self.assertIsNone(hist[0]["net_rx_bytes_delta"])
+                self.assertIsNone(hist[0]["net_tx_bytes_delta"])
+
     def test_get_totals_by_entity_sliding_hours_and_clamping(self) -> None:
         with MetricsDB(":memory:") as db:
             # 06:00 UTC so that now-12h falls on the previous UTC day while still inside 24h

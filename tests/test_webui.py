@@ -886,7 +886,9 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
         dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
         for marker in (
             "cpu_pct",
-            "CPU, RAM и Conntrack (%)",
+            "Ресурсы (%)",
+            "Сеть",
+            "Load Avg",
             "data-active-clients-section",
             "data-active-clients-badge",
             "data-active-clients-period-badge",
@@ -1624,6 +1626,474 @@ singleHandle.destroy();
                 f"В webui/css/styles.css отсутствует стиль '{marker}'",
             )
 
+    def test_server_network_metrics_ui_contract(self) -> None:
+        # 1. API-клиент: getSystemNetwork и updateSystemNetwork
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        api_js_clean = _strip_js_comments(api_js)
+        self.assertIn(
+            "getSystemNetwork",
+            api_js,
+            "В webui/js/api.js должен быть метод getSystemNetwork",
+        )
+        self.assertIn(
+            "updateSystemNetwork",
+            api_js,
+            "В webui/js/api.js должен быть метод updateSystemNetwork",
+        )
+        self.assertIn(
+            "/api/system/network",
+            api_js,
+            "В webui/js/api.js должен вызываться эндпоинт /api/system/network",
+        )
+        self.assertRegex(
+            api_js_clean,
+            r"""getSystemNetwork\s*:\s*\(\s*\)\s*=>\s*apiRequest\(\s*['"]GET['"]\s*,\s*['"]/api/system/network['"]\s*\)""",
+            "getSystemNetwork в webui/js/api.js должен выполнять GET /api/system/network",
+        )
+        self.assertRegex(
+            api_js_clean,
+            r"""updateSystemNetwork\s*:\s*\([^)]*\)\s*=>\s*apiRequest\(\s*['"]PUT['"]\s*,\s*['"]/api/system/network['"]""",
+            "updateSystemNetwork в webui/js/api.js должен выполнять PUT /api/system/network",
+        )
+
+        # 2. Графики: referenceLine в renderLineChart и 3 режима renderSystemMetricsChart
+        charts_js = (WEBUI_DIR / "js" / "charts.js").read_text(encoding="utf-8")
+        line_chart_idx = charts_js.find("export function renderLineChart")
+        vol_chart_idx = charts_js.find("export function renderVolumeBarChart")
+        sys_chart_idx = charts_js.find("export function renderSystemMetricsChart")
+        self.assertNotEqual(line_chart_idx, -1)
+        self.assertNotEqual(vol_chart_idx, -1)
+        self.assertNotEqual(sys_chart_idx, -1)
+
+        line_chart_body = charts_js[line_chart_idx:vol_chart_idx]
+        for marker in (
+            "options.referenceLine",
+            "includeInScale",
+            "chart-reference-line",
+            "stroke-dasharray",
+        ):
+            self.assertIn(
+                marker,
+                line_chart_body,
+                f"В renderLineChart (webui/js/charts.js) отсутствует поддержка '{marker}'",
+            )
+
+        sys_chart_body = charts_js[sys_chart_idx:]
+        for marker in (
+            "'resources'",
+            "'network'",
+            "'load'",
+            "netCapacityMbps",
+            "net_rx_mbps",
+            "net_tx_mbps",
+            "referenceLine",
+            "0.35",
+        ):
+            self.assertIn(
+                marker,
+                sys_chart_body,
+                f"В renderSystemMetricsChart (webui/js/charts.js) отсутствует '{marker}'",
+            )
+        self.assertRegex(
+            sys_chart_body,
+            r"""name\s*:\s*['"]Сеть['"]""",
+            "В renderSystemMetricsChart должна присутствовать серия 'Сеть' в режиме 'resources'",
+        )
+        self.assertRegex(
+            sys_chart_body,
+            r"""name\s*:\s*['"]↓ Входящий \(RX\)['"]""",
+            "В renderSystemMetricsChart должна присутствовать серия '↓ Входящий (RX)' в режиме 'network'",
+        )
+        self.assertRegex(
+            sys_chart_body,
+            r"""name\s*:\s*['"]↑ Исходящий \(TX\)['"]""",
+            "В renderSystemMetricsChart должна присутствовать серия '↑ Исходящий (TX)' в режиме 'network'",
+        )
+
+        # 3. Дашборд: SYSTEM_MODES (3 вкладки), сводка сети, модалка канала и KPI «Входной сервер»
+        dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
+        dashboard_clean = _strip_js_comments(dashboard_js)
+
+        sys_modes_match = re.search(
+            r"const\s+SYSTEM_MODES\s*=\s*\[(?P<body>[\s\S]*?)\];",
+            dashboard_clean,
+        )
+        self.assertIsNotNone(
+            sys_modes_match,
+            "В webui/js/views/dashboard.js должна быть определена константа SYSTEM_MODES",
+        )
+        assert sys_modes_match is not None
+        sys_modes_body = sys_modes_match.group("body")
+        for mode_id, mode_label in (
+            ("resources", "Ресурсы (%)"),
+            ("network", "Сеть"),
+            ("load", "Load Avg"),
+        ):
+            self.assertRegex(
+                sys_modes_body,
+                rf"""id\s*:\s*['"]{re.escape(mode_id)}['"]""",
+                f"В SYSTEM_MODES отсутствует режим '{mode_id}'",
+            )
+            self.assertRegex(
+                sys_modes_body,
+                rf"""label\s*:\s*['"]{re.escape(mode_label)}['"]""",
+                f"В SYSTEM_MODES отсутствует подпись '{mode_label}'",
+            )
+
+        for marker in (
+            "data-system-network-summary",
+            "data-edit-server-net-capacity",
+            "network_capacity_mbps",
+            "openNetworkCapacityModal",
+        ):
+            self.assertIn(
+                marker,
+                dashboard_js,
+                f"В webui/js/views/dashboard.js отсутствует '{marker}'",
+            )
+
+        modal_match = re.search(
+            r"function\s+openNetworkCapacityModal\s*\([^)]*\)\s*\{(?P<body>[\s\S]*?)\n  \}",
+            dashboard_clean,
+        )
+        self.assertIsNotNone(
+            modal_match,
+            "В webui/js/views/dashboard.js должна быть функция openNetworkCapacityModal()",
+        )
+        assert modal_match is not None
+        modal_body = modal_match.group("body")
+        self.assertRegex(
+            modal_body,
+            r"api\s*\.\s*updateSystemNetwork\s*\(",
+            "Модальное окно настройки канала должно вызывать api.updateSystemNetwork",
+        )
+        self.assertRegex(
+            modal_body,
+            r"api\s*\.\s*getSystemNetwork\s*\(",
+            "Модальное окно настройки канала должно вызывать api.getSystemNetwork",
+        )
+
+        kpi_match = re.search(
+            r"function\s+renderKpiCardsHtml\s*\([^)]*\)\s*\{(?P<body>[\s\S]*?)\n\}",
+            dashboard_clean,
+        )
+        self.assertIsNotNone(
+            kpi_match,
+            "В webui/js/views/dashboard.js должна быть функция renderKpiCardsHtml()",
+        )
+        assert kpi_match is not None
+        kpi_body = kpi_match.group("body")
+        for marker in (
+            "Входной сервер",
+            "Сеть:",
+            "net_used_pct",
+            "net_rx_mbps",
+            "net_tx_mbps",
+            "net_capacity_mbps",
+        ):
+            self.assertIn(
+                marker,
+                kpi_body,
+                f"В renderKpiCardsHtml (webui/js/views/dashboard.js) отсутствует '{marker}'",
+            )
+
+        # 4. Диагностика и настройки: ENV SERVER_NETWORK_CAPACITY_MBPS и блок «Сетевой канал входного сервера»
+        diagnostics_js = (WEBUI_DIR / "js" / "views" / "diagnostics.js").read_text(encoding="utf-8")
+        diagnostics_clean = _strip_js_comments(diagnostics_js)
+
+        env_desc_match = re.search(
+            r"const\s+ENV_DESCRIPTIONS\s*=\s*\[(?P<body>[\s\S]*?)\n\];",
+            diagnostics_clean,
+        )
+        self.assertIsNotNone(
+            env_desc_match,
+            "В webui/js/views/diagnostics.js должна быть константа ENV_DESCRIPTIONS",
+        )
+        assert env_desc_match is not None
+        self.assertIn(
+            "SERVER_NETWORK_CAPACITY_MBPS",
+            env_desc_match.group("body"),
+            "В ENV_DESCRIPTIONS (webui/js/views/diagnostics.js) должна присутствовать SERVER_NETWORK_CAPACITY_MBPS",
+        )
+
+        for marker in (
+            "Сетевой канал входного сервера",
+            "diag-server-network-form",
+            "SERVER_NET_CAPACITY_PRESETS",
+            "net-preset-btn",
+            "data-net-preset",
+            "reset-server-net",
+            "api.getSystemNetwork",
+            "api.updateSystemNetwork",
+            "network_capacity_mbps",
+        ):
+            self.assertIn(
+                marker,
+                diagnostics_js,
+                f"В webui/js/views/diagnostics.js отсутствует '{marker}'",
+            )
+
+        # 5. Стили CSS: .server-net-summary и .net-preset-btn
+        styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+        for marker in (
+            ".server-net-summary",
+            ".server-net-stat",
+            ".server-net-cap-btn",
+            ".net-preset-group",
+            ".net-preset-btn",
+        ):
+            self.assertIn(
+                marker,
+                styles_css,
+                f"В webui/css/styles.css отсутствует стиль '{marker}'",
+            )
+
+    def test_server_network_chart_render_with_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node не найден в PATH")
+
+        probe = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("node недоступен для запуска в текущем окружении")
+
+        module_url = (WEBUI_DIR / "js" / "charts.js").resolve().as_uri()
+        js_script = f"""
+import assert from 'node:assert/strict';
+
+class MockClassList {{
+  constructor(el) {{
+    this.el = el;
+    this._set = new Set();
+  }}
+  _syncFromClassName(str) {{
+    this._set = new Set(String(str || '').split(/\\s+/).filter(Boolean));
+  }}
+  add(...names) {{
+    for (const n of names) this._set.add(n);
+    this.el._className = Array.from(this._set).join(' ');
+  }}
+  remove(...names) {{
+    for (const n of names) this._set.delete(n);
+    this.el._className = Array.from(this._set).join(' ');
+  }}
+  contains(name) {{
+    return this._set.has(name);
+  }}
+}}
+
+class MockElement {{
+  constructor(tagName) {{
+    this.tagName = String(tagName || 'div').toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = new Map();
+    this.style = {{}};
+    this.listeners = new Map();
+    this._innerHTML = '';
+    this._className = '';
+    this.classList = new MockClassList(this);
+    this.clientWidth = 640;
+    this.offsetWidth = 180;
+    this.offsetHeight = 80;
+  }}
+  get className() {{ return this._className; }}
+  set className(val) {{
+    this._className = String(val || '');
+    this.classList._syncFromClassName(this._className);
+    this.attrs.set('class', this._className);
+  }}
+  get id() {{ return this.attrs.get('id') || ''; }}
+  set id(val) {{ this.attrs.set('id', String(val || '')); }}
+  get innerHTML() {{ return this._innerHTML; }}
+  set innerHTML(html) {{
+    this._innerHTML = String(html ?? '');
+    this.children = [];
+    if (this._innerHTML) {{
+      parseHtmlInto(this, this._innerHTML);
+    }}
+  }}
+  setAttribute(k, v) {{
+    const key = String(k);
+    const val = String(v);
+    this.attrs.set(key, val);
+    if (key === 'class') {{
+      this._className = val;
+      this.classList._syncFromClassName(val);
+    }}
+  }}
+  getAttribute(k) {{
+    return this.attrs.has(String(k)) ? this.attrs.get(String(k)) : null;
+  }}
+  appendChild(child) {{
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }}
+  prepend(child) {{
+    child.parentNode = this;
+    this.children.unshift(child);
+    return child;
+  }}
+  addEventListener(type, fn) {{
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }}
+  matches(selector) {{
+    if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
+    return this.tagName === selector.toUpperCase();
+  }}
+  querySelectorAll(selector) {{
+    const out = [];
+    const walk = (node) => {{
+      for (const ch of node.children) {{
+        if (ch.matches(selector)) out.push(ch);
+        walk(ch);
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  querySelector(selector) {{
+    return this.querySelectorAll(selector)[0] || null;
+  }}
+  getBoundingClientRect() {{
+    return {{ left: 0, top: 0, width: 640, height: 220 }};
+  }}
+}}
+
+function parseHtmlInto(parent, html) {{
+  const tokenRe = /<(\\/?)([a-zA-Z0-9-]+)([^>]*?)(\\/?)>/g;
+  const stack = [parent];
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {{
+    const isClose = m[1] === '/';
+    const tag = m[2];
+    const attrStr = m[3] || '';
+    const selfClose = m[4] === '/';
+    if (isClose) {{
+      if (stack.length > 1) stack.pop();
+      continue;
+    }}
+    const el = new MockElement(tag);
+    const attrRe = /([a-zA-Z0-9_:-]+)="([^"]*)"/g;
+    let am;
+    while ((am = attrRe.exec(attrStr)) !== null) {{
+      el.setAttribute(am[1], am[2]);
+    }}
+    stack[stack.length - 1].appendChild(el);
+    if (!selfClose && !['line', 'circle', 'rect', 'path'].includes(tag.toLowerCase())) {{
+      stack.push(el);
+    }}
+  }}
+}}
+
+const headEl = new MockElement('head');
+globalThis.document = {{
+  head: headEl,
+  createElement: (tag) => new MockElement(tag),
+  getElementById: (id) => headEl.children.find((c) => c.id === id) || null,
+}};
+
+const {{ renderSystemMetricsChart }} = await import({json.dumps(module_url)});
+
+const sampleItems = [
+  {{
+    ts: 1700000000,
+    load1: 0.2,
+    load5: 0.15,
+    load15: 0.1,
+    cpu_pct: 18.5,
+    mem_total_kb: 1000,
+    mem_used_kb: 400,
+    conntrack_count: 200,
+    conntrack_max: 2000,
+    net_rx_mbps: 100.0,
+    net_tx_mbps: 50.0,
+  }},
+  {{
+    ts: 1700000015,
+    load1: 0.4,
+    load5: 0.25,
+    load15: 0.15,
+    cpu_pct: 25.0,
+    mem_total_kb: 1000,
+    mem_used_kb: 450,
+    conntrack_count: 250,
+    conntrack_max: 2000,
+    net_rx_mbps: 420.0,
+    net_tx_mbps: 180.0,
+  }},
+];
+
+// 1. Режим 'resources' с известным каналом -> 4 серии (CPU, RAM, Conntrack, Сеть)
+const resBox = new MockElement('div');
+const resHandle = renderSystemMetricsChart(resBox, {{
+  items: sampleItems,
+  mode: 'resources',
+  netCapacityMbps: 1000,
+}});
+assert.ok(resHandle);
+assert.equal(resBox.querySelectorAll('.chart-legend-item').length, 4);
+assert.ok(resBox.querySelector('.chart-legend').innerHTML.includes('Сеть'));
+resHandle.destroy();
+
+// 2. Режим 'network' с нагрузкой >= 35% -> серии RX/TX и referenceLine лимита
+const netHighBox = new MockElement('div');
+const netHighHandle = renderSystemMetricsChart(netHighBox, {{
+  items: sampleItems,
+  mode: 'network',
+  netCapacityMbps: 1000,
+}});
+assert.ok(netHighHandle);
+const netLegendHtml = netHighBox.querySelector('.chart-legend').innerHTML;
+assert.ok(netLegendHtml.includes('↓ Входящий (RX)'));
+assert.ok(netLegendHtml.includes('↑ Исходящий (TX)'));
+const netHighStage = netHighBox.querySelector('.chart-stage');
+assert.ok(netHighStage.innerHTML.includes('chart-reference-line'));
+assert.ok(netHighStage.innerHTML.includes('Лимит 1 Гбит/с'));
+netHighHandle.destroy();
+
+// 3. Режим 'network' с малой нагрузкой (< 35%) -> без referenceLine
+const netLowBox = new MockElement('div');
+const netLowHandle = renderSystemMetricsChart(netLowBox, {{
+  items: [{{ ts: 1700000000, net_rx_mbps: 50, net_tx_mbps: 20 }}, {{ ts: 1700000015, net_rx_mbps: 60, net_tx_mbps: 25 }}],
+  mode: 'network',
+  netCapacityMbps: 1000,
+}});
+assert.ok(netLowHandle);
+assert.ok(!netLowBox.querySelector('.chart-stage').innerHTML.includes('chart-reference-line'));
+netLowHandle.destroy();
+
+// 4. Режим 'load' -> 3 серии Load 1m / 5m / 15m
+const loadBox = new MockElement('div');
+const loadHandle = renderSystemMetricsChart(loadBox, {{
+  items: sampleItems,
+  mode: 'load',
+}});
+assert.ok(loadHandle);
+assert.equal(loadBox.querySelectorAll('.chart-legend-item').length, 3);
+loadHandle.destroy();
+"""
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"Ошибка smoke-теста renderSystemMetricsChart:\n{res.stderr or res.stdout}",
+        )
+
 
 class TestWebUIHTTPServing(unittest.TestCase):
     """Integration tests serving the real webui/ directory through MyNetHTTPServer."""
@@ -1670,6 +2140,9 @@ class TestWebUIHTTPServing(unittest.TestCase):
             pbkdf2_iterations=1_000,
         )
         self.auth_manager.ensure_initialized()
+        self.host_sys_net_dir = self.tmp_dir / "host_sys_net"
+        self.host_sys_net_dir.mkdir()
+        self._now_ts: float | None = None
         self.health_monitor = HealthMonitor(
             self.store,
             self.docker,
@@ -1677,6 +2150,8 @@ class TestWebUIHTTPServing(unittest.TestCase):
             self.metrics_db,
             env=self.env,
             proc_root=proc_dir,
+            host_sys_net_root=self.host_sys_net_dir,
+            time_fn=lambda: self._now_ts if self._now_ts is not None else time.time(),
         )
 
         self.api_service = MyNetAPIService(
@@ -3108,6 +3583,173 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertEqual(combined_csv_by_site["ads.blocked.test"][5], "Блокировка")
         self.assertEqual(combined_csv_by_site["ads.blocked.test"][6], "—")
         self.assertEqual(combined_csv_by_site["ads.blocked.test"][7], "drop")
+
+    def test_api_system_network_metrics_smoke(self) -> None:
+        # 1. Запрос без cookie к GET/PUT /api/system/network -> 401
+        for method in ("GET", "PUT"):
+            with self.subTest(unauth=f"{method} /api/system/network"):
+                unauth_status, _, _ = self._raw_request(method, "/api/system/network")
+                self.assertEqual(unauth_status, 401)
+
+        # Первичная установка пароля и получение session cookie
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        cookie_pair = setup_headers.get("set-cookie", "").split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair, "POST /api/auth/setup должен вернуть Set-Cookie")
+        auth_headers = {"Cookie": cookie_pair}
+
+        # 2. Создаём временную фейковую структуру host_sys_net_root (eth0 с device, operstate=up, speed=-1)
+        eth0_dir = self.host_sys_net_dir / "eth0"
+        stats_dir = eth0_dir / "statistics"
+        stats_dir.mkdir(parents=True)
+        (eth0_dir / "device").mkdir()
+        (eth0_dir / "operstate").write_text("up\n", encoding="utf-8")
+        (eth0_dir / "speed").write_text("-1\n", encoding="utf-8")
+        rx_file = stats_dir / "rx_bytes"
+        tx_file = stats_dir / "tx_bytes"
+
+        # Выполняем 2 тика HealthMonitor с шагом 10с и ростом счётчиков (+125MB RX -> 100 Mbps, +62.5MB TX -> 50 Mbps)
+        base_ts = float(int(time.time()) - 10)
+        self._now_ts = base_ts
+        rx_file.write_text("1000000\n", encoding="utf-8")
+        tx_file.write_text("500000\n", encoding="utf-8")
+        self.health_monitor.run_once()
+
+        rx_delta = 125_000_000
+        tx_delta = 62_500_000
+        self._now_ts = base_ts + 10.0
+        rx_file.write_text(f"{1_000_000 + rx_delta}\n", encoding="utf-8")
+        tx_file.write_text(f"{500_000 + tx_delta}\n", encoding="utf-8")
+        self.health_monitor.run_once()
+        self._now_ts = None
+
+        # 3. GET /api/system/network -> 200, eth0, host, unknown
+        status, headers, body = self._raw_get("/api/system/network", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        net_payload = json.loads(body.decode("utf-8"))
+        self.assertIsNone(net_payload["server"]["network_capacity_mbps"])
+        rt_before = net_payload["runtime"]
+        self.assertEqual(rt_before["net_iface"], "eth0")
+        self.assertEqual(rt_before["net_source"], "host")
+        self.assertIsNone(rt_before["net_link_speed_mbps"])
+        self.assertIsNone(rt_before["net_capacity_mbps"])
+        self.assertEqual(rt_before["net_capacity_source"], "unknown")
+        self.assertAlmostEqual(rt_before["net_rx_mbps"], 100.0, places=4)
+        self.assertAlmostEqual(rt_before["net_tx_mbps"], 50.0, places=4)
+        self.assertAlmostEqual(rt_before["net_total_mbps"], 150.0, places=4)
+        self.assertIsNone(rt_before["net_used_pct"])
+
+        # 4. PUT /api/system/network с {"network_capacity_mbps": 1000} -> 200, manual, net_used_pct пересчитан
+        put_status, put_headers, put_body = self._raw_request(
+            "PUT",
+            "/api/system/network",
+            body=json.dumps({"network_capacity_mbps": 1000}).encode("utf-8"),
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        self.assertEqual(put_status, 200)
+        self.assertEqual(put_headers.get("content-type"), "application/json; charset=utf-8")
+        put_payload = json.loads(put_body.decode("utf-8"))
+        self.assertTrue(put_payload.get("ok"))
+        self.assertEqual(put_payload["server"]["network_capacity_mbps"], 1000)
+        rt_after = put_payload["runtime"]
+        self.assertEqual(rt_after["net_iface"], "eth0")
+        self.assertEqual(rt_after["net_source"], "host")
+        self.assertEqual(rt_after["net_capacity_mbps"], 1000)
+        self.assertEqual(rt_after["net_capacity_source"], "manual")
+        self.assertAlmostEqual(rt_after["net_used_pct"], 10.0, places=2)
+
+        # 5. GET /api/dashboard и GET /api/metrics/system содержат актуальные сетевые метрики
+        for endpoint in ("/api/dashboard", "/api/metrics/system"):
+            with self.subTest(endpoint=endpoint):
+                ep_status, ep_headers, ep_body = self._raw_get(endpoint, headers=auth_headers)
+                self.assertEqual(ep_status, 200)
+                self.assertEqual(ep_headers.get("content-type"), "application/json; charset=utf-8")
+                ep_payload = json.loads(ep_body.decode("utf-8"))
+                sys_snap = ep_payload.get("system")
+                self.assertIsInstance(sys_snap, dict)
+                self.assertEqual(sys_snap["net_iface"], "eth0")
+                self.assertEqual(sys_snap["net_source"], "host")
+                self.assertAlmostEqual(sys_snap["net_rx_mbps"], 100.0, places=4)
+                self.assertAlmostEqual(sys_snap["net_tx_mbps"], 50.0, places=4)
+                self.assertEqual(sys_snap["net_capacity_mbps"], 1000)
+                self.assertEqual(sys_snap["net_capacity_source"], "manual")
+                self.assertAlmostEqual(sys_snap["net_used_pct"], 10.0, places=2)
+
+        # 6. GET /api/metrics/history?type=system&hours=1
+        hist_status, hist_headers, hist_body = self._raw_get(
+            "/api/metrics/history?type=system&hours=1",
+            headers=auth_headers,
+        )
+        self.assertEqual(hist_status, 200)
+        self.assertEqual(hist_headers.get("content-type"), "application/json; charset=utf-8")
+        hist_payload = json.loads(hist_body.decode("utf-8"))
+        self.assertEqual(hist_payload.get("type"), "system")
+        self.assertEqual(hist_payload.get("net_iface"), "eth0")
+        self.assertEqual(hist_payload.get("net_source"), "host")
+        self.assertEqual(hist_payload.get("net_capacity_mbps"), 1000)
+        self.assertEqual(hist_payload.get("net_capacity_source"), "manual")
+
+        hist_items = hist_payload.get("items")
+        self.assertIsInstance(hist_items, list)
+        self.assertEqual(len(hist_items), 2)
+        for item in hist_items:
+            for key in (
+                "net_rx_mbps",
+                "net_tx_mbps",
+                "net_rx_bytes_delta",
+                "net_tx_bytes_delta",
+            ):
+                self.assertIn(key, item)
+        self.assertIsNone(hist_items[0]["net_rx_mbps"])
+        self.assertIsNone(hist_items[0]["net_tx_mbps"])
+        self.assertAlmostEqual(hist_items[1]["net_rx_mbps"], 100.0, places=4)
+        self.assertAlmostEqual(hist_items[1]["net_tx_mbps"], 50.0, places=4)
+        self.assertEqual(hist_items[1]["net_rx_bytes_delta"], rx_delta)
+        self.assertEqual(hist_items[1]["net_tx_bytes_delta"], tx_delta)
+
+        # 7. PUT /api/system/network с {"network_capacity_mbps": null} -> 200, возврат в unknown
+        reset_status, _, reset_body = self._raw_request(
+            "PUT",
+            "/api/system/network",
+            body=json.dumps({"network_capacity_mbps": None}).encode("utf-8"),
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        self.assertEqual(reset_status, 200)
+        reset_payload = json.loads(reset_body.decode("utf-8"))
+        self.assertTrue(reset_payload.get("ok"))
+        self.assertIsNone(reset_payload["server"]["network_capacity_mbps"])
+        self.assertIsNone(reset_payload["runtime"]["net_capacity_mbps"])
+        self.assertEqual(reset_payload["runtime"]["net_capacity_source"], "unknown")
+        self.assertIsNone(reset_payload["runtime"]["net_used_pct"])
+
+        after_reset_status, _, after_reset_body = self._raw_get(
+            "/api/system/network",
+            headers=auth_headers,
+        )
+        self.assertEqual(after_reset_status, 200)
+        after_reset_payload = json.loads(after_reset_body.decode("utf-8"))
+        self.assertIsNone(after_reset_payload["server"]["network_capacity_mbps"])
+        self.assertEqual(after_reset_payload["runtime"]["net_capacity_source"], "unknown")
+        self.assertIsNone(after_reset_payload["runtime"]["net_used_pct"])
+
+        # 8. PUT /api/system/network с невалидным значением (-1) -> 400
+        bad_status, _, bad_body = self._raw_request(
+            "PUT",
+            "/api/system/network",
+            body=json.dumps({"network_capacity_mbps": -1}).encode("utf-8"),
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        self.assertEqual(bad_status, 400)
+        bad_payload = json.loads(bad_body.decode("utf-8"))
+        self.assertIn("error", bad_payload)
+        self.assertIn("code", bad_payload)
 
 
 if __name__ == "__main__":

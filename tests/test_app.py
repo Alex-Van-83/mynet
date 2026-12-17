@@ -20,6 +20,7 @@ from unittest import mock
 
 from mynet.__main__ import _build_arg_parser, main as cli_main
 from mynet.app import AppPaths, MyNetApp
+from mynet.constants import DEFAULT_HOST_SYS_NET_ROOT
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
 from mynet.env import EnvConfig
 from mynet.metrics_db import MetricsDB
@@ -894,6 +895,65 @@ class TestMyNetAppIntegration(unittest.TestCase):
                 self.assertEqual(res["items"][0]["hits"], 1)
             finally:
                 verify_db.close()
+
+    def test_host_sys_net_root_forwarded_to_health_monitor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            paths = AppPaths.from_base_dir(base)
+            proc_root = _make_fake_proc(base)
+            custom_sys_net = base / "fake_sys_net"
+            eth0_stats = custom_sys_net / "eth0" / "statistics"
+            eth0_stats.mkdir(parents=True, exist_ok=True)
+            (eth0_stats / "rx_bytes").write_text("123456\n", encoding="utf-8")
+            (eth0_stats / "tx_bytes").write_text("654321\n", encoding="utf-8")
+            (custom_sys_net / "eth0" / "operstate").write_text("up\n", encoding="utf-8")
+            (custom_sys_net / "eth0" / "speed").write_text("1000\n", encoding="utf-8")
+            (custom_sys_net / "eth0" / "device").mkdir(exist_ok=True)
+
+            docker = AmneziaDockerClient(runner=_MockDockerRunner(amnezia_running=False))
+
+            default_app = MyNetApp(
+                env=EnvConfig(),
+                paths=paths,
+                host="127.0.0.1",
+                port=0,
+                docker=docker,
+                proc_root=proc_root,
+                enable_watchers=False,
+                enable_healthcheck=False,
+            )
+            try:
+                self.assertEqual(
+                    default_app.health_monitor._host_sys_net_root,
+                    Path(DEFAULT_HOST_SYS_NET_ROOT),
+                )
+            finally:
+                default_app.stop(timeout=1.0)
+
+            custom_app = MyNetApp(
+                env=EnvConfig(),
+                paths=paths,
+                host="127.0.0.1",
+                port=0,
+                docker=docker,
+                proc_root=proc_root,
+                host_sys_net_root=custom_sys_net,
+                enable_watchers=False,
+                enable_healthcheck=False,
+            )
+            try:
+                self.assertEqual(
+                    custom_app.health_monitor._host_sys_net_root,
+                    custom_sys_net,
+                )
+                runtime = custom_app.health_monitor.get_system_network_runtime()
+                self.assertEqual(runtime["net_iface"], "eth0")
+                self.assertEqual(runtime["net_source"], "host")
+                self.assertEqual(runtime["net_link_speed_mbps"], 1000.0)
+                self.assertEqual(runtime["net_capacity_mbps"], 1000.0)
+                self.assertEqual(runtime["net_capacity_source"], "detected")
+            finally:
+                custom_app.stop(timeout=1.0)
 
 
 class TestAppPathsAndCLI(unittest.TestCase):

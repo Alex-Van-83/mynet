@@ -16,6 +16,7 @@ SUPPORTED_ENV_VARS=(
     HEALTHCHECK_PING_TARGET
     WEBUI_PORT
     SESSION_TTL
+    SERVER_NETWORK_CAPACITY_MBPS
 )
 
 info() {
@@ -47,7 +48,8 @@ usage() {
   - Контейнер mynet не публикует порт на хост; доступ к Web-UI открыт только изнутри VPN.
   - Поддерживаемые переменные окружения (можно задать в .env рядом со скриптом):
       IPSET_UPDATE_INTERVAL, IPSET_FETCH_TIMEOUT, IPSET_MAX_RESPONSE_MB,
-      HEALTHCHECK_INTERVAL, HEALTHCHECK_PING_TARGET, WEBUI_PORT, SESSION_TTL
+      HEALTHCHECK_INTERVAL, HEALTHCHECK_PING_TARGET, WEBUI_PORT, SESSION_TTL,
+      SERVER_NETWORK_CAPACITY_MBPS
 EOF
 }
 
@@ -251,6 +253,7 @@ start_mynet_container() {
         --name "${CONTAINER_NAME}" \
         --restart unless-stopped \
         -v /var/run/docker.sock:/var/run/docker.sock \
+        -v /sys:/host/sys:ro \
         -v "${SCRIPT_DIR}/configs:/app/configs" \
         -v "${SCRIPT_DIR}/data:/app/data" \
         -v "${UI_SECRET_FILE}:/app/.ui_secret" \

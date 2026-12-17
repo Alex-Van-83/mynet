@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -14,7 +15,12 @@ import time
 from typing import Any
 
 from mynet.apply_engine import ApplyEngine
-from mynet.constants import CLIENT_OTHER_ID, DEFAULT_AMNEZIA_INTERFACE, MyNetError
+from mynet.constants import (
+    CLIENT_OTHER_ID,
+    DEFAULT_AMNEZIA_INTERFACE,
+    DEFAULT_HOST_SYS_NET_ROOT,
+    MyNetError,
+)
 from mynet.docker_amnezia import AmneziaDockerClient, _extract_first_ipv4
 from mynet.env import EnvConfig
 from mynet.metrics_db import (
@@ -66,6 +72,11 @@ __all__ = [
     "parse_proc_meminfo",
     "parse_proc_stat_cpu",
     "compute_cpu_usage_pct",
+    "parse_proc_net_dev",
+    "parse_default_route_iface",
+    "read_host_sys_net_sample",
+    "resolve_network_capacity",
+    "compute_network_used_pct",
 ]
 
 _PING_STATS_RE: re.Pattern[str] = re.compile(
@@ -96,6 +107,36 @@ _CONNTRACK_CMD: tuple[str, ...] = (
     "cat /proc/sys/net/netfilter/nf_conntrack_count "
     "/proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true",
 )
+_NET_ROUTE_MARKER: str = "---ROUTE---"
+_NET_DEV_MARKER: str = "---DEV---"
+_CONNTRACK_AND_NET_CMD: tuple[str, ...] = (
+    "sh",
+    "-c",
+    "cat /proc/sys/net/netfilter/nf_conntrack_count "
+    "/proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true; "
+    "echo '---ROUTE---'; "
+    "ip -4 route show default 2>/dev/null || ip route show default 2>/dev/null || true; "
+    "echo '---DEV---'; "
+    "cat /proc/net/dev 2>/dev/null || true",
+)
+_EXCLUDED_HOST_NET_PREFIXES: tuple[str, ...] = (
+    "lo",
+    "docker",
+    "br-",
+    "veth",
+    "amn",
+    "wg",
+    "awg",
+    "mynet",
+    "tun",
+    "tap",
+    "virbr",
+    "cni",
+    "flannel",
+    "tailscale",
+    "zt",
+)
+_MAX_VALID_LINK_SPEED_MBPS: float = 1_000_000.0
 
 
 def _safe_non_negative_int(raw: str) -> int:
@@ -337,6 +378,245 @@ def _parse_conntrack_output(raw: str) -> tuple[int | None, int | None]:
     return count, maximum
 
 
+def parse_proc_net_dev(raw: str) -> dict[str, tuple[int, int]]:
+    """Parse ``/proc/net/dev`` output into ``{iface_name: (rx_bytes, tx_bytes)}``."""
+    if not raw or not raw.strip():
+        return {}
+
+    result: dict[str, tuple[int, int]] = {}
+    lines = raw.splitlines()
+    start_idx = 2 if len(lines) >= 2 and "|" in lines[0] and "|" in lines[1] else 0
+    for raw_line in lines[start_idx:]:
+        if ":" not in raw_line:
+            continue
+        iface_part, _, rest = raw_line.partition(":")
+        iface = iface_part.strip()
+        if not iface or "|" in iface:
+            continue
+        cols = rest.split()
+        if len(cols) < 9:
+            continue
+        try:
+            rx_bytes = int(cols[0], 10)
+            tx_bytes = int(cols[8], 10)
+        except ValueError:
+            continue
+        if rx_bytes < 0 or tx_bytes < 0:
+            continue
+        result[iface] = (rx_bytes, tx_bytes)
+    return result
+
+
+def parse_default_route_iface(raw: str) -> str | None:
+    """Extract the interface name following ``dev`` in ``ip route show default`` output."""
+    if not raw or not raw.strip():
+        return None
+    for raw_line in raw.splitlines():
+        tokens = raw_line.strip().split()
+        if not tokens:
+            continue
+        for idx, token in enumerate(tokens[:-1]):
+            if token == "dev":
+                iface = tokens[idx + 1].strip()
+                if iface:
+                    return iface
+    return None
+
+
+def read_host_sys_net_sample(sys_net_root: str | Path) -> dict[str, Any] | None:
+    """Select the primary external host NIC from ``/host/sys/class/net`` and read its counters."""
+    root = Path(sys_net_root)
+    try:
+        if not root.is_dir():
+            return None
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+
+    candidates: list[dict[str, Any]] = []
+    for entry in entries:
+        name = entry.name.strip()
+        if not name or name == "lo":
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+
+        stats_dir = entry / "statistics"
+        try:
+            rx_raw = (stats_dir / "rx_bytes").read_text(encoding="utf-8").strip()
+            tx_raw = (stats_dir / "tx_bytes").read_text(encoding="utf-8").strip()
+            rx_bytes = int(rx_raw, 10)
+            tx_bytes = int(tx_raw, 10)
+        except (OSError, ValueError):
+            continue
+        if rx_bytes < 0 or tx_bytes < 0:
+            continue
+
+        device_path = entry / "device"
+        try:
+            has_device = device_path.exists() or device_path.is_symlink()
+        except OSError:
+            has_device = False
+
+        try:
+            operstate = (entry / "operstate").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            operstate = ""
+
+        link_speed_mbps: float | None = None
+        try:
+            speed_raw = (entry / "speed").read_text(encoding="utf-8").strip()
+        except OSError:
+            speed_raw = ""
+        if speed_raw and "_" not in speed_raw:
+            try:
+                speed_val = float(speed_raw)
+            except ValueError:
+                speed_val = -1.0
+            if math.isfinite(speed_val) and 0.0 < speed_val <= _MAX_VALID_LINK_SPEED_MBPS:
+                link_speed_mbps = float(speed_val)
+
+        candidates.append(
+            {
+                "iface": name,
+                "rx_bytes": rx_bytes,
+                "tx_bytes": tx_bytes,
+                "has_device": has_device,
+                "operstate": operstate,
+                "link_speed_mbps": link_speed_mbps,
+            }
+        )
+
+    if not candidates:
+        return None
+
+    device_candidates = [c for c in candidates if c["has_device"]]
+    if device_candidates:
+        up_device = [c for c in device_candidates if c["operstate"] == "up"]
+        pool = up_device if up_device else device_candidates
+    else:
+        fallback_candidates = [
+            c
+            for c in candidates
+            if not c["iface"].lower().startswith(_EXCLUDED_HOST_NET_PREFIXES)
+        ]
+        if not fallback_candidates:
+            return None
+        up_fallback = [
+            c for c in fallback_candidates if c["operstate"] in ("up", "unknown")
+        ]
+        pool = up_fallback if up_fallback else fallback_candidates
+
+    winner = min(pool, key=lambda c: (-(c["rx_bytes"] + c["tx_bytes"]), c["iface"]))
+    return {
+        "iface": winner["iface"],
+        "source": "host",
+        "rx_bytes": winner["rx_bytes"],
+        "tx_bytes": winner["tx_bytes"],
+        "link_speed_mbps": winner["link_speed_mbps"],
+    }
+
+
+def _parse_positive_mbps(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    rounded = round(parsed, 2)
+    return rounded if rounded > 0.0 else None
+
+
+def resolve_network_capacity(
+    manual_mbps: float | None,
+    env_mbps: float | None,
+    detected_mbps: float | None,
+) -> tuple[float | None, str]:
+    """Resolve effective channel capacity in Mbps by priority ``manual -> env -> detected``."""
+    for value, source in (
+        (manual_mbps, "manual"),
+        (env_mbps, "env"),
+        (detected_mbps, "detected"),
+    ):
+        parsed = _parse_positive_mbps(value)
+        if parsed is not None:
+            return parsed, source
+    return None, "unknown"
+
+
+def compute_network_used_pct(
+    rx_mbps: float | None,
+    tx_mbps: float | None,
+    capacity_mbps: float | None,
+) -> float | None:
+    """Compute Full-Duplex channel utilization percentage ``max(rx, tx) / capacity * 100``."""
+    if capacity_mbps is None or isinstance(capacity_mbps, bool):
+        return None
+    try:
+        cap = float(capacity_mbps)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(cap) or cap <= 0.0:
+        return None
+    if rx_mbps is None and tx_mbps is None:
+        return None
+
+    rx_val = 0.0
+    if rx_mbps is not None and not isinstance(rx_mbps, bool):
+        rx_f = float(rx_mbps)
+        if math.isfinite(rx_f) and rx_f > 0.0:
+            rx_val = rx_f
+    tx_val = 0.0
+    if tx_mbps is not None and not isinstance(tx_mbps, bool):
+        tx_f = float(tx_mbps)
+        if math.isfinite(tx_f) and tx_f > 0.0:
+            tx_val = tx_f
+    peak = max(rx_val, tx_val)
+    return round(max(0.0, (peak / cap) * 100.0), 2)
+
+
+def _parse_conntrack_and_net_output(
+    raw: str,
+) -> tuple[int | None, int | None, dict[str, Any] | None]:
+    """Parse combined conntrack + Amnezia default-route ``/proc/net/dev`` output.
+
+    Also accepts legacy two-line conntrack-only output without markers for backward compatibility.
+    """
+    if _NET_ROUTE_MARKER not in raw:
+        ct_count, ct_max = _parse_conntrack_output(raw)
+        return ct_count, ct_max, None
+
+    ct_part, _, after_route = raw.partition(_NET_ROUTE_MARKER)
+    ct_count, ct_max = _parse_conntrack_output(ct_part)
+    if _NET_DEV_MARKER not in after_route:
+        return ct_count, ct_max, None
+
+    route_part, _, dev_part = after_route.partition(_NET_DEV_MARKER)
+    iface = parse_default_route_iface(route_part)
+    dev_counters = parse_proc_net_dev(dev_part)
+    if iface is None or iface not in dev_counters:
+        return ct_count, ct_max, None
+
+    rx_bytes, tx_bytes = dev_counters[iface]
+    return (
+        ct_count,
+        ct_max,
+        {
+            "iface": iface,
+            "source": "amnezia",
+            "rx_bytes": rx_bytes,
+            "tx_bytes": tx_bytes,
+            "link_speed_mbps": None,
+        },
+    )
+
+
 @dataclass(slots=True)
 class _TunnelRuntime:
     """Mutable per-tunnel state maintained across healthcheck ticks."""
@@ -365,6 +645,7 @@ class HealthMonitor:
         env: EnvConfig | None = None,
         rules_executor: NetRulesExecutor | None = None,
         proc_root: str | Path = "/proc",
+        host_sys_net_root: str | Path = DEFAULT_HOST_SYS_NET_ROOT,
         time_fn: Callable[[], float] = time.time,
         ping_count: int = PING_COUNT,
         ping_timeout: int = PING_TIMEOUT_SECONDS,
@@ -378,6 +659,7 @@ class HealthMonitor:
             rules_executor if rules_executor is not None else NetRulesExecutor(docker)
         )
         self._proc_root: Path = Path(proc_root)
+        self._host_sys_net_root: Path = Path(host_sys_net_root)
         self._time_fn: Callable[[], float] = time_fn
         self._ping_count: int = max(1, int(ping_count))
         self._ping_timeout: int = max(1, int(ping_timeout))
@@ -411,6 +693,7 @@ class HealthMonitor:
         self._last_client_name_sync_ts: float | None = None
 
         self._prev_cpu_ticks: tuple[int, int] | None = None
+        self._prev_net_sample: tuple[str, str, int, int, float] | None = None
         self._system_snapshot: dict[str, Any] = {}
 
     @property
@@ -794,10 +1077,25 @@ class HealthMonitor:
                     return peer
         return peers[0]
 
+    def _get_manual_network_capacity_mbps(self) -> float | None:
+        getter = getattr(self._store, "get_server_settings", None)
+        if not callable(getter):
+            return None
+        try:
+            server_cfg = getter()
+        except Exception:
+            logger.debug("Не удалось прочитать настройки server из SettingsStore", exc_info=True)
+            return None
+        if not isinstance(server_cfg, Mapping):
+            return None
+        return _parse_positive_mbps(server_cfg.get("network_capacity_mbps"))
+
     def _collect_system_metrics(
         self,
         target_container: str | None,
         now_ts: int,
+        *,
+        elapsed: float | None = None,
     ) -> dict[str, Any]:
         load1, load5, load15 = 0.0, 0.0, 0.0
         load_ok = False
@@ -833,23 +1131,98 @@ class HealthMonitor:
         except (OSError, ValueError) as exc:
             logger.debug("Не удалось прочитать %s/stat: %s", self._proc_root, exc)
 
+        host_net_sample = read_host_sys_net_sample(self._host_sys_net_root)
+        net_sample: dict[str, Any] | None = host_net_sample
+
         conntrack_count: int | None = None
         conntrack_max: int | None = None
         if target_container is not None:
+            ct_cmd = _CONNTRACK_CMD if host_net_sample is not None else _CONNTRACK_AND_NET_CMD
             try:
                 ct_res = self._docker.exec_in_container(
                     target_container,
-                    list(_CONNTRACK_CMD),
+                    list(ct_cmd),
                     check=False,
                 )
                 if ct_res.returncode == 0:
-                    conntrack_count, conntrack_max = _parse_conntrack_output(ct_res.stdout)
+                    if host_net_sample is not None:
+                        conntrack_count, conntrack_max = _parse_conntrack_output(ct_res.stdout)
+                    else:
+                        conntrack_count, conntrack_max, fallback_net = (
+                            _parse_conntrack_and_net_output(ct_res.stdout)
+                        )
+                        if fallback_net is not None:
+                            net_sample = fallback_net
             except MyNetError as exc:
                 logger.warning(
                     "Не удалось прочитать nf_conntrack в контейнере %s: %s",
                     target_container,
                     exc.message,
                 )
+
+        net_ok = net_sample is not None
+        net_iface: str | None = None
+        net_source: str | None = None
+        net_link_speed_mbps: float | None = None
+        net_rx_mbps: float | None = None
+        net_tx_mbps: float | None = None
+        net_total_mbps: float | None = None
+        net_rx_bytes_delta: int | None = None
+        net_tx_bytes_delta: int | None = None
+
+        now_float = float(self._time_fn())
+        if net_sample is not None:
+            net_iface = str(net_sample["iface"])
+            net_source = str(net_sample["source"])
+            net_link_speed_mbps = net_sample.get("link_speed_mbps")
+            cur_rx_bytes = int(net_sample["rx_bytes"])
+            cur_tx_bytes = int(net_sample["tx_bytes"])
+
+            with self._state_lock:
+                prev = self._prev_net_sample
+                if prev is not None and prev[0] == net_source and prev[1] == net_iface:
+                    dt = now_float - prev[4]
+                    if dt <= 0.0 and elapsed is not None and elapsed > 0.0:
+                        dt = float(elapsed)
+                    if dt > 0.0:
+                        net_rx_bytes_delta = compute_counter_delta(
+                            prev[2],
+                            cur_rx_bytes,
+                            first_as_delta=False,
+                        )
+                        net_tx_bytes_delta = compute_counter_delta(
+                            prev[3],
+                            cur_tx_bytes,
+                            first_as_delta=False,
+                        )
+                        net_rx_mbps = bytes_delta_to_mbps(net_rx_bytes_delta, dt)
+                        net_tx_mbps = bytes_delta_to_mbps(net_tx_bytes_delta, dt)
+                        net_total_mbps = round(net_rx_mbps + net_tx_mbps, 4)
+                self._prev_net_sample = (
+                    net_source,
+                    net_iface,
+                    cur_rx_bytes,
+                    cur_tx_bytes,
+                    now_float,
+                )
+        else:
+            with self._state_lock:
+                self._prev_net_sample = None
+
+        manual_capacity_mbps = self._get_manual_network_capacity_mbps()
+        env_capacity_mbps = _parse_positive_mbps(
+            getattr(self._env, "server_network_capacity_mbps", None)
+        )
+        net_capacity_mbps, net_capacity_source = resolve_network_capacity(
+            manual_capacity_mbps,
+            env_capacity_mbps,
+            net_link_speed_mbps,
+        )
+        net_used_pct = compute_network_used_pct(
+            net_rx_mbps,
+            net_tx_mbps,
+            net_capacity_mbps,
+        )
 
         mem_total_kb = mem_info["mem_total_kb"]
         mem_used_kb = mem_info["mem_used_kb"]
@@ -879,9 +1252,18 @@ class HealthMonitor:
                 and conntrack_max > 0
                 else None
             ),
+            "net_iface": net_iface,
+            "net_source": net_source,
+            "net_rx_mbps": net_rx_mbps,
+            "net_tx_mbps": net_tx_mbps,
+            "net_total_mbps": net_total_mbps,
+            "net_link_speed_mbps": net_link_speed_mbps,
+            "net_capacity_mbps": net_capacity_mbps,
+            "net_capacity_source": net_capacity_source,
+            "net_used_pct": net_used_pct,
         }
 
-        if load_ok or mem_ok or cpu_ok or conntrack_count is not None:
+        if load_ok or mem_ok or cpu_ok or conntrack_count is not None or net_ok:
             self._metrics_db.record_system_sample(
                 now_ts,
                 load1=load1,
@@ -893,6 +1275,10 @@ class HealthMonitor:
                 conntrack_count=conntrack_count,
                 conntrack_max=conntrack_max,
                 cpu_pct=cpu_pct,
+                net_rx_mbps=net_rx_mbps,
+                net_tx_mbps=net_tx_mbps,
+                net_rx_bytes_delta=net_rx_bytes_delta,
+                net_tx_bytes_delta=net_tx_bytes_delta,
             )
 
         with self._state_lock:
@@ -1945,10 +2331,11 @@ class HealthMonitor:
                     elapsed,
                 )
 
-        # Step F: Entry server resource metrics (/proc local + conntrack in Amnezia)
+        # Step F: Entry server resource metrics (/proc local + host /sys/class/net + conntrack in Amnezia)
         system_snapshot = self._collect_system_metrics(
             target_container if container_available else None,
             now_ts,
+            elapsed=elapsed,
         )
 
         # Step G: Periodic retention pruning (240h detailed / 90d daily & incidents)
@@ -2636,3 +3023,68 @@ class HealthMonitor:
         """Return the latest entry-server system metrics snapshot."""
         with self._state_lock:
             return copy.deepcopy(self._system_snapshot)
+
+    def refresh_system_network_capacity(self) -> dict[str, Any]:
+        """Recompute effective network capacity and utilization on the current system snapshot."""
+        manual_mbps = self._get_manual_network_capacity_mbps()
+        env_mbps = _parse_positive_mbps(
+            getattr(self._env, "server_network_capacity_mbps", None)
+        )
+
+        with self._state_lock:
+            has_snapshot = bool(self._system_snapshot)
+
+        probe_sample: dict[str, Any] | None = None
+        if not has_snapshot:
+            probe_sample = read_host_sys_net_sample(self._host_sys_net_root)
+
+        with self._state_lock:
+            if self._system_snapshot:
+                net_iface = self._system_snapshot.get("net_iface")
+                net_source = self._system_snapshot.get("net_source")
+                net_link_speed_mbps = self._system_snapshot.get("net_link_speed_mbps")
+                net_rx_mbps = self._system_snapshot.get("net_rx_mbps")
+                net_tx_mbps = self._system_snapshot.get("net_tx_mbps")
+                net_total_mbps = self._system_snapshot.get("net_total_mbps")
+            else:
+                net_iface = probe_sample["iface"] if probe_sample is not None else None
+                net_source = probe_sample["source"] if probe_sample is not None else None
+                net_link_speed_mbps = (
+                    probe_sample["link_speed_mbps"] if probe_sample is not None else None
+                )
+                net_rx_mbps = None
+                net_tx_mbps = None
+                net_total_mbps = None
+
+            net_capacity_mbps, net_capacity_source = resolve_network_capacity(
+                manual_mbps,
+                env_mbps,
+                net_link_speed_mbps,
+            )
+            net_used_pct = compute_network_used_pct(
+                net_rx_mbps,
+                net_tx_mbps,
+                net_capacity_mbps,
+            )
+
+            if self._system_snapshot:
+                self._system_snapshot["net_capacity_mbps"] = net_capacity_mbps
+                self._system_snapshot["net_capacity_source"] = net_capacity_source
+                self._system_snapshot["net_used_pct"] = net_used_pct
+
+        return {
+            "net_iface": net_iface,
+            "net_source": net_source,
+            "net_link_speed_mbps": net_link_speed_mbps,
+            "net_capacity_mbps": net_capacity_mbps,
+            "net_capacity_source": net_capacity_source,
+            "env_capacity_mbps": env_mbps,
+            "net_rx_mbps": net_rx_mbps,
+            "net_tx_mbps": net_tx_mbps,
+            "net_total_mbps": net_total_mbps,
+            "net_used_pct": net_used_pct,
+        }
+
+    def get_system_network_runtime(self) -> dict[str, Any]:
+        """Return current host network interface runtime info and effective channel capacity."""
+        return self.refresh_system_network_capacity()

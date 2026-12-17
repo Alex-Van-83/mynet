@@ -373,10 +373,12 @@ class MyNetAPIService:
         self._register_route("PATCH", "/api/routes/{id}/toggle", self._handle_routes_toggle)
         self._register_route("DELETE", "/api/routes/{id}", self._handle_routes_delete)
 
-        # System status, apply & diagnostics endpoints
+        # System status, apply, diagnostics & server network endpoints
         self._register_route("GET", "/api/status", self._handle_status)
         self._register_route("POST", "/api/apply", self._handle_apply)
         self._register_route("GET", "/api/diagnostics", self._handle_diagnostics)
+        self._register_route("GET", "/api/system/network", self._handle_system_network_get)
+        self._register_route("PUT", "/api/system/network", self._handle_system_network_update)
 
     # ------------------------------------------------------------------
     # Shared helpers for Part 1 & Part 2 handlers
@@ -1208,11 +1210,16 @@ class MyNetAPIService:
                 max_value=DETAIL_RETENTION_HOURS,
             )
             items = self.metrics_db.get_system_history(hours=hours)
+            net_runtime = self.health_monitor.get_system_network_runtime()
             return APIResponse(
                 status=200,
                 body={
                     "type": "system",
                     "hours": hours,
+                    "net_iface": net_runtime.get("net_iface"),
+                    "net_source": net_runtime.get("net_source"),
+                    "net_capacity_mbps": net_runtime.get("net_capacity_mbps"),
+                    "net_capacity_source": net_runtime.get("net_capacity_source"),
                     "items": items,
                 },
             )
@@ -1451,6 +1458,30 @@ class MyNetAPIService:
     def _handle_diagnostics(self, ctx: RequestContext) -> APIResponse:
         diagnostics = self.apply_engine.collect_diagnostics()
         return APIResponse(status=200, body=diagnostics)
+
+    def _handle_system_network_get(self, ctx: RequestContext) -> APIResponse:
+        server_cfg = self.store.get_server_settings()
+        runtime = self.health_monitor.get_system_network_runtime()
+        return APIResponse(
+            status=200,
+            body={
+                "server": server_cfg,
+                "runtime": runtime,
+            },
+        )
+
+    def _handle_system_network_update(self, ctx: RequestContext) -> APIResponse:
+        raw_payload: Any = ctx.body["server"] if "server" in ctx.body else ctx.body
+        updated_server = self.store.update_server_settings(raw_payload)
+        runtime = self.health_monitor.refresh_system_network_capacity()
+        return APIResponse(
+            status=200,
+            body={
+                "ok": True,
+                "server": updated_server,
+                "runtime": runtime,
+            },
+        )
 
     # ------------------------------------------------------------------
     # Part 2 shared helpers

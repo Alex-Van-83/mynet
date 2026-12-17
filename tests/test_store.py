@@ -89,6 +89,9 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                     "config_dir": "/opt/amnezia/awg",
                     "last_sync_at": "",
                 },
+                "server": {
+                    "network_capacity_mbps": None,
+                },
                 "clients": [],
                 "interfaces": [],
                 "tables": [],
@@ -286,6 +289,10 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                 store.get_traffic_log(),
                 {"enabled": False, "sni_enabled": True},
             )
+            self.assertEqual(
+                store.get_server_settings(),
+                {"network_capacity_mbps": None},
+            )
             self.assertEqual(store.list_domain_groups(), [])
             self.assertEqual(
                 store.get_ipset("set_legacy"),
@@ -300,22 +307,32 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                 },
             )
 
-            # Explicit traffic_log: null also falls back cleanly to defaults
+            # Explicit traffic_log: null and server: null also fall back cleanly to defaults
             legacy_doc["traffic_log"] = None
+            legacy_doc["server"] = None
             legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
             store_null = SettingsStore(legacy_path)
             self.assertEqual(
                 store_null.get_traffic_log(),
                 {"enabled": False, "sni_enabled": True},
             )
+            self.assertEqual(
+                store_null.get_server_settings(),
+                {"network_capacity_mbps": None},
+            )
 
-            # Explicit traffic_log section on disk is loaded and normalized
+            # Explicit traffic_log and server sections on disk are loaded and normalized
             legacy_doc["traffic_log"] = {"enabled": True, "sni_enabled": False}
+            legacy_doc["server"] = {"network_capacity_mbps": "500"}
             legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
             store_explicit = SettingsStore(legacy_path)
             self.assertEqual(
                 store_explicit.get_traffic_log(),
                 {"enabled": True, "sni_enabled": False},
+            )
+            self.assertEqual(
+                store_explicit.get_server_settings(),
+                {"network_capacity_mbps": 500},
             )
 
     def test_traffic_log_get_and_update_persistence_and_validation(self) -> None:
@@ -368,6 +385,76 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.http_status, 400)
 
             self.assertEqual(store.get_snapshot(), before_err)
+
+    def test_server_settings_get_and_update_persistence_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            settings_path = Path(tmp_dir) / "configs" / "settings.json"
+            store = SettingsStore(settings_path)
+
+            initial = store.get_server_settings()
+            self.assertEqual(initial, {"network_capacity_mbps": None})
+
+            # Deepcopy isolation
+            initial["network_capacity_mbps"] = 999
+            self.assertEqual(store.get_server_settings(), {"network_capacity_mbps": None})
+
+            # Update via keyword argument and verify persistence + reload
+            updated_1 = store.update_server_settings(network_capacity_mbps=1000)
+            self.assertEqual(updated_1, {"network_capacity_mbps": 1000})
+            self.assertIs(type(updated_1["network_capacity_mbps"]), int)
+            updated_1["network_capacity_mbps"] = 42
+            self.assertEqual(store.get_server_settings(), {"network_capacity_mbps": 1000})
+
+            on_disk = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["server"], {"network_capacity_mbps": 1000})
+            reloaded = SettingsStore(settings_path)
+            self.assertEqual(reloaded.get_server_settings(), {"network_capacity_mbps": 1000})
+
+            # Update via mapping payload with float string and empty dict preservation
+            updated_2 = store.update_server_settings({"network_capacity_mbps": "250.5"})
+            self.assertEqual(updated_2, {"network_capacity_mbps": 250.5})
+            self.assertEqual(store.update_server_settings({}), {"network_capacity_mbps": 250.5})
+
+            # Reset back to None via keyword argument and verify on disk + reload
+            reset_1 = store.update_server_settings(network_capacity_mbps=None)
+            self.assertEqual(reset_1, {"network_capacity_mbps": None})
+            on_disk_reset = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk_reset["server"], {"network_capacity_mbps": None})
+            reloaded_reset = SettingsStore(settings_path)
+            self.assertEqual(reloaded_reset.get_server_settings(), {"network_capacity_mbps": None})
+
+            # Reset via mapping payload (None and empty string)
+            store.update_server_settings({"network_capacity_mbps": 500})
+            self.assertEqual(
+                store.update_server_settings({"network_capacity_mbps": ""}),
+                {"network_capacity_mbps": None},
+            )
+            store.update_server_settings(network_capacity_mbps=200)
+            self.assertEqual(
+                store.update_server_settings({"network_capacity_mbps": None}),
+                {"network_capacity_mbps": None},
+            )
+
+            # Invalid payloads/values raise BadRequestError and leave state/disk untouched
+            store.update_server_settings(network_capacity_mbps=300)
+            before_err = store.get_snapshot()
+            for call_fn in (
+                lambda: store.update_server_settings(network_capacity_mbps=0),
+                lambda: store.update_server_settings(network_capacity_mbps=-5),
+                lambda: store.update_server_settings(network_capacity_mbps=100001),
+                lambda: store.update_server_settings(network_capacity_mbps=True),
+                lambda: store.update_server_settings(network_capacity_mbps="bad"),
+                lambda: store.update_server_settings({"network_capacity_mbps": float("nan")}),
+                lambda: store.update_server_settings("not-a-dict"),  # type: ignore[arg-type]
+                lambda: store.update_server_settings(None),
+            ):
+                with self.assertRaises(BadRequestError) as ctx:
+                    call_fn()
+                self.assertEqual(ctx.exception.http_status, 400)
+                self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
+
+            self.assertEqual(store.get_snapshot(), before_err)
+            self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8")), before_err)
             self.assertEqual(
                 json.loads(settings_path.read_text(encoding="utf-8")),
                 before_err,

@@ -96,6 +96,11 @@ class ConstantsAndErrorsTests(unittest.TestCase):
             ("use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"),
         )
 
+    def test_server_network_metrics_constants(self) -> None:
+        self.assertEqual(constants.DEFAULT_HOST_SYS_NET_ROOT, "/host/sys/class/net")
+        self.assertEqual(constants.MIN_SERVER_NETWORK_CAPACITY_MBPS, 1.0)
+        self.assertEqual(constants.MAX_SERVER_NETWORK_CAPACITY_MBPS, 100000.0)
+
     def test_base_mynet_error_defaults_and_overrides(self) -> None:
         err = MyNetError("Внутренняя ошибка")
         self.assertEqual(str(err), "Внутренняя ошибка")
@@ -169,6 +174,7 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(cfg.dns_upstream_servers, ("1.1.1.1", "8.8.8.8"))
         self.assertEqual(cfg.dns_listen_port, 5353)
         self.assertEqual(cfg.dns_dynamic_default_ttl, 86400)
+        self.assertIsNone(cfg.server_network_capacity_mbps)
 
         self.assertEqual(
             cfg.to_env_dict(),
@@ -183,6 +189,7 @@ class EnvConfigTests(unittest.TestCase):
                 "DNS_UPSTREAM_SERVERS": "1.1.1.1,8.8.8.8",
                 "DNS_LISTEN_PORT": 5353,
                 "DNS_DYNAMIC_DEFAULT_TTL": 86400,
+                "SERVER_NETWORK_CAPACITY_MBPS": "",
             },
         )
 
@@ -204,6 +211,7 @@ class EnvConfigTests(unittest.TestCase):
             "DNS_UPSTREAM_SERVERS": "   ",
             "DNS_LISTEN_PORT": "",
             "DNS_DYNAMIC_DEFAULT_TTL": "\t",
+            "SERVER_NETWORK_CAPACITY_MBPS": "   ",
         }
         cfg = load_env_config(env, strict=True)
         self.assertEqual(cfg, EnvConfig())
@@ -234,6 +242,33 @@ class EnvConfigTests(unittest.TestCase):
         self.assertEqual(cfg.dns_dynamic_default_ttl, 604800)
         self.assertEqual(cfg.to_env_dict()["DNS_UPSTREAM_SERVERS"], "9.9.9.9,1.0.0.1")
 
+    def test_server_network_capacity_mbps_valid_and_boundary_values(self) -> None:
+        cases = [
+            ("1", 1.0, 1, int),
+            ("1.0", 1.0, 1, int),
+            (" 1000 ", 1000.0, 1000, int),
+            ("250.5", 250.5, 250.5, float),
+            ("250.567", 250.57, 250.57, float),
+            ("100000", 100000.0, 100000, int),
+            ("100000.0", 100000.0, 100000, int),
+        ]
+        for raw, expected_float, expected_dict_val, expected_dict_type in cases:
+            with self.subTest(raw=raw):
+                cfg = load_env_config({"SERVER_NETWORK_CAPACITY_MBPS": raw}, strict=True)
+                self.assertEqual(cfg.server_network_capacity_mbps, expected_float)
+                env_dict_val = cfg.to_env_dict()["SERVER_NETWORK_CAPACITY_MBPS"]
+                self.assertEqual(env_dict_val, expected_dict_val)
+                self.assertIs(type(env_dict_val), expected_dict_type)
+
+    def test_server_network_capacity_mbps_invalid_non_strict_returns_none(self) -> None:
+        for bad_val in ("0", "-10", "100001", "abc", "nan", "inf", "-inf", "100,5"):
+            with self.subTest(bad_val=bad_val):
+                with self.assertLogs("mynet.env", level="WARNING") as captured:
+                    cfg = load_env_config({"SERVER_NETWORK_CAPACITY_MBPS": bad_val}, strict=False)
+                self.assertIsNone(cfg.server_network_capacity_mbps)
+                self.assertEqual(cfg.to_env_dict()["SERVER_NETWORK_CAPACITY_MBPS"], "")
+                self.assertIn("SERVER_NETWORK_CAPACITY_MBPS", "\n".join(captured.output))
+
     def test_reads_os_environ_when_none(self) -> None:
         with patch.dict(
             os.environ,
@@ -257,12 +292,13 @@ class EnvConfigTests(unittest.TestCase):
             "DNS_UPSTREAM_SERVERS": "1.1.1.1,2606:4700:4700::1111",
             "DNS_LISTEN_PORT": "53",
             "DNS_DYNAMIC_DEFAULT_TTL": "30",
+            "SERVER_NETWORK_CAPACITY_MBPS": "0",
         }
         with self.assertLogs("mynet.env", level="WARNING") as captured:
             cfg = load_env_config(invalid_env, strict=False)
 
         self.assertEqual(cfg, EnvConfig())
-        self.assertEqual(len(captured.output), 10)
+        self.assertEqual(len(captured.output), 11)
         combined_logs = "\n".join(captured.output)
         for var_name in invalid_env:
             self.assertIn(var_name, combined_logs)
@@ -298,6 +334,18 @@ class EnvConfigTests(unittest.TestCase):
             ("DNS_DYNAMIC_DEFAULT_TTL", "59"),
             ("DNS_DYNAMIC_DEFAULT_TTL", "604801"),
             ("DNS_DYNAMIC_DEFAULT_TTL", "bad"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "0"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "0.999"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "-10"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "100000.01"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "100001"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "abc"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "nan"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "inf"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "-inf"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "100,5"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", "1_000"),
+            ("SERVER_NETWORK_CAPACITY_MBPS", True),  # type: ignore[list-item]
         ]
         for var_name, bad_value in invalid_cases:
             with self.subTest(var_name=var_name, bad_value=bad_value):

@@ -25,11 +25,16 @@ from mynet.healthcheck import (
     HealthMonitor,
     PingResult,
     compute_cpu_usage_pct,
+    compute_network_used_pct,
     parse_awg_all_dump,
+    parse_default_route_iface,
     parse_ping_output,
     parse_proc_loadavg,
     parse_proc_meminfo,
+    parse_proc_net_dev,
     parse_proc_stat_cpu,
+    read_host_sys_net_sample,
+    resolve_network_capacity,
 )
 from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps
 from mynet.net_rules import (
@@ -390,6 +395,30 @@ def _create_fake_proc(tmpdir: str, *, loadavg: str, meminfo: str) -> Path:
     return proc_dir
 
 
+def _create_fake_sys_net_iface(
+    sys_net_root: Path,
+    name: str,
+    *,
+    rx_bytes: int,
+    tx_bytes: int,
+    operstate: str | None = "up",
+    speed: str | int | None = None,
+    has_device: bool = False,
+) -> Path:
+    iface_dir = sys_net_root / name
+    stats_dir = iface_dir / "statistics"
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    (stats_dir / "rx_bytes").write_text(f"{rx_bytes}\n", encoding="utf-8")
+    (stats_dir / "tx_bytes").write_text(f"{tx_bytes}\n", encoding="utf-8")
+    if operstate is not None:
+        (iface_dir / "operstate").write_text(f"{operstate}\n", encoding="utf-8")
+    if speed is not None:
+        (iface_dir / "speed").write_text(f"{speed}\n", encoding="utf-8")
+    if has_device:
+        (iface_dir / "device").mkdir(exist_ok=True)
+    return iface_dir
+
+
 class PureParsersTests(unittest.TestCase):
     def test_parse_awg_all_dump_multiple_interfaces_and_edge_cases(self) -> None:
         raw = "\n".join(
@@ -594,6 +623,162 @@ class PureParsersTests(unittest.TestCase):
         # Clamping edge cases: negative idle_delta -> 100.0; idle_delta > total_delta -> 0.0
         self.assertEqual(compute_cpu_usage_pct((1000, 800), (1100, 750)), 100.0)
         self.assertEqual(compute_cpu_usage_pct((1000, 800), (1100, 950)), 0.0)
+
+    def test_parse_proc_net_dev(self) -> None:
+        raw = (
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo:   12345     100    0    0    0     0          0         0    12345     100    0    0    0     0       0          0\n"
+            "  eth0: 1000000    1000    0    0    0     0          0         0  2500000    2000    0    0    0     0       0          0\n"
+            "  eth1:1234567890123 9999 0 0 0 0 0 0 9876543210987 8888 0 0 0 0 0 0\n"
+            "broken_no_colon 100 200\n"
+            "  bad1: 100 200 300\n"
+            "  bad2: abc 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n"
+            "  neg0: -10 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n"
+        )
+        parsed = parse_proc_net_dev(raw)
+        self.assertEqual(
+            parsed,
+            {
+                "lo": (12345, 12345),
+                "eth0": (1000000, 2500000),
+                "eth1": (1234567890123, 9876543210987),
+            },
+        )
+        self.assertEqual(parse_proc_net_dev(""), {})
+
+    def test_parse_default_route_iface(self) -> None:
+        self.assertEqual(
+            parse_default_route_iface("default via 172.29.172.1 dev eth1\n"),
+            "eth1",
+        )
+        self.assertEqual(
+            parse_default_route_iface("default via 10.0.0.1 dev ens3 proto dhcp metric 100\n"),
+            "ens3",
+        )
+        self.assertEqual(
+            parse_default_route_iface("default dev venet0 scope link\n"),
+            "venet0",
+        )
+        self.assertIsNone(parse_default_route_iface(""))
+        self.assertIsNone(parse_default_route_iface("default via 172.29.172.1 dev\n"))
+        self.assertIsNone(parse_default_route_iface("10.8.1.0/24 proto kernel\n"))
+
+    def test_read_host_sys_net_sample_selection_and_speed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(read_host_sys_net_sample(root / "does-not-exist"))
+
+            # Case 1: Physical/virtio eth0 (has device + up) beats lo/docker0/amn0/veth and down eth1
+            sys_net = root / "sys_net_phys"
+            _create_fake_sys_net_iface(sys_net, "lo", rx_bytes=999_999_999, tx_bytes=999_999_999, operstate="unknown", has_device=True)
+            _create_fake_sys_net_iface(sys_net, "docker0", rx_bytes=500_000_000, tx_bytes=500_000_000, operstate="up", speed=10000)
+            _create_fake_sys_net_iface(sys_net, "amn0", rx_bytes=400_000_000, tx_bytes=400_000_000, operstate="up")
+            _create_fake_sys_net_iface(sys_net, "veth9ab1", rx_bytes=300_000_000, tx_bytes=300_000_000, operstate="up", speed=10000)
+            _create_fake_sys_net_iface(sys_net, "eth1", rx_bytes=900_000_000, tx_bytes=900_000_000, operstate="down", speed=1000, has_device=True)
+            _create_fake_sys_net_iface(sys_net, "eth0", rx_bytes=12_000, tx_bytes=8_000, operstate="up", speed=1000, has_device=True)
+
+            sample = read_host_sys_net_sample(sys_net)
+            self.assertEqual(
+                sample,
+                {
+                    "iface": "eth0",
+                    "source": "host",
+                    "rx_bytes": 12_000,
+                    "tx_bytes": 8_000,
+                    "link_speed_mbps": 1000.0,
+                },
+            )
+
+            # Speed edge cases: -1, 0, 4294967295 (0xFFFFFFFF) -> link_speed_mbps is None
+            for bad_speed in ("-1", "0", "4294967295", "unknown"):
+                with self.subTest(bad_speed=bad_speed):
+                    (sys_net / "eth0" / "speed").write_text(f"{bad_speed}\n", encoding="utf-8")
+                    s_bad = read_host_sys_net_sample(sys_net)
+                    assert s_bad is not None
+                    self.assertIsNone(s_bad["link_speed_mbps"])
+
+            # Tie-breaker among two UP physical NICs: max traffic, then lexicographic min name
+            _create_fake_sys_net_iface(sys_net, "eth2", rx_bytes=12_000, tx_bytes=8_000, operstate="up", speed=2500, has_device=True)
+            sample_tie = read_host_sys_net_sample(sys_net)
+            assert sample_tie is not None
+            self.assertEqual(sample_tie["iface"], "eth0")
+
+            (sys_net / "eth2" / "statistics" / "rx_bytes").write_text("50000\n", encoding="utf-8")
+            sample_max = read_host_sys_net_sample(sys_net)
+            assert sample_max is not None
+            self.assertEqual(sample_max["iface"], "eth2")
+            self.assertEqual(sample_max["link_speed_mbps"], 2500.0)
+
+            # Case 2: OpenVZ / container host without `device` -> fallback to venet0 excluding virtual prefixes
+            sys_net_ovz = root / "sys_net_ovz"
+            for excluded in (
+                "lo",
+                "docker0",
+                "br-abc123",
+                "veth1234",
+                "amn0",
+                "wg0",
+                "awg0",
+                "mynet0",
+                "tun0",
+                "tap0",
+                "virbr0",
+                "cni0",
+                "flannel.1",
+                "tailscale0",
+                "zt12345",
+            ):
+                _create_fake_sys_net_iface(
+                    sys_net_ovz,
+                    excluded,
+                    rx_bytes=99_999_999,
+                    tx_bytes=99_999_999,
+                    operstate="up",
+                )
+            # Only excluded interfaces -> None
+            self.assertIsNone(read_host_sys_net_sample(sys_net_ovz))
+
+            # Add venet0 without `device` and operstate=unknown -> selected
+            _create_fake_sys_net_iface(
+                sys_net_ovz,
+                "venet0",
+                rx_bytes=40_000,
+                tx_bytes=60_000,
+                operstate="unknown",
+                speed="-1",
+            )
+            ovz_sample = read_host_sys_net_sample(sys_net_ovz)
+            self.assertEqual(
+                ovz_sample,
+                {
+                    "iface": "venet0",
+                    "source": "host",
+                    "rx_bytes": 40_000,
+                    "tx_bytes": 60_000,
+                    "link_speed_mbps": None,
+                },
+            )
+
+    def test_resolve_network_capacity_and_compute_used_pct(self) -> None:
+        # Priority: manual -> env -> detected -> unknown
+        self.assertEqual(resolve_network_capacity(500, 200, 1000), (500.0, "manual"))
+        self.assertEqual(resolve_network_capacity(None, 200, 1000), (200.0, "env"))
+        self.assertEqual(resolve_network_capacity(None, None, 1000), (1000.0, "detected"))
+        self.assertEqual(resolve_network_capacity(None, None, None), (None, "unknown"))
+        self.assertEqual(resolve_network_capacity(0, -5, 250.555), (250.56, "detected"))
+        self.assertEqual(resolve_network_capacity(0, 0, -1), (None, "unknown"))
+
+        # Full-Duplex formula: max(rx, tx) / capacity * 100
+        self.assertEqual(compute_network_used_pct(50.0, 48.0, 100.0), 50.0)
+        self.assertEqual(compute_network_used_pct(15.0, 62.5, 100.0), 62.5)
+        self.assertEqual(compute_network_used_pct(120.0, 10.0, 100.0), 120.0)
+        self.assertEqual(compute_network_used_pct(0.0, 0.0, 100.0), 0.0)
+        self.assertEqual(compute_network_used_pct(25.0, None, 100.0), 25.0)
+        self.assertIsNone(compute_network_used_pct(None, None, 100.0))
+        self.assertIsNone(compute_network_used_pct(50.0, 50.0, None))
+        self.assertIsNone(compute_network_used_pct(50.0, 50.0, 0.0))
+        self.assertIsNone(compute_network_used_pct(50.0, 50.0, -10.0))
 
 
 class HealthMonitorStateMachineTests(unittest.TestCase):
@@ -2288,6 +2473,313 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
             for r in self.monitor.get_client_routes_snapshot(hours=1)
         }
         self.assertEqual(all_1h[("cli_phone", "route_main")]["total_bytes"], 1_100)
+
+    def test_host_sys_net_two_ticks_capacity_priority_and_history(self) -> None:
+        sys_net = Path(self.tmpdir.name) / "host_sys_net"
+        _create_fake_sys_net_iface(
+            sys_net,
+            "lo",
+            rx_bytes=9_999_999,
+            tx_bytes=9_999_999,
+            operstate="unknown",
+        )
+        _create_fake_sys_net_iface(
+            sys_net,
+            "docker0",
+            rx_bytes=5_000_000,
+            tx_bytes=5_000_000,
+            operstate="up",
+            speed=10000,
+        )
+        _create_fake_sys_net_iface(
+            sys_net,
+            "eth0",
+            rx_bytes=10_000_000,
+            tx_bytes=5_000_000,
+            operstate="up",
+            speed=1000,
+            has_device=True,
+        )
+
+        monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,  # type: ignore[arg-type]
+            self.db,
+            env=EnvConfig(healthcheck_interval=15),
+            rules_executor=NetRulesExecutor(self.docker),
+            proc_root=self.proc_dir,
+            host_sys_net_root=sys_net,
+            time_fn=self.clock,
+        )
+
+        # Tick 1: baseline only -> rates and deltas are None, capacity detected from link speed
+        self.executed_cmds.clear()
+        res1 = monitor.run_once()
+        sys1 = res1["system"]
+        self.assertEqual(sys1["net_iface"], "eth0")
+        self.assertEqual(sys1["net_source"], "host")
+        self.assertEqual(sys1["net_link_speed_mbps"], 1000.0)
+        self.assertEqual(sys1["net_capacity_mbps"], 1000.0)
+        self.assertEqual(sys1["net_capacity_source"], "detected")
+        self.assertIsNone(sys1["net_rx_mbps"])
+        self.assertIsNone(sys1["net_tx_mbps"])
+        self.assertIsNone(sys1["net_total_mbps"])
+        self.assertIsNone(sys1["net_used_pct"])
+        self.assertEqual(sys1["conntrack_count"], 412)
+        self.assertEqual(sys1["conntrack_max"], 65536)
+
+        # Verify lightweight conntrack-only exec was used (no ---ROUTE--- fallback query)
+        ct_cmds = [c for c in self.executed_cmds if len(c) >= 6 and "nf_conntrack_count" in c[-1]]
+        self.assertEqual(len(ct_cmds), 1)
+        self.assertNotIn("---ROUTE---", ct_cmds[0][-1])
+
+        hist1 = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
+        self.assertEqual(len(hist1), 1)
+        self.assertIsNone(hist1[0]["net_rx_mbps"])
+        self.assertIsNone(hist1[0]["net_tx_mbps"])
+        self.assertIsNone(hist1[0]["net_rx_bytes_delta"])
+        self.assertIsNone(hist1[0]["net_tx_bytes_delta"])
+
+        # Tick 2 (+15s): +150 MB RX (= 80 Mbps), +75 MB TX (= 40 Mbps)
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        (sys_net / "eth0" / "statistics" / "rx_bytes").write_text("160000000\n", encoding="utf-8")
+        (sys_net / "eth0" / "statistics" / "tx_bytes").write_text("80000000\n", encoding="utf-8")
+
+        res2 = monitor.run_once()
+        sys2 = res2["system"]
+        self.assertEqual(sys2["net_iface"], "eth0")
+        self.assertEqual(sys2["net_source"], "host")
+        self.assertEqual(sys2["net_rx_mbps"], 80.0)
+        self.assertEqual(sys2["net_tx_mbps"], 40.0)
+        self.assertEqual(sys2["net_total_mbps"], 120.0)
+        self.assertEqual(sys2["net_capacity_mbps"], 1000.0)
+        self.assertEqual(sys2["net_capacity_source"], "detected")
+        # Full-Duplex: max(80.0, 40.0) / 1000.0 * 100 = 8.0%
+        self.assertEqual(sys2["net_used_pct"], 8.0)
+
+        hist2 = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
+        self.assertEqual(len(hist2), 2)
+        self.assertEqual(hist2[-1]["net_rx_mbps"], 80.0)
+        self.assertEqual(hist2[-1]["net_tx_mbps"], 40.0)
+        self.assertEqual(hist2[-1]["net_rx_bytes_delta"], 150_000_000)
+        self.assertEqual(hist2[-1]["net_tx_bytes_delta"], 75_000_000)
+
+    def test_amnezia_fallback_network_metrics_when_host_sys_net_missing(self) -> None:
+        missing_sys_net = Path(self.tmpdir.name) / "nonexistent_sys_net"
+        self.mock_conntrack_stdout = (
+            "412\n"
+            "65536\n"
+            "---ROUTE---\n"
+            "default via 172.29.172.1 dev eth1\n"
+            "---DEV---\n"
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo:    1000      10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0\n"
+            "  eth0:   50000     500    0    0    0     0          0         0    60000     600    0    0    0     0       0          0\n"
+            "  eth1: 1000000    1000    0    0    0     0          0         0  2000000    2000    0    0    0     0       0          0\n"
+        )
+
+        monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,  # type: ignore[arg-type]
+            self.db,
+            env=EnvConfig(healthcheck_interval=15, server_network_capacity_mbps=200.0),
+            rules_executor=NetRulesExecutor(self.docker),
+            proc_root=self.proc_dir,
+            host_sys_net_root=missing_sys_net,
+            time_fn=self.clock,
+        )
+
+        # Tick 1: baseline via combined single docker exec
+        self.executed_cmds.clear()
+        res1 = monitor.run_once()
+        sys1 = res1["system"]
+        self.assertEqual(sys1["conntrack_count"], 412)
+        self.assertEqual(sys1["conntrack_max"], 65536)
+        self.assertEqual(sys1["net_iface"], "eth1")
+        self.assertEqual(sys1["net_source"], "amnezia")
+        self.assertIsNone(sys1["net_link_speed_mbps"])
+        self.assertEqual(sys1["net_capacity_mbps"], 200.0)
+        self.assertEqual(sys1["net_capacity_source"], "env")
+        self.assertIsNone(sys1["net_rx_mbps"])
+        self.assertIsNone(sys1["net_tx_mbps"])
+        self.assertIsNone(sys1["net_used_pct"])
+
+        ct_cmds = [c for c in self.executed_cmds if len(c) >= 6 and "nf_conntrack_count" in c[-1]]
+        self.assertEqual(len(ct_cmds), 1)
+        self.assertIn("---ROUTE---", ct_cmds[0][-1])
+        self.assertIn("---DEV---", ct_cmds[0][-1])
+
+        # Tick 2 (+15s): eth1 RX +37.5 MB (= 20 Mbps), TX +93.75 MB (= 50 Mbps)
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        self.mock_conntrack_stdout = (
+            "500\n"
+            "65536\n"
+            "---ROUTE---\n"
+            "default via 172.29.172.1 dev eth1\n"
+            "---DEV---\n"
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo:    1000      10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0\n"
+            "  eth0:   50000     500    0    0    0     0          0         0    60000     600    0    0    0     0       0          0\n"
+            "  eth1: 38500000   2000    0    0    0     0          0         0 95750000    4000    0    0    0     0       0          0\n"
+        )
+        res2 = monitor.run_once()
+        sys2 = res2["system"]
+        self.assertEqual(sys2["conntrack_count"], 500)
+        self.assertEqual(sys2["net_iface"], "eth1")
+        self.assertEqual(sys2["net_source"], "amnezia")
+        self.assertIsNone(sys2["net_link_speed_mbps"])
+        self.assertEqual(sys2["net_rx_mbps"], 20.0)
+        self.assertEqual(sys2["net_tx_mbps"], 50.0)
+        self.assertEqual(sys2["net_total_mbps"], 70.0)
+        self.assertEqual(sys2["net_capacity_mbps"], 200.0)
+        self.assertEqual(sys2["net_capacity_source"], "env")
+        # Full-Duplex: max(20.0, 50.0) / 200.0 * 100 = 25.0%
+        self.assertEqual(sys2["net_used_pct"], 25.0)
+
+        hist = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
+        self.assertEqual(hist[-1]["net_rx_mbps"], 20.0)
+        self.assertEqual(hist[-1]["net_tx_mbps"], 50.0)
+        self.assertEqual(hist[-1]["net_rx_bytes_delta"], 37_500_000)
+        self.assertEqual(hist[-1]["net_tx_bytes_delta"], 93_750_000)
+
+    def test_network_interface_change_resets_baseline_without_spike(self) -> None:
+        sys_net = Path(self.tmpdir.name) / "host_sys_net_switch"
+        _create_fake_sys_net_iface(
+            sys_net,
+            "eth0",
+            rx_bytes=10_000_000,
+            tx_bytes=10_000_000,
+            operstate="up",
+            speed=1000,
+            has_device=True,
+        )
+        _create_fake_sys_net_iface(
+            sys_net,
+            "eth1",
+            rx_bytes=500_000_000,
+            tx_bytes=500_000_000,
+            operstate="down",
+            speed=1000,
+            has_device=True,
+        )
+        monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,  # type: ignore[arg-type]
+            self.db,
+            env=EnvConfig(healthcheck_interval=15),
+            rules_executor=NetRulesExecutor(self.docker),
+            proc_root=self.proc_dir,
+            host_sys_net_root=sys_net,
+            time_fn=self.clock,
+        )
+
+        # Tick 1 & Tick 2 on eth0
+        monitor.run_once()
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        (sys_net / "eth0" / "statistics" / "rx_bytes").write_text("28750000\n", encoding="utf-8")
+        res2 = monitor.run_once()
+        self.assertEqual(res2["system"]["net_iface"], "eth0")
+        self.assertEqual(res2["system"]["net_rx_mbps"], 10.0)
+
+        # Switch active NIC: eth0 goes down, eth1 comes up with huge absolute counters
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        (sys_net / "eth0" / "operstate").write_text("down\n", encoding="utf-8")
+        (sys_net / "eth1" / "operstate").write_text("up\n", encoding="utf-8")
+        res3 = monitor.run_once()
+        self.assertEqual(res3["system"]["net_iface"], "eth1")
+        self.assertIsNone(res3["system"]["net_rx_mbps"])
+        self.assertIsNone(res3["system"]["net_tx_mbps"])
+        self.assertIsNone(res3["system"]["net_total_mbps"])
+        self.assertIsNone(res3["system"]["net_used_pct"])
+
+        # Tick 4 on eth1 (+18.75 MB RX = 10 Mbps)
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        (sys_net / "eth1" / "statistics" / "rx_bytes").write_text("518750000\n", encoding="utf-8")
+        res4 = monitor.run_once()
+        self.assertEqual(res4["system"]["net_iface"], "eth1")
+        self.assertEqual(res4["system"]["net_rx_mbps"], 10.0)
+        self.assertEqual(res4["system"]["net_tx_mbps"], 0.0)
+
+    def test_refresh_system_network_capacity_and_runtime(self) -> None:
+        sys_net = Path(self.tmpdir.name) / "host_sys_net_refresh"
+        _create_fake_sys_net_iface(
+            sys_net,
+            "eth0",
+            rx_bytes=1_000_000,
+            tx_bytes=1_000_000,
+            operstate="up",
+            speed=1000,
+            has_device=True,
+        )
+        monitor = HealthMonitor(
+            self.store,
+            self.docker,
+            self.apply_engine,  # type: ignore[arg-type]
+            self.db,
+            env=EnvConfig(healthcheck_interval=15, server_network_capacity_mbps=500.0),
+            rules_executor=NetRulesExecutor(self.docker),
+            proc_root=self.proc_dir,
+            host_sys_net_root=sys_net,
+            time_fn=self.clock,
+        )
+
+        # Before first tick: probes host sysfs once and resolves ENV priority over detected speed
+        rt_pre = monitor.get_system_network_runtime()
+        self.assertEqual(rt_pre["net_iface"], "eth0")
+        self.assertEqual(rt_pre["net_source"], "host")
+        self.assertEqual(rt_pre["net_link_speed_mbps"], 1000.0)
+        self.assertEqual(rt_pre["env_capacity_mbps"], 500.0)
+        self.assertEqual(rt_pre["net_capacity_mbps"], 500.0)
+        self.assertEqual(rt_pre["net_capacity_source"], "env")
+        self.assertIsNone(rt_pre["net_rx_mbps"])
+        self.assertIsNone(rt_pre["net_used_pct"])
+        self.assertEqual(monitor.get_system_snapshot(), {})
+
+        # Run 2 ticks: RX +187.5 MB (= 100 Mbps), TX +93.75 MB (= 50 Mbps)
+        monitor.run_once()
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        (sys_net / "eth0" / "statistics" / "rx_bytes").write_text("188500000\n", encoding="utf-8")
+        (sys_net / "eth0" / "statistics" / "tx_bytes").write_text("94750000\n", encoding="utf-8")
+        monitor.run_once()
+
+        snap_env = monitor.get_system_snapshot()
+        self.assertEqual(snap_env["net_rx_mbps"], 100.0)
+        self.assertEqual(snap_env["net_tx_mbps"], 50.0)
+        self.assertEqual(snap_env["net_capacity_mbps"], 500.0)
+        self.assertEqual(snap_env["net_capacity_source"], "env")
+        self.assertEqual(snap_env["net_used_pct"], 20.0)
+
+        # Apply manual override in SettingsStore and refresh immediately without waiting for next tick
+        self.store.update_server_settings({"network_capacity_mbps": 200})
+        rt_manual = monitor.refresh_system_network_capacity()
+        self.assertEqual(rt_manual["net_capacity_mbps"], 200.0)
+        self.assertEqual(rt_manual["net_capacity_source"], "manual")
+        self.assertEqual(rt_manual["net_used_pct"], 50.0)
+        self.assertEqual(rt_manual["env_capacity_mbps"], 500.0)
+
+        snap_manual = monitor.get_system_snapshot()
+        self.assertEqual(snap_manual["net_capacity_mbps"], 200.0)
+        self.assertEqual(snap_manual["net_capacity_source"], "manual")
+        self.assertEqual(snap_manual["net_used_pct"], 50.0)
+
+        # Clear manual override -> immediately falls back to ENV (500 Mbps)
+        self.store.update_server_settings({"network_capacity_mbps": None})
+        rt_back = monitor.refresh_system_network_capacity()
+        self.assertEqual(rt_back["net_capacity_mbps"], 500.0)
+        self.assertEqual(rt_back["net_capacity_source"], "env")
+        self.assertEqual(rt_back["net_used_pct"], 20.0)
+        self.assertEqual(monitor.get_system_snapshot()["net_capacity_source"], "env")
 
 
 if __name__ == "__main__":

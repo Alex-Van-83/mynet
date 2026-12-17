@@ -86,6 +86,11 @@ TRAFFIC_LOG_DNS_LOG_MAX_BYTES: int = 2 * 1024 * 1024
 TRAFFIC_LOG_DROP_INTERFACE_ID: str = "__drop__"
 TRAFFIC_LOG_FLUSH_INTERVAL_SECONDS: float = 10.0
 
+# Server network metrics constants
+DEFAULT_HOST_SYS_NET_ROOT: str = "/host/sys/class/net"
+MIN_SERVER_NETWORK_CAPACITY_MBPS: float = 1.0
+MAX_SERVER_NETWORK_CAPACITY_MBPS: float = 100000.0
+
 # AmneziaWG and routing domain constants
 FORCED_PERSISTENT_KEEPALIVE: int = 25
 DEFAULT_AWG_MTU: int = 1280

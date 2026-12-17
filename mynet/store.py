@@ -42,11 +42,14 @@ from mynet.validation import (
     validate_ipset_id,
     validate_ipset_payload,
     validate_route_payload,
+    validate_server_payload,
     validate_table_payload,
     validate_traffic_log_payload,
 )
 
 __all__ = ["SettingsStore"]
+
+_UNSET: object = object()
 
 _AMNEZIA_KEYS: tuple[str, ...] = (
     "container_name",
@@ -87,10 +90,17 @@ def _make_default_traffic_log() -> dict[str, Any]:
     }
 
 
+def _make_default_server() -> dict[str, Any]:
+    return {
+        "network_capacity_mbps": None,
+    }
+
+
 def _make_default_settings() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "amnezia": _make_default_amnezia(),
+        "server": _make_default_server(),
         "clients": [],
         "interfaces": [],
         "tables": [],
@@ -423,6 +433,12 @@ class SettingsStore:
         else:
             traffic_log = validate_traffic_log_payload(raw_traffic_log)
 
+        raw_server = parsed.get("server")
+        if raw_server is None:
+            server = _make_default_server()
+        else:
+            server = validate_server_payload(raw_server)
+
         try:
             raw_interfaces = parsed.get("interfaces", [])
             if not isinstance(raw_interfaces, list):
@@ -562,6 +578,7 @@ class SettingsStore:
         return {
             "schema_version": SCHEMA_VERSION,
             "amnezia": amnezia,
+            "server": server,
             "clients": clients,
             "interfaces": interfaces,
             "tables": tables,
@@ -997,6 +1014,49 @@ class SettingsStore:
             self._atomic_write(next_data)
             self._data = next_data
             return copy.deepcopy(self._data["traffic_log"])
+
+    # ------------------------------------------------------------------
+    # Server settings
+    # ------------------------------------------------------------------
+
+    def get_server_settings(self) -> dict[str, Any]:
+        """Return a deep copy of the ``server`` settings section."""
+        with self.lock:
+            return copy.deepcopy(self._data["server"])
+
+    def update_server_settings(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        network_capacity_mbps: Any = _UNSET,
+    ) -> dict[str, Any]:
+        """Validate and atomically update the ``server`` settings section."""
+        with self.lock:
+            merged: dict[str, Any] = dict(self._data["server"])
+            if payload is not None:
+                if not isinstance(payload, Mapping):
+                    raise BadRequestError(
+                        "Настройки сервера должны быть JSON-объектом",
+                        code="VALIDATION_ERROR",
+                        details={"field": "server"},
+                    )
+                if "network_capacity_mbps" in payload:
+                    merged["network_capacity_mbps"] = payload["network_capacity_mbps"]
+            elif network_capacity_mbps is _UNSET:
+                raise BadRequestError(
+                    "Настройки сервера должны быть JSON-объектом",
+                    code="VALIDATION_ERROR",
+                    details={"field": "server"},
+                )
+            if network_capacity_mbps is not _UNSET:
+                merged["network_capacity_mbps"] = network_capacity_mbps
+
+            normalized = validate_server_payload(merged)
+            next_data = copy.deepcopy(self._data)
+            next_data["server"] = normalized
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["server"])
 
     # ------------------------------------------------------------------
     # Domain groups (domain_groups) CRUD
