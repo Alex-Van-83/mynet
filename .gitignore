@@ -1,25 +1,15 @@
-# Runtime secrets & generated configs (NEVER commit to public repo!)
+# Local agent orchestration (not for public repo)
 AGENTS.md
+tasks/
+
+# Runtime secrets & generated configs/data (NEVER commit to public repo!)
 cascade.env
 .env
 .ui_secret
 .ui_auth
 .admin_initial_password
-data/auth.json
-configs/settings.json
-configs/settings.json.bak*
-configs/.settings.*.tmp
-configs/*.conf
-configs/upstreams/
-
-# Runtime zone downloads & SQLite metrics database
-data/ipsets/
-data/*.zone
-data/*.zone.tmp
-data/metrics.db
-data/metrics.db-shm
-data/metrics.db-wal
-data/runtime_plan.sh
+configs/
+data/
 
 .obsidian
 
