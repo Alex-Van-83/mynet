@@ -50,6 +50,101 @@ const TABLE_COLUMNS = [
   { key: 'tunnel', label: 'Тоннель', defaultDir: 'asc', align: 'left' },
 ];
 
+const MULTISELECT_KINDS = ['client', 'direction', 'table', 'interface'];
+const MULTISELECT_SEARCH_THRESHOLD = 6;
+
+const MULTISELECT_CONFIG = {
+  client: {
+    label: 'Клиент',
+    filterAttr: 'data-filter-client',
+    ariaLabel: 'Фильтр по клиенту',
+    allLabel: 'Все клиенты',
+    multiPrefix: 'Клиенты',
+    emptyLabel: 'Нет доступных клиентов',
+  },
+  direction: {
+    label: 'Маршрут',
+    filterAttr: 'data-filter-direction',
+    ariaLabel: 'Фильтр по маршруту',
+    allLabel: 'Все маршруты',
+    multiPrefix: 'Маршруты',
+    emptyLabel: 'Нет доступных маршрутов',
+  },
+  table: {
+    label: 'Таблица',
+    filterAttr: 'data-filter-table',
+    ariaLabel: 'Фильтр по таблице',
+    allLabel: 'Все таблицы',
+    multiPrefix: 'Таблицы',
+    emptyLabel: 'Нет доступных таблиц',
+  },
+  interface: {
+    label: 'Тоннель',
+    filterAttr: 'data-filter-interface',
+    ariaLabel: 'Фильтр по тоннелю',
+    allLabel: 'Все туннели',
+    multiPrefix: 'Туннели',
+    emptyLabel: 'Нет доступных туннелей',
+  },
+};
+
+function multiSelectChevronIcon() {
+  return (
+    '<svg class="multi-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polyline points="6 9 12 15 18 9"/>' +
+    '</svg>'
+  );
+}
+
+function renderMultiSelectField(kind) {
+  const cfg = MULTISELECT_CONFIG[kind];
+  return `
+    <div class="traffic-log-select-field">
+      <span class="traffic-log-filter-label">${escapeHtml(cfg.label)}</span>
+      <div class="multi-select traffic-log-multi-select" data-multiselect="${kind}" ${cfg.filterAttr}>
+        <button
+          type="button"
+          class="multi-select-trigger traffic-log-multi-trigger"
+          data-multiselect-trigger="${kind}"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-label="${escapeHtml(cfg.ariaLabel)}"
+        >
+          <span class="multi-select-trigger-label" data-multiselect-label="${kind}">${escapeHtml(cfg.allLabel)}</span>
+          ${multiSelectChevronIcon()}
+        </button>
+        <div
+          class="multi-select-dropdown hidden"
+          data-multiselect-dropdown="${kind}"
+          role="listbox"
+          aria-multiselectable="true"
+        >
+          <div class="multi-select-header">
+            <span class="multi-select-count" data-multiselect-count="${kind}">${escapeHtml(cfg.allLabel)}</span>
+            <button
+              type="button"
+              class="multi-select-reset"
+              data-multiselect-reset="${kind}"
+              disabled
+            >Сбросить (все)</button>
+          </div>
+          <div class="multi-select-search hidden" data-multiselect-search-wrap="${kind}">
+            <input
+              type="text"
+              data-multiselect-search="${kind}"
+              placeholder="Поиск…"
+              autocomplete="off"
+              aria-label="${escapeHtml(`Поиск: ${cfg.label}`)}"
+            >
+          </div>
+          <div class="multi-select-list" data-multiselect-list="${kind}"></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function downloadIcon() {
   return (
     '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
@@ -232,10 +327,28 @@ export function mountTrafficLog(container, ctx = {}) {
   let periodKey = DEFAULT_PERIOD_KEY;
   let granularity = DEFAULT_GRANULARITY;
   let preferredShortGranularity = DEFAULT_GRANULARITY;
-  let clientId = '';
-  let directionId = '';
-  let tableId = '';
-  let interfaceId = '';
+  /** @type {string[]} */
+  let selectedClientIds = [];
+  /** @type {string[]} */
+  let selectedDirectionIds = [];
+  /** @type {string[]} */
+  let selectedTableIds = [];
+  /** @type {string[]} */
+  let selectedInterfaceIds = [];
+  /** @type {'client' | 'direction' | 'table' | 'interface' | null} */
+  let openDropdown = null;
+  const dropdownSearch = {
+    client: '',
+    direction: '',
+    table: '',
+    interface: '',
+  };
+  const lastRenderedListSig = {
+    client: '',
+    direction: '',
+    table: '',
+    interface: '',
+  };
   let siteQuery = '';
   let hideIpOnly = false;
   let sortBy = DEFAULT_SORT_BY;
@@ -323,37 +436,7 @@ export function mountTrafficLog(container, ctx = {}) {
         </div>
 
         <div class="traffic-log-filters-row traffic-log-filters-selects">
-          <label class="traffic-log-select-field">
-            <span class="traffic-log-filter-label">Клиент</span>
-            <select class="select-sm traffic-log-select" data-filter-client aria-label="Фильтр по клиенту">
-              <option value="">Все клиенты</option>
-            </select>
-          </label>
-
-          <label class="traffic-log-select-field">
-            <span class="traffic-log-filter-label">Маршрут</span>
-            <select class="select-sm traffic-log-select" data-filter-direction aria-label="Фильтр по маршруту">
-              <option value="">Все маршруты</option>
-              <option value="direct">По умолчанию (direct)</option>
-            </select>
-          </label>
-
-          <label class="traffic-log-select-field">
-            <span class="traffic-log-filter-label">Таблица</span>
-            <select class="select-sm traffic-log-select" data-filter-table aria-label="Фильтр по таблице">
-              <option value="">Все таблицы</option>
-              <option value="__none__">Без таблицы</option>
-            </select>
-          </label>
-
-          <label class="traffic-log-select-field">
-            <span class="traffic-log-filter-label">Тоннель</span>
-            <select class="select-sm traffic-log-select" data-filter-interface aria-label="Фильтр по тоннелю">
-              <option value="">Все туннели</option>
-              <option value="__direct__">direct</option>
-              <option value="__drop__">drop</option>
-            </select>
-          </label>
+          ${MULTISELECT_KINDS.map((kind) => renderMultiSelectField(kind)).join('')}
 
           <div class="traffic-log-filters-extras">
             <label class="traffic-log-checkbox">
@@ -405,18 +488,6 @@ export function mountTrafficLog(container, ctx = {}) {
   const siteInput = /** @type {HTMLInputElement} */ (
     container.querySelector('[data-filter-site]')
   );
-  const clientSelect = /** @type {HTMLSelectElement} */ (
-    container.querySelector('[data-filter-client]')
-  );
-  const directionSelect = /** @type {HTMLSelectElement} */ (
-    container.querySelector('[data-filter-direction]')
-  );
-  const tableSelect = /** @type {HTMLSelectElement} */ (
-    container.querySelector('[data-filter-table]')
-  );
-  const interfaceSelect = /** @type {HTMLSelectElement} */ (
-    container.querySelector('[data-filter-interface]')
-  );
   const hideIpCheckbox = /** @type {HTMLInputElement} */ (
     container.querySelector('[data-filter-hide-ip]')
   );
@@ -441,10 +512,10 @@ export function mountTrafficLog(container, ctx = {}) {
     return (
       periodKey !== DEFAULT_PERIOD_KEY ||
       granularity !== DEFAULT_GRANULARITY ||
-      clientId !== '' ||
-      directionId !== '' ||
-      tableId !== '' ||
-      interfaceId !== '' ||
+      selectedClientIds.length > 0 ||
+      selectedDirectionIds.length > 0 ||
+      selectedTableIds.length > 0 ||
+      selectedInterfaceIds.length > 0 ||
       siteQuery.trim() !== '' ||
       hideIpOnly
     );
@@ -466,21 +537,21 @@ export function mountTrafficLog(container, ctx = {}) {
       params.days = period.days;
     }
 
-    if (clientId) {
-      params.client_id = clientId;
+    if (selectedClientIds.length) {
+      params.client_id = [...selectedClientIds];
     }
     const cleanSite = siteQuery.trim();
     if (cleanSite) {
       params.site = cleanSite;
     }
-    if (directionId) {
-      params.direction_id = directionId;
+    if (selectedDirectionIds.length) {
+      params.direction_id = [...selectedDirectionIds];
     }
-    if (tableId) {
-      params.table_id = tableId;
+    if (selectedTableIds.length) {
+      params.table_id = [...selectedTableIds];
     }
-    if (interfaceId) {
-      params.interface_id = interfaceId;
+    if (selectedInterfaceIds.length) {
+      params.interface_id = [...selectedInterfaceIds];
     }
 
     if (!forExport) {
@@ -499,6 +570,280 @@ export function mountTrafficLog(container, ctx = {}) {
     refreshBtn.innerHTML = isBusy
       ? '<span class="spinner" aria-hidden="true"></span><span>Обновление…</span>'
       : `${icon('refresh')}<span>Обновить</span>`;
+  }
+
+  function getSelectedIds(kind) {
+    switch (kind) {
+      case 'client':
+        return selectedClientIds;
+      case 'direction':
+        return selectedDirectionIds;
+      case 'table':
+        return selectedTableIds;
+      case 'interface':
+        return selectedInterfaceIds;
+      default:
+        return [];
+    }
+  }
+
+  function setSelectedIds(kind, nextIds) {
+    /** @type {string[]} */
+    const deduped = [];
+    const seen = new Set();
+    for (const rawId of nextIds) {
+      const id = String(rawId ?? '');
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        deduped.push(id);
+      }
+    }
+    switch (kind) {
+      case 'client':
+        selectedClientIds = deduped;
+        break;
+      case 'direction':
+        selectedDirectionIds = deduped;
+        break;
+      case 'table':
+        selectedTableIds = deduped;
+        break;
+      case 'interface':
+        selectedInterfaceIds = deduped;
+        break;
+      default:
+        break;
+    }
+  }
+
+  /**
+   * Возвращает список опций `{ id, name, sub }` для указанного мультиселекта.
+   * @param {'client' | 'direction' | 'table' | 'interface'} kind
+   * @returns {Array<{ id: string, name: string, sub: string }>}
+   */
+  function getOptionsForKind(kind) {
+    /** @type {Array<{ id: string, name: string, sub: string }>} */
+    const list = [];
+    const seen = new Set();
+
+    const pushOption = (id, name, sub = '') => {
+      const normalizedId = String(id ?? '');
+      if (!normalizedId || seen.has(normalizedId)) {
+        return;
+      }
+      seen.add(normalizedId);
+      list.push({
+        id: normalizedId,
+        name: String(name || normalizedId),
+        sub: String(sub || ''),
+      });
+    };
+
+    if (kind === 'client') {
+      for (const c of clients) {
+        const id = String(c?.id ?? '');
+        if (!id) {
+          continue;
+        }
+        pushOption(id, String(c?.name || id), c?.ip ? String(c.ip) : '');
+      }
+      pushOption('__other__', 'Прочие', '');
+    } else if (kind === 'direction') {
+      pushOption('direct', 'По умолчанию (direct)', '');
+      for (const r of routes) {
+        const id = String(r?.id ?? '');
+        if (!id) {
+          continue;
+        }
+        pushOption(id, String(r?.name || id), '');
+      }
+    } else if (kind === 'table') {
+      pushOption('__none__', 'Без таблицы', '');
+      for (const t of tables) {
+        const id = String(t?.id ?? '');
+        if (!id) {
+          continue;
+        }
+        pushOption(id, String(t?.name || id), '');
+      }
+    } else if (kind === 'interface') {
+      pushOption('__direct__', 'direct', '');
+      pushOption('__drop__', 'drop', '');
+      for (const iface of interfaces) {
+        const id = String(iface?.id ?? '');
+        if (!id) {
+          continue;
+        }
+        pushOption(
+          id,
+          String(iface?.name || id),
+          iface?.linux_iface ? String(iface.linux_iface) : ''
+        );
+      }
+    }
+
+    for (const selectedId of getSelectedIds(kind)) {
+      if (selectedId && !seen.has(selectedId)) {
+        pushOption(selectedId, selectedId, '');
+      }
+    }
+
+    return list;
+  }
+
+  function formatTriggerDisplay(kind, options, selectedIds) {
+    const cfg = MULTISELECT_CONFIG[kind];
+    if (!selectedIds.length) {
+      return { label: cfg.allLabel, title: cfg.allLabel };
+    }
+    const byId = new Map(options.map((opt) => [opt.id, opt]));
+    if (selectedIds.length === 1) {
+      const id = selectedIds[0];
+      const opt = byId.get(id);
+      const name = opt ? opt.name : id;
+      const fullTitle =
+        opt && opt.sub && opt.sub !== opt.name ? `${name} (${opt.sub})` : name;
+      return { label: name, title: fullTitle };
+    }
+    const label = `${cfg.multiPrefix}: ${selectedIds.length}`;
+    const names = selectedIds.map((id) => byId.get(id)?.name || id);
+    return {
+      label,
+      title: `${label} — ${names.join(', ')}`,
+    };
+  }
+
+  function syncDropdownOpenState() {
+    for (const kind of MULTISELECT_KINDS) {
+      const wrapEl = rootEl.querySelector(`[data-multiselect="${kind}"]`);
+      const triggerEl = rootEl.querySelector(`[data-multiselect-trigger="${kind}"]`);
+      const dropdownEl = rootEl.querySelector(`[data-multiselect-dropdown="${kind}"]`);
+      const isOpen = openDropdown === kind;
+      if (wrapEl) {
+        wrapEl.classList.toggle('is-open', isOpen);
+      }
+      if (triggerEl) {
+        triggerEl.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      }
+      if (dropdownEl) {
+        dropdownEl.classList.toggle('hidden', !isOpen);
+      }
+    }
+  }
+
+  function syncMultiSelectTrigger(kind, options = getOptionsForKind(kind)) {
+    const cfg = MULTISELECT_CONFIG[kind];
+    const selectedIds = getSelectedIds(kind);
+    const hasFilter = selectedIds.length > 0;
+    const { label, title } = formatTriggerDisplay(kind, options, selectedIds);
+
+    const triggerEl = rootEl.querySelector(`[data-multiselect-trigger="${kind}"]`);
+    const labelEl = rootEl.querySelector(`[data-multiselect-label="${kind}"]`);
+    const countEl = rootEl.querySelector(`[data-multiselect-count="${kind}"]`);
+    const resetEl = /** @type {HTMLButtonElement | null} */ (
+      rootEl.querySelector(`[data-multiselect-reset="${kind}"]`)
+    );
+
+    if (labelEl) {
+      labelEl.textContent = label;
+    }
+    if (triggerEl) {
+      triggerEl.classList.toggle('is-filtered', hasFilter);
+      triggerEl.setAttribute('title', title);
+    }
+    if (countEl) {
+      countEl.textContent = hasFilter
+        ? `Выбрано: ${selectedIds.length}`
+        : cfg.allLabel;
+    }
+    if (resetEl) {
+      resetEl.disabled = !hasFilter;
+    }
+  }
+
+  function renderMultiSelectList(kind, options = getOptionsForKind(kind)) {
+    const listEl = /** @type {HTMLElement | null} */ (
+      rootEl.querySelector(`[data-multiselect-list="${kind}"]`)
+    );
+    if (!listEl) {
+      return;
+    }
+
+    const cfg = MULTISELECT_CONFIG[kind];
+    const selectedIds = getSelectedIds(kind);
+    const selectedSet = new Set(selectedIds);
+    const rawSearch = dropdownSearch[kind] || '';
+    const searchQuery = rawSearch.trim().toLowerCase();
+
+    const searchWrapEl = rootEl.querySelector(
+      `[data-multiselect-search-wrap="${kind}"]`
+    );
+    if (searchWrapEl) {
+      const showSearch =
+        options.length > MULTISELECT_SEARCH_THRESHOLD || searchQuery.length > 0;
+      searchWrapEl.classList.toggle('hidden', !showSearch);
+    }
+
+    const filtered = searchQuery
+      ? options.filter((opt) => {
+          const haystack = `${opt.name} ${opt.sub} ${opt.id}`.toLowerCase();
+          return haystack.includes(searchQuery);
+        })
+      : options;
+
+    const signature =
+      filtered.map((opt) => `${opt.id}|${opt.name}|${opt.sub}`).join('\n') ||
+      `__empty__:${searchQuery}`;
+
+    if (lastRenderedListSig[kind] === signature) {
+      listEl.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+        if (input instanceof HTMLInputElement) {
+          input.checked = selectedSet.has(input.value);
+        }
+      });
+      return;
+    }
+
+    let html = '';
+    if (!filtered.length) {
+      html = `<div class="multi-select-empty">${
+        searchQuery ? 'Ничего не найдено' : escapeHtml(cfg.emptyLabel)
+      }</div>`;
+    } else {
+      html = filtered
+        .map((opt) => {
+          const checked = selectedSet.has(opt.id) ? ' checked' : '';
+          const showSub = Boolean(opt.sub) && opt.sub !== opt.name;
+          const optionTitle = showSub ? `${opt.name} (${opt.sub})` : opt.name;
+          const subHtml = showSub
+            ? `<span class="multi-select-option-sub">${escapeHtml(opt.sub)}</span>`
+            : '';
+          return `
+            <label class="multi-select-option" title="${escapeHtml(optionTitle)}">
+              <span class="multi-select-option-main">
+                <input type="checkbox" data-multiselect-checkbox="${kind}" value="${escapeHtml(opt.id)}"${checked}>
+                <span class="multi-select-option-name">${escapeHtml(opt.name)}</span>
+              </span>
+              ${subHtml}
+            </label>
+          `;
+        })
+        .join('');
+    }
+
+    const prevScrollTop = listEl.scrollTop;
+    listEl.innerHTML = html;
+    listEl.scrollTop = prevScrollTop;
+    lastRenderedListSig[kind] = signature;
+  }
+
+  function syncMultiSelects() {
+    for (const kind of MULTISELECT_KINDS) {
+      const options = getOptionsForKind(kind);
+      syncMultiSelectTrigger(kind, options);
+      renderMultiSelectList(kind, options);
+    }
+    syncDropdownOpenState();
   }
 
   function syncFilterControls() {
@@ -532,98 +877,10 @@ export function mountTrafficLog(container, ctx = {}) {
     if (siteInput.value !== siteQuery) {
       siteInput.value = siteQuery;
     }
-    clientSelect.value = clientId;
-    directionSelect.value = directionId;
-    tableSelect.value = tableId;
-    interfaceSelect.value = interfaceId;
+    syncMultiSelects();
     hideIpCheckbox.checked = hideIpOnly;
 
     resetFiltersBtn.classList.toggle('hidden', !hasNonDefaultFilters());
-  }
-
-  function populateReferenceSelects() {
-    const clientOptions = [
-      '<option value="">Все клиенты</option>',
-      ...clients.map((c) => {
-        const id = String(c?.id ?? '');
-        const name = String(c?.name || id);
-        const ip = c?.ip ? ` (${c.ip})` : '';
-        return `<option value="${escapeHtml(id)}">${escapeHtml(`${name}${ip}`)}</option>`;
-      }),
-    ];
-    if (clientId && !clients.some((c) => String(c?.id) === clientId)) {
-      clientOptions.push(
-        `<option value="${escapeHtml(clientId)}">${escapeHtml(clientId)}</option>`
-      );
-    }
-    clientSelect.innerHTML = clientOptions.join('');
-    clientSelect.value = clientId;
-
-    const routeOptions = [
-      '<option value="">Все маршруты</option>',
-      '<option value="direct">По умолчанию (direct)</option>',
-      ...routes.map((r) => {
-        const id = String(r?.id ?? '');
-        const name = String(r?.name || id);
-        return `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`;
-      }),
-    ];
-    if (
-      directionId &&
-      directionId !== 'direct' &&
-      !routes.some((r) => String(r?.id) === directionId)
-    ) {
-      routeOptions.push(
-        `<option value="${escapeHtml(directionId)}">${escapeHtml(directionId)}</option>`
-      );
-    }
-    directionSelect.innerHTML = routeOptions.join('');
-    directionSelect.value = directionId;
-
-    const tableOptions = [
-      '<option value="">Все таблицы</option>',
-      '<option value="__none__">Без таблицы</option>',
-      ...tables.map((t) => {
-        const id = String(t?.id ?? '');
-        const name = String(t?.name || id);
-        return `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`;
-      }),
-    ];
-    if (
-      tableId &&
-      tableId !== '__none__' &&
-      !tables.some((t) => String(t?.id) === tableId)
-    ) {
-      tableOptions.push(
-        `<option value="${escapeHtml(tableId)}">${escapeHtml(tableId)}</option>`
-      );
-    }
-    tableSelect.innerHTML = tableOptions.join('');
-    tableSelect.value = tableId;
-
-    const interfaceOptions = [
-      '<option value="">Все туннели</option>',
-      '<option value="__direct__">direct</option>',
-      '<option value="__drop__">drop</option>',
-      ...interfaces.map((iface) => {
-        const id = String(iface?.id ?? '');
-        const name = String(iface?.name || id);
-        const suffix = iface?.linux_iface ? ` (${iface.linux_iface})` : '';
-        return `<option value="${escapeHtml(id)}">${escapeHtml(`${name}${suffix}`)}</option>`;
-      }),
-    ];
-    if (
-      interfaceId &&
-      interfaceId !== '__direct__' &&
-      interfaceId !== '__drop__' &&
-      !interfaces.some((iface) => String(iface?.id) === interfaceId)
-    ) {
-      interfaceOptions.push(
-        `<option value="${escapeHtml(interfaceId)}">${escapeHtml(interfaceId)}</option>`
-      );
-    }
-    interfaceSelect.innerHTML = interfaceOptions.join('');
-    interfaceSelect.value = interfaceId;
   }
 
   function renderBanners() {
@@ -918,7 +1175,7 @@ export function mountTrafficLog(container, ctx = {}) {
       if (Array.isArray(interfacesRes?.interfaces)) {
         interfaces = interfacesRes.interfaces;
       }
-      populateReferenceSelects();
+      syncMultiSelects();
     }
   }
 
@@ -1039,12 +1296,41 @@ export function mountTrafficLog(container, ctx = {}) {
     periodKey = DEFAULT_PERIOD_KEY;
     granularity = DEFAULT_GRANULARITY;
     preferredShortGranularity = DEFAULT_GRANULARITY;
-    clientId = '';
-    directionId = '';
-    tableId = '';
-    interfaceId = '';
+    selectedClientIds = [];
+    selectedDirectionIds = [];
+    selectedTableIds = [];
+    selectedInterfaceIds = [];
+    openDropdown = null;
+    for (const kind of MULTISELECT_KINDS) {
+      dropdownSearch[kind] = '';
+      const searchInput = /** @type {HTMLInputElement | null} */ (
+        rootEl.querySelector(`[data-multiselect-search="${kind}"]`)
+      );
+      if (searchInput) {
+        searchInput.value = '';
+      }
+    }
     siteQuery = '';
     hideIpOnly = false;
+    offset = 0;
+    syncFilterControls();
+    loadLog({ silent: false });
+  }
+
+  function handleMultiSelectReset(kind) {
+    const current = getSelectedIds(kind);
+    const hadSearch = Boolean(dropdownSearch[kind]);
+    if (!current.length && !hadSearch) {
+      return;
+    }
+    setSelectedIds(kind, []);
+    dropdownSearch[kind] = '';
+    const searchInput = /** @type {HTMLInputElement | null} */ (
+      rootEl.querySelector(`[data-multiselect-search="${kind}"]`)
+    );
+    if (searchInput) {
+      searchInput.value = '';
+    }
     offset = 0;
     syncFilterControls();
     loadLog({ silent: false });
@@ -1103,6 +1389,47 @@ export function mountTrafficLog(container, ctx = {}) {
 
   const onRootClick = (event) => {
     if (unmounted || !(event.target instanceof Element)) {
+      return;
+    }
+
+    const triggerBtn = event.target.closest('[data-multiselect-trigger]');
+    if (triggerBtn && rootEl.contains(triggerBtn)) {
+      const kind = triggerBtn.getAttribute('data-multiselect-trigger');
+      if (kind && MULTISELECT_KINDS.includes(kind)) {
+        openDropdown =
+          openDropdown === kind
+            ? null
+            : /** @type {'client' | 'direction' | 'table' | 'interface'} */ (kind);
+        syncMultiSelects();
+        if (openDropdown) {
+          const searchWrapEl = rootEl.querySelector(
+            `[data-multiselect-search-wrap="${openDropdown}"]`
+          );
+          const searchInput = /** @type {HTMLInputElement | null} */ (
+            rootEl.querySelector(`[data-multiselect-search="${openDropdown}"]`)
+          );
+          if (
+            searchWrapEl &&
+            !searchWrapEl.classList.contains('hidden') &&
+            searchInput
+          ) {
+            try {
+              searchInput.focus({ preventScroll: true });
+            } catch (_err) {
+              searchInput.focus();
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    const multiResetBtn = event.target.closest('[data-multiselect-reset]');
+    if (multiResetBtn && rootEl.contains(multiResetBtn)) {
+      const kind = multiResetBtn.getAttribute('data-multiselect-reset');
+      if (kind && MULTISELECT_KINDS.includes(kind)) {
+        handleMultiSelectReset(kind);
+      }
       return;
     }
 
@@ -1201,37 +1528,97 @@ export function mountTrafficLog(container, ctx = {}) {
     }
   };
 
-  const onSelectOrCheckboxChange = (event) => {
+  const onMultiSelectSearchInput = (event) => {
     if (unmounted) {
       return;
     }
     const target = event.target;
-    if (target === clientSelect) {
-      clientId = clientSelect.value;
-    } else if (target === directionSelect) {
-      directionId = directionSelect.value;
-    } else if (target === tableSelect) {
-      tableId = tableSelect.value;
-    } else if (target === interfaceSelect) {
-      interfaceId = interfaceSelect.value;
-    } else if (target === hideIpCheckbox) {
-      hideIpOnly = hideIpCheckbox.checked;
-    } else {
+    if (!(target instanceof HTMLInputElement)) {
       return;
     }
+    const kind = target.getAttribute('data-multiselect-search');
+    if (!kind || !MULTISELECT_KINDS.includes(kind) || !rootEl.contains(target)) {
+      return;
+    }
+    dropdownSearch[kind] = target.value || '';
+    renderMultiSelectList(kind);
+  };
+
+  const onRootChange = (event) => {
+    if (unmounted) {
+      return;
+    }
+    const target = event.target;
+    if (target === hideIpCheckbox) {
+      hideIpOnly = hideIpCheckbox.checked;
+      offset = 0;
+      syncFilterControls();
+      loadLog({ silent: false });
+      return;
+    }
+    if (!(target instanceof HTMLInputElement)) {
+      return;
+    }
+    const kind = target.getAttribute('data-multiselect-checkbox');
+    if (!kind || !MULTISELECT_KINDS.includes(kind) || !rootEl.contains(target)) {
+      return;
+    }
+    const itemId = target.value;
+    if (!itemId) {
+      return;
+    }
+    const currentList = getSelectedIds(kind);
+    const nextList = target.checked
+      ? currentList.includes(itemId)
+        ? currentList
+        : [...currentList, itemId]
+      : currentList.filter((id) => id !== itemId);
+    setSelectedIds(kind, nextList);
     offset = 0;
     syncFilterControls();
     loadLog({ silent: false });
   };
 
+  const onDocumentClick = (event) => {
+    if (unmounted || !openDropdown) {
+      return;
+    }
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    for (const node of path) {
+      if (
+        node instanceof Element &&
+        node.hasAttribute('data-multiselect') &&
+        rootEl.contains(node)
+      ) {
+        return;
+      }
+    }
+    const target = event.target;
+    if (target instanceof Element) {
+      const insideMultiSelect = target.closest('[data-multiselect]');
+      if (insideMultiSelect && rootEl.contains(insideMultiSelect)) {
+        return;
+      }
+    }
+    openDropdown = null;
+    syncDropdownOpenState();
+  };
+
+  const onDocumentKeyDown = (event) => {
+    if (unmounted || event.key !== 'Escape' || !openDropdown) {
+      return;
+    }
+    openDropdown = null;
+    syncDropdownOpenState();
+  };
+
   rootEl.addEventListener('click', onRootClick);
+  rootEl.addEventListener('change', onRootChange);
+  rootEl.addEventListener('input', onMultiSelectSearchInput);
   siteInput.addEventListener('input', onSiteInput);
   siteInput.addEventListener('keydown', onSiteKeyDown);
-  clientSelect.addEventListener('change', onSelectOrCheckboxChange);
-  directionSelect.addEventListener('change', onSelectOrCheckboxChange);
-  tableSelect.addEventListener('change', onSelectOrCheckboxChange);
-  interfaceSelect.addEventListener('change', onSelectOrCheckboxChange);
-  hideIpCheckbox.addEventListener('change', onSelectOrCheckboxChange);
+  document.addEventListener('click', onDocumentClick);
+  document.addEventListener('keydown', onDocumentKeyDown);
 
   syncFilterControls();
   renderSummary();
@@ -1260,13 +1647,12 @@ export function mountTrafficLog(container, ctx = {}) {
       metaRequestSeq += 1;
       clearSearchTimer();
       rootEl.removeEventListener('click', onRootClick);
+      rootEl.removeEventListener('change', onRootChange);
+      rootEl.removeEventListener('input', onMultiSelectSearchInput);
       siteInput.removeEventListener('input', onSiteInput);
       siteInput.removeEventListener('keydown', onSiteKeyDown);
-      clientSelect.removeEventListener('change', onSelectOrCheckboxChange);
-      directionSelect.removeEventListener('change', onSelectOrCheckboxChange);
-      tableSelect.removeEventListener('change', onSelectOrCheckboxChange);
-      interfaceSelect.removeEventListener('change', onSelectOrCheckboxChange);
-      hideIpCheckbox.removeEventListener('change', onSelectOrCheckboxChange);
+      document.removeEventListener('click', onDocumentClick);
+      document.removeEventListener('keydown', onDocumentKeyDown);
     },
   };
 }

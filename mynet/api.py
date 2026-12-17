@@ -2168,8 +2168,8 @@ class MyNetAPIService:
         client_ids = self._parse_str_list_query(query, "client_id", "client_ids")
         site_query = self._parse_optional_str_query(query, "site")
         direction_ids = self._parse_str_list_query(query, "direction_id", "direction_ids")
-        table_id = self._parse_optional_str_query(query, "table_id")
-        interface_id = self._parse_optional_str_query(query, "interface_id")
+        table_ids = self._parse_str_list_query(query, "table_id", "table_ids")
+        interface_ids = self._parse_str_list_query(query, "interface_id", "interface_ids")
         hide_ip_only = self._parse_bool_query(query, "hide_ip_only", default=False)
 
         sort_by_raw = self._parse_optional_str_query(query, "sort_by") or "date"
@@ -2205,8 +2205,8 @@ class MyNetAPIService:
             "client_ids": client_ids or None,
             "site_query": site_query,
             "direction_ids": direction_ids or None,
-            "table_id": table_id,
-            "interface_id": interface_id,
+            "table_ids": table_ids or None,
+            "interface_ids": interface_ids or None,
             "hide_ip_only": hide_ip_only,
             "sort_by": sort_by,
             "sort_dir": sort_dir,

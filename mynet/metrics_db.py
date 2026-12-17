@@ -2299,7 +2299,9 @@ class MetricsDB:
         site_query: str | None = None,
         direction_ids: Sequence[str] | None = None,
         table_id: str | None = None,
+        table_ids: Sequence[str] | None = None,
         interface_id: str | None = None,
+        interface_ids: Sequence[str] | None = None,
         hide_ip_only: bool = False,
         sort_by: str = "date",
         sort_dir: str = "desc",
@@ -2369,21 +2371,17 @@ class MetricsDB:
                 clauses.append("site LIKE ? ESCAPE '\\'")
                 params.append(f"%{escaped_site}%")
 
-        if isinstance(table_id, str):
-            cleaned_table = table_id.strip()
-            if cleaned_table == "__none__":
-                clauses.append("table_id = ''")
-            elif cleaned_table:
-                clauses.append("table_id = ?")
-                params.append(cleaned_table)
+        raw_tables = _normalize_id_filter(table_id, table_ids)
+        resolved_tables = list(
+            dict.fromkeys("" if item == "__none__" else item for item in raw_tables)
+        )
+        _append_id_filter_clause(clauses, params, "table_id", resolved_tables)
 
-        if isinstance(interface_id, str):
-            cleaned_iface = interface_id.strip()
-            if cleaned_iface == "__direct__":
-                clauses.append("interface_id = ''")
-            elif cleaned_iface:
-                clauses.append("interface_id = ?")
-                params.append(cleaned_iface)
+        raw_interfaces = _normalize_id_filter(interface_id, interface_ids)
+        resolved_interfaces = list(
+            dict.fromkeys("" if item == "__direct__" else item for item in raw_interfaces)
+        )
+        _append_id_filter_clause(clauses, params, "interface_id", resolved_interfaces)
 
         if hide_ip_only:
             clauses.append("is_ip = 0")

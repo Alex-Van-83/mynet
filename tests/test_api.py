@@ -3861,6 +3861,269 @@ class TestMyNetAPI(unittest.TestCase):
         # Other MetricsDB tables remain untouched
         self.assertEqual(len(self.metrics_db.get_incidents()), 1)
 
+    def test_traffic_log_multi_select_filters_and_csv_export(self) -> None:
+        _, cookie = self._login()
+
+        tbl_eu = self.store.create_table(
+            name="EU Pool",
+            interface_ids=[self.iface_online["id"]],
+        )
+        tbl_us = self.store.create_table(
+            name="US Pool",
+            interface_ids=[self.iface_disabled["id"]],
+        )
+        ipset_demo = self.store.create_ipset(
+            name="Demo IPs",
+            manual_entries=["203.0.113.20/32"],
+        )
+        route_eu, _ = self.store.create_route(
+            name="Route EU",
+            priority=10,
+            action="table",
+            table_id=tbl_eu["id"],
+            client_ids=[],
+            ipset_ids=[ipset_demo["id"]],
+        )
+        route_us, _ = self.store.create_route(
+            name="Route US",
+            priority=20,
+            action="table",
+            table_id=tbl_us["id"],
+            client_ids=[],
+            ipset_ids=[ipset_demo["id"]],
+        )
+        route_drop, _ = self.store.create_route(
+            name="Route Drop",
+            priority=30,
+            action="drop",
+            client_ids=[],
+            ipset_ids=[ipset_demo["id"]],
+        )
+
+        base_hour = utc_hour_ts(self.now_ts) - 3600
+        self.metrics_db.record_site_usage_batch(
+            [
+                {
+                    "ts": base_hour + 60,
+                    "client_id": "cli_alice",
+                    "site": "eu.example",
+                    "is_ip": False,
+                    "direction_id": route_eu["id"],
+                    "table_id": tbl_eu["id"],
+                    "interface_id": self.iface_online["id"],
+                    "hits": 10,
+                    "rx_bytes": 100_000,
+                    "tx_bytes": 10_000,
+                },
+                {
+                    "ts": base_hour + 120,
+                    "client_id": "cli_removed",
+                    "site": "us.example",
+                    "is_ip": False,
+                    "direction_id": route_us["id"],
+                    "table_id": tbl_us["id"],
+                    "interface_id": self.iface_disabled["id"],
+                    "hits": 8,
+                    "rx_bytes": 80_000,
+                    "tx_bytes": 8_000,
+                },
+                {
+                    "ts": base_hour + 180,
+                    "client_id": CLIENT_OTHER_ID,
+                    "site": "direct.example",
+                    "is_ip": False,
+                    "direction_id": "direct",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 6,
+                    "rx_bytes": 60_000,
+                    "tx_bytes": 6_000,
+                },
+                {
+                    "ts": base_hour + 240,
+                    "client_id": "cli_alice",
+                    "site": "ads.example",
+                    "is_ip": False,
+                    "direction_id": route_drop["id"],
+                    "table_id": "",
+                    "interface_id": TRAFFIC_LOG_DROP_INTERFACE_ID,
+                    "hits": 20,
+                    "rx_bytes": 0,
+                    "tx_bytes": 4_000,
+                },
+                {
+                    "ts": base_hour + 300,
+                    "client_id": "cli_removed",
+                    "site": "local.example",
+                    "is_ip": False,
+                    "direction_id": "local",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 2,
+                    "rx_bytes": 2_000,
+                    "tx_bytes": 1_000,
+                },
+            ]
+        )
+
+        # 1. Backward compatibility with single table_id and interface_id
+        r_single_tbl = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&table_id={tbl_eu['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_single_tbl.status, 200)
+        self.assertEqual([i["site"] for i in r_single_tbl.json()["items"]], ["eu.example"])
+
+        r_single_tbl_none = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&table_id=__none__",
+            cookie=cookie,
+        )
+        self.assertEqual(r_single_tbl_none.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_single_tbl_none.json()["items"]},
+            {"direct.example", "ads.example", "local.example"},
+        )
+
+        r_single_iface = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&interface_id={self.iface_online['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_single_iface.status, 200)
+        self.assertEqual([i["site"] for i in r_single_iface.json()["items"]], ["eu.example"])
+
+        r_single_iface_drop = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&interface_id=__drop__",
+            cookie=cookie,
+        )
+        self.assertEqual(r_single_iface_drop.status, 200)
+        self.assertEqual([i["site"] for i in r_single_iface_drop.json()["items"]], ["ads.example"])
+
+        # 2. Repeated query parameters for all 4 filters
+        r_rep_tables = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&table_id=__none__&table_id={tbl_eu['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_rep_tables.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_rep_tables.json()["items"]},
+            {"eu.example", "direct.example", "ads.example", "local.example"},
+        )
+
+        r_rep_ifaces = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&interface_id=__direct__&interface_id=__drop__",
+            cookie=cookie,
+        )
+        self.assertEqual(r_rep_ifaces.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_rep_ifaces.json()["items"]},
+            {"direct.example", "ads.example", "local.example"},
+        )
+
+        r_rep_clients = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&client_id=cli_alice&client_id={CLIENT_OTHER_ID}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_rep_clients.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_rep_clients.json()["items"]},
+            {"eu.example", "direct.example", "ads.example"},
+        )
+
+        r_rep_dirs = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&direction_id=direct&direction_id={route_eu['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_rep_dirs.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_rep_dirs.json()["items"]},
+            {"eu.example", "direct.example"},
+        )
+
+        # 3. Comma-separated plural params (table_ids, interface_ids, client_ids, direction_ids)
+        r_csv_params = self._request(
+            "GET",
+            (
+                f"/api/traffic-log?hours=24"
+                f"&table_ids=__none__,{tbl_eu['id']}"
+                f"&interface_ids=__direct__,{self.iface_online['id']}"
+            ),
+            cookie=cookie,
+        )
+        self.assertEqual(r_csv_params.status, 200)
+        b_csv_params = r_csv_params.json()
+        self.assertEqual(b_csv_params["total_count"], 3)
+        self.assertEqual(
+            {i["site"] for i in b_csv_params["items"]},
+            {"eu.example", "direct.example", "local.example"},
+        )
+
+        r_csv_clients_dirs = self._request(
+            "GET",
+            (
+                f"/api/traffic-log?hours=24"
+                f"&client_ids=cli_alice,cli_removed"
+                f"&direction_ids={route_us['id']},local"
+            ),
+            cookie=cookie,
+        )
+        self.assertEqual(r_csv_clients_dirs.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_csv_clients_dirs.json()["items"]},
+            {"us.example", "local.example"},
+        )
+
+        # Combining singular + plural forms merges both lists
+        r_mixed = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&table_id={tbl_eu['id']}&table_ids={tbl_us['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_mixed.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_mixed.json()["items"]},
+            {"eu.example", "us.example"},
+        )
+
+        # 4. GET /api/traffic-log/export.csv with multiple table_id and interface_id
+        csv_rep = self._request(
+            "GET",
+            (
+                f"/api/traffic-log/export.csv?hours=24"
+                f"&table_id=__none__&table_id={tbl_eu['id']}"
+                f"&interface_id=__drop__&interface_id={self.iface_online['id']}"
+                f"&sort_by=site&sort_dir=asc"
+            ),
+            cookie=cookie,
+        )
+        self.assertEqual(csv_rep.status, 200)
+        self.assertTrue(csv_rep.body.startswith(b"\xef\xbb\xbf"))
+        rows_rep = list(csv.reader(io.StringIO(csv_rep.body.decode("utf-8-sig"))))
+        self.assertEqual(len(rows_rep), 3)  # header + 2 filtered rows
+        self.assertEqual([row[2] for row in rows_rep[1:]], ["ads.example", "eu.example"])
+
+        csv_plural = self._request(
+            "GET",
+            (
+                f"/api/traffic-log/export.csv?hours=24"
+                f"&table_ids={tbl_eu['id']},{tbl_us['id']}"
+                f"&interface_ids={self.iface_online['id']},{self.iface_disabled['id']}"
+                f"&sort_by=site&sort_dir=asc"
+            ),
+            cookie=cookie,
+        )
+        self.assertEqual(csv_plural.status, 200)
+        rows_plural = list(csv.reader(io.StringIO(csv_plural.body.decode("utf-8-sig"))))
+        self.assertEqual(len(rows_plural), 3)  # header + 2 filtered rows
+        self.assertEqual([row[2] for row in rows_plural[1:]], ["eu.example", "us.example"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2865,6 +2865,7 @@ table.data-table.active-clients-table tbody tr:hover,
   flex-direction: column;
   gap: 12px;
   box-shadow: var(--shadow-sm);
+  overflow: visible;
 }
 
 .traffic-log-filters-row {
@@ -2936,6 +2937,37 @@ table.data-table.active-clients-table tbody tr:hover,
   background: var(--bg-input);
   border-color: var(--border-strong);
   border-radius: var(--radius-md);
+}
+
+.traffic-log-multi-select {
+  width: 100%;
+}
+
+.traffic-log-multi-trigger {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: 34px;
+  background: var(--bg-input);
+  border-color: var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.traffic-log-multi-trigger.is-filtered {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.traffic-log-multi-trigger.is-filtered:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.2);
+}
+
+.traffic-log-multi-select .multi-select-dropdown {
+  min-width: max(100%, 240px);
+  max-width: min(320px, calc(100vw - 32px));
+  z-index: 60;
 }
 
 .traffic-log-filters-extras {
@@ -3345,6 +3377,14 @@ table.data-table.traffic-log-table tbody tr:hover {
   .traffic-log-select-field {
     max-width: none;
     flex: 1 1 100%;
+  }
+
+  .traffic-log-multi-select .multi-select-dropdown {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    left: 0;
+    right: 0;
   }
 
   .traffic-log-filters-extras {

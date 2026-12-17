@@ -2851,6 +2851,334 @@ class SiteUsageMetricsDBTests(unittest.TestCase):
             self.assertNotIn("1.1.1.1", {x["site"] for x in r_no_ip["items"]})
             self.assertTrue(all(x["is_ip"] is False for x in r_no_ip["items"]))
 
+    def test_query_site_usage_multiple_table_and_interface_filters(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            t0 = now - 3600
+
+            db.record_site_usage_batch(
+                [
+                    {
+                        "ts": t0,
+                        "client_id": "cli_1",
+                        "site": "alpha.example.com",
+                        "is_ip": 0,
+                        "direction_id": "dir_a",
+                        "table_id": "tbl_a",
+                        "interface_id": "if_a",
+                        "hits": 10,
+                        "rx_bytes": 1000,
+                        "tx_bytes": 200,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_1",
+                        "site": "beta.example.com",
+                        "is_ip": 0,
+                        "direction_id": "dir_b",
+                        "table_id": "tbl_b",
+                        "interface_id": "if_b",
+                        "hits": 20,
+                        "rx_bytes": 2000,
+                        "tx_bytes": 400,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_2",
+                        "site": "gamma.example.com",
+                        "is_ip": 0,
+                        "direction_id": "dir_c",
+                        "table_id": "tbl_c",
+                        "interface_id": "if_c",
+                        "hits": 30,
+                        "rx_bytes": 3000,
+                        "tx_bytes": 600,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_2",
+                        "site": "direct.example.com",
+                        "is_ip": 0,
+                        "direction_id": "dir_direct",
+                        "table_id": "",
+                        "interface_id": "",
+                        "hits": 4,
+                        "rx_bytes": 400,
+                        "tx_bytes": 100,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_1",
+                        "site": "198.51.100.10",
+                        "is_ip": 1,
+                        "direction_id": "dir_direct",
+                        "table_id": "",
+                        "interface_id": "",
+                        "hits": 5,
+                        "rx_bytes": 500,
+                        "tx_bytes": 50,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_2",
+                        "site": "blocked.example.com",
+                        "is_ip": 0,
+                        "direction_id": "dir_drop",
+                        "table_id": "",
+                        "interface_id": "__drop__",
+                        "hits": 7,
+                        "rx_bytes": 0,
+                        "tx_bytes": 0,
+                    },
+                ]
+            )
+
+            # Multiple table_ids
+            r_tbl_multi = db.query_site_usage(
+                hours=24,
+                table_ids=["tbl_a", "tbl_b"],
+                now_ts=now,
+            )
+            self.assertEqual(r_tbl_multi["total_count"], 2)
+            self.assertEqual(
+                {x["site"] for x in r_tbl_multi["items"]},
+                {"alpha.example.com", "beta.example.com"},
+            )
+            self.assertEqual(
+                r_tbl_multi["summary"],
+                {
+                    "total_hits": 30,
+                    "rx_bytes": 3000,
+                    "tx_bytes": 600,
+                    "total_bytes": 3600,
+                    "unique_sites": 2,
+                },
+            )
+
+            # table_ids with "__none__" + named table
+            r_tbl_none_and_a = db.query_site_usage(
+                hours=24,
+                table_ids=["__none__", "tbl_a"],
+                now_ts=now,
+            )
+            self.assertEqual(r_tbl_none_and_a["total_count"], 4)
+            self.assertEqual(
+                {x["site"] for x in r_tbl_none_and_a["items"]},
+                {
+                    "alpha.example.com",
+                    "direct.example.com",
+                    "198.51.100.10",
+                    "blocked.example.com",
+                },
+            )
+            self.assertEqual(
+                r_tbl_none_and_a["summary"],
+                {
+                    "total_hits": 26,
+                    "rx_bytes": 1900,
+                    "tx_bytes": 350,
+                    "total_bytes": 2250,
+                    "unique_sites": 4,
+                },
+            )
+
+            # Multiple interface_ids
+            r_if_multi = db.query_site_usage(
+                hours=24,
+                interface_ids=["if_a", "if_b"],
+                now_ts=now,
+            )
+            self.assertEqual(r_if_multi["total_count"], 2)
+            self.assertEqual(
+                {x["site"] for x in r_if_multi["items"]},
+                {"alpha.example.com", "beta.example.com"},
+            )
+            self.assertEqual(
+                r_if_multi["summary"],
+                {
+                    "total_hits": 30,
+                    "rx_bytes": 3000,
+                    "tx_bytes": 600,
+                    "total_bytes": 3600,
+                    "unique_sites": 2,
+                },
+            )
+
+            # interface_ids combining "__direct__" and "__drop__"
+            r_if_direct_drop = db.query_site_usage(
+                hours=24,
+                interface_ids=["__direct__", "__drop__"],
+                now_ts=now,
+            )
+            self.assertEqual(r_if_direct_drop["total_count"], 3)
+            self.assertEqual(
+                {x["site"] for x in r_if_direct_drop["items"]},
+                {"direct.example.com", "198.51.100.10", "blocked.example.com"},
+            )
+            self.assertEqual(
+                r_if_direct_drop["summary"],
+                {
+                    "total_hits": 16,
+                    "rx_bytes": 900,
+                    "tx_bytes": 150,
+                    "total_bytes": 1050,
+                    "unique_sites": 3,
+                },
+            )
+
+            # interface_ids combining "__direct__" and named tunnel
+            r_if_direct_a = db.query_site_usage(
+                hours=24,
+                interface_ids=["__direct__", "if_a"],
+                now_ts=now,
+            )
+            self.assertEqual(r_if_direct_a["total_count"], 3)
+            self.assertEqual(
+                {x["site"] for x in r_if_direct_a["items"]},
+                {"alpha.example.com", "direct.example.com", "198.51.100.10"},
+            )
+            self.assertEqual(
+                r_if_direct_a["summary"],
+                {
+                    "total_hits": 19,
+                    "rx_bytes": 1900,
+                    "tx_bytes": 350,
+                    "total_bytes": 2250,
+                    "unique_sites": 3,
+                },
+            )
+
+            # All 4 multi-filters together (without and with hide_ip_only)
+            r_all_four = db.query_site_usage(
+                hours=24,
+                client_ids=["cli_1", "cli_2"],
+                direction_ids=["dir_a", "dir_direct", "dir_drop"],
+                table_ids=["__none__", "tbl_a"],
+                interface_ids=["__direct__", "if_a"],
+                hide_ip_only=False,
+                now_ts=now,
+            )
+            self.assertEqual(r_all_four["total_count"], 3)
+            self.assertEqual(
+                {x["site"] for x in r_all_four["items"]},
+                {"alpha.example.com", "direct.example.com", "198.51.100.10"},
+            )
+
+            r_all_four_no_ip = db.query_site_usage(
+                hours=24,
+                client_ids=["cli_1", "cli_2"],
+                direction_ids=["dir_a", "dir_direct", "dir_drop"],
+                table_ids=["__none__", "tbl_a"],
+                interface_ids=["__direct__", "if_a"],
+                hide_ip_only=True,
+                now_ts=now,
+            )
+            self.assertEqual(r_all_four_no_ip["total_count"], 2)
+            self.assertEqual(
+                {x["site"] for x in r_all_four_no_ip["items"]},
+                {"alpha.example.com", "direct.example.com"},
+            )
+            self.assertEqual(
+                r_all_four_no_ip["summary"],
+                {
+                    "total_hits": 14,
+                    "rx_bytes": 1400,
+                    "tx_bytes": 300,
+                    "total_bytes": 1700,
+                    "unique_sites": 2,
+                },
+            )
+
+            r_all_four_single_client = db.query_site_usage(
+                hours=24,
+                client_ids=["cli_1"],
+                direction_ids=["dir_a", "dir_direct"],
+                table_ids=["__none__", "tbl_a"],
+                interface_ids=["__direct__", "if_a"],
+                hide_ip_only=True,
+                now_ts=now,
+            )
+            self.assertEqual(r_all_four_single_client["total_count"], 1)
+            self.assertEqual(
+                [x["site"] for x in r_all_four_single_client["items"]],
+                ["alpha.example.com"],
+            )
+
+            # Backward compatibility with single table_id / interface_id
+            self.assertEqual(
+                {x["site"] for x in db.query_site_usage(hours=24, table_id="__none__", now_ts=now)["items"]},
+                {"direct.example.com", "198.51.100.10", "blocked.example.com"},
+            )
+            self.assertEqual(
+                [x["site"] for x in db.query_site_usage(hours=24, table_id="tbl_c", now_ts=now)["items"]],
+                ["gamma.example.com"],
+            )
+            self.assertEqual(
+                {x["site"] for x in db.query_site_usage(hours=24, interface_id="__direct__", now_ts=now)["items"]},
+                {"direct.example.com", "198.51.100.10"},
+            )
+            self.assertEqual(
+                [x["site"] for x in db.query_site_usage(hours=24, interface_id="__drop__", now_ts=now)["items"]],
+                ["blocked.example.com"],
+            )
+            self.assertEqual(
+                [x["site"] for x in db.query_site_usage(hours=24, interface_id="if_c", now_ts=now)["items"]],
+                ["gamma.example.com"],
+            )
+
+            # Merging and deduplication of single + multiple (with whitespace/empty entries)
+            r_tbl_merged = db.query_site_usage(
+                hours=24,
+                table_id=" __none__ ",
+                table_ids=["__none__", " tbl_b ", "", "   ", "tbl_b"],
+                now_ts=now,
+            )
+            self.assertEqual(r_tbl_merged["total_count"], 4)
+            self.assertEqual(
+                {x["site"] for x in r_tbl_merged["items"]},
+                {
+                    "beta.example.com",
+                    "direct.example.com",
+                    "198.51.100.10",
+                    "blocked.example.com",
+                },
+            )
+
+            r_if_merged = db.query_site_usage(
+                hours=24,
+                interface_id=" __direct__ ",
+                interface_ids=["__direct__", " if_c ", "", "   ", "if_c"],
+                now_ts=now,
+            )
+            self.assertEqual(r_if_merged["total_count"], 3)
+            self.assertEqual(
+                {x["site"] for x in r_if_merged["items"]},
+                {"gamma.example.com", "direct.example.com", "198.51.100.10"},
+            )
+
+            # Empty / blank-only filter lists do not restrict results
+            r_empty_lists = db.query_site_usage(
+                hours=24,
+                table_ids=["", "   "],
+                interface_ids=[],
+                now_ts=now,
+            )
+            self.assertEqual(r_empty_lists["total_count"], 6)
+
+            # Daily granularity respects the same multi-filters
+            r_daily = db.query_site_usage(
+                days=7,
+                table_ids=["__none__", "tbl_a"],
+                interface_ids=["__drop__", "if_a"],
+                now_ts=now,
+            )
+            self.assertEqual(r_daily["granularity"], "daily")
+            self.assertEqual(r_daily["total_count"], 2)
+            self.assertEqual(
+                {x["site"] for x in r_daily["items"]},
+                {"alpha.example.com", "blocked.example.com"},
+            )
+
     def test_query_site_usage_sorting_pagination_and_summary(self) -> None:
         with MetricsDB(":memory:") as db:
             now = utc_hour_ts(self.base_ts)

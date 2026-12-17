@@ -1431,10 +1431,17 @@ singleHandle.destroy();
                 api_js,
                 f"В webui/js/api.js отсутствует эндпоинт {endpoint}",
             )
+        api_js_clean = _strip_js_comments(api_js)
+        self.assertRegex(
+            api_js_clean,
+            r"function\s+buildQueryString\s*\([^)]*\)\s*\{[\s\S]*?Array\.isArray\([\s\S]*?params\.append\(",
+            "buildQueryString в webui/js/api.js должен поддерживать массивы (повторяющиеся query-параметры)",
+        )
 
         traffic_log_js = (WEBUI_DIR / "js" / "views" / "traffic_log.js").read_text(
             encoding="utf-8"
         )
+        traffic_log_clean = _strip_js_comments(traffic_log_js)
         tlog_exports = _extract_js_exports(traffic_log_js)
         self.assertIn(
             "mountTrafficLog",
@@ -1471,6 +1478,28 @@ singleHandle.destroy();
             "data-filter-direction",
             "data-filter-table",
             "data-filter-interface",
+            "multi-select",
+            "traffic-log-multi-select",
+            "multi-select-trigger",
+            "traffic-log-multi-trigger",
+            "multi-select-dropdown",
+            "data-multiselect",
+            "data-multiselect-trigger",
+            "data-multiselect-dropdown",
+            "data-multiselect-checkbox",
+            "data-multiselect-reset",
+            "data-multiselect-search",
+            'aria-multiselectable="true"',
+            'aria-haspopup="listbox"',
+            'role="listbox"',
+            "__other__",
+            "__none__",
+            "__direct__",
+            "__drop__",
+            "Все клиенты",
+            "Все маршруты",
+            "Все таблицы",
+            "Все туннели",
             "page-prev",
             "page-next",
         ):
@@ -1479,6 +1508,77 @@ singleHandle.destroy();
                 traffic_log_js,
                 f"В webui/js/views/traffic_log.js отсутствует '{marker}'",
             )
+
+        # Проверяем, что все 4 фильтра (Клиент, Маршрут, Таблица, Тоннель) оформлены как мультиселекты
+        kinds_match = re.search(
+            r"const\s+MULTISELECT_KINDS\s*=\s*\[(?P<body>[^\]]+)\]",
+            traffic_log_clean,
+        )
+        self.assertIsNotNone(
+            kinds_match,
+            "В webui/js/views/traffic_log.js должна быть объявлена константа MULTISELECT_KINDS",
+        )
+        assert kinds_match is not None
+        for kind in ("client", "direction", "table", "interface"):
+            self.assertRegex(
+                kinds_match.group("body"),
+                rf"""['"]{kind}['"]""",
+                f"В MULTISELECT_KINDS отсутствует тип мультиселекта '{kind}'",
+            )
+        self.assertRegex(
+            traffic_log_clean,
+            r"MULTISELECT_KINDS\.map\([^;\n]*renderMultiSelectField\b",
+            "Все 4 мультиселекта из MULTISELECT_KINDS должны рендериться через renderMultiSelectField",
+        )
+
+        # Проверяем закрытие выпадающего списка по клику вне элемента и по клавише Escape
+        self.assertRegex(
+            traffic_log_clean,
+            r"document\.addEventListener\(\s*['\"]click['\"]\s*,\s*(?P<handler>[A-Za-z_$][\w$]*)\s*\)",
+            "В webui/js/views/traffic_log.js должен регистрироваться document.addEventListener('click', ...) для закрытия мультиселекта по клику вне",
+        )
+        self.assertRegex(
+            traffic_log_clean,
+            r"document\.addEventListener\(\s*['\"]keydown['\"]\s*,\s*(?P<handler>[A-Za-z_$][\w$]*)\s*\)",
+            "В webui/js/views/traffic_log.js должен регистрироваться document.addEventListener('keydown', ...) для закрытия мультиселекта по Escape",
+        )
+        self.assertRegex(
+            traffic_log_clean,
+            r"""event\.key\s*[!=]==?\s*['"]Escape['"]""",
+            "В webui/js/views/traffic_log.js должна обрабатываться клавиша Escape для закрытия открытого мультиселекта",
+        )
+        self.assertRegex(
+            traffic_log_clean,
+            r"closest\(\s*['\"]\[data-multiselect\]['\"]\s*\)",
+            "Обработчик клика вне должен проверять принадлежность клика к [data-multiselect]",
+        )
+
+        # Проверяем снятие document/root-слушателей в unmount()
+        unmount_match = re.search(
+            r"\bunmount\s*\(\s*\)\s*\{(?P<body>[^}]*)\}",
+            traffic_log_clean,
+        )
+        self.assertIsNotNone(
+            unmount_match,
+            "В webui/js/views/traffic_log.js должен быть метод unmount()",
+        )
+        assert unmount_match is not None
+        unmount_body = unmount_match.group("body")
+        self.assertRegex(
+            unmount_body,
+            r"document\.removeEventListener\(\s*['\"]click['\"]\s*,",
+            "unmount() в traffic_log.js должен снимать document click listener",
+        )
+        self.assertRegex(
+            unmount_body,
+            r"document\.removeEventListener\(\s*['\"]keydown['\"]\s*,",
+            "unmount() в traffic_log.js должен снимать document keydown listener",
+        )
+        self.assertRegex(
+            unmount_body,
+            r"rootEl\.removeEventListener\(\s*['\"]input['\"]\s*,",
+            "unmount() в traffic_log.js должен снимать rootEl input listener поиска в мультиселекте",
+        )
 
         diagnostics_js = (WEBUI_DIR / "js" / "views" / "diagnostics.js").read_text(
             encoding="utf-8"
@@ -1505,7 +1605,12 @@ singleHandle.destroy();
 
         styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
         for marker in (
+            ".multi-select",
             ".traffic-log-filters",
+            ".traffic-log-multi-select",
+            ".traffic-log-multi-trigger",
+            ".traffic-log-multi-trigger.is-filtered",
+            ".traffic-log-multi-select .multi-select-dropdown",
             ".traffic-log-summary",
             ".traffic-log-table",
             ".traffic-log-checkbox",
@@ -2602,6 +2707,45 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertEqual(yt_csv[6], "Германия")
         self.assertEqual(yt_csv[7], "DE Frankfurt")
 
+        # 9a. Мультивыбор query-параметров в /api/traffic-log и /api/traffic-log/export.csv
+        multi_tbl_status, _, multi_tbl_body = self._raw_get(
+            f"/api/traffic-log?hours=24&table_id=__none__&table_id={tbl['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(multi_tbl_status, 200)
+        multi_tbl_payload = json.loads(multi_tbl_body.decode("utf-8"))
+        self.assertEqual(multi_tbl_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in multi_tbl_payload["items"]},
+            {"youtube.com", "198.51.100.77"},
+        )
+
+        multi_iface_status, _, multi_iface_body = self._raw_get(
+            f"/api/traffic-log?hours=24&interface_id=__direct__&interface_id={iface['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(multi_iface_status, 200)
+        multi_iface_payload = json.loads(multi_iface_body.decode("utf-8"))
+        self.assertEqual(multi_iface_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in multi_iface_payload["items"]},
+            {"youtube.com", "198.51.100.77"},
+        )
+
+        multi_csv_status, multi_csv_headers, multi_csv_body = self._raw_get(
+            f"/api/traffic-log/export.csv?hours=24&table_ids=__none__,{tbl['id']}&interface_ids=__direct__,{iface['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(multi_csv_status, 200)
+        self.assertEqual(multi_csv_headers.get("content-type"), "text/csv; charset=utf-8")
+        self.assertTrue(multi_csv_body.startswith(b"\xef\xbb\xbf"))
+        multi_csv_rows = list(csv.reader(io.StringIO(multi_csv_body.decode("utf-8-sig"))))
+        self.assertEqual(len(multi_csv_rows), 3)
+        self.assertEqual(
+            {row[2] for row in multi_csv_rows[1:]},
+            {"youtube.com", "198.51.100.77"},
+        )
+
         # 10. POST /api/traffic-log/clear очищает накопленную историю
         clear_status, clear_headers, clear_body = self._raw_request(
             "POST",
@@ -2635,6 +2779,335 @@ class TestWebUIHTTPServing(unittest.TestCase):
         after_daily_payload = json.loads(after_daily_body.decode("utf-8"))
         self.assertEqual(after_daily_payload.get("total_count"), 0)
         self.assertEqual(after_daily_payload.get("items"), [])
+
+    def test_api_traffic_log_multiselect_filters_smoke(self) -> None:
+        # Авторизация через первичную установку пароля
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        cookie_pair = setup_headers.get("set-cookie", "").split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair, "POST /api/auth/setup должен вернуть Set-Cookie")
+        auth_headers = {"Cookie": cookie_pair}
+
+        # Настраиваем несколько клиентов, туннелей, таблиц и маршрутов (включая drop и direct)
+        self.store.update_amnezia_and_clients(
+            {},
+            [
+                {
+                    "id": "c_alice",
+                    "name": "Laptop Alice",
+                    "ip": "10.8.1.42",
+                    "public_key": "A" * 43 + "=",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "c_bob",
+                    "name": "Phone Bob",
+                    "ip": "10.8.1.43",
+                    "public_key": "B" * 43 + "=",
+                    "present_in_amnezia": True,
+                },
+            ],
+        )
+        sample_awg_params = {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        }
+        iface_de, _ = self.store.create_interface(
+            name="DE Frankfurt",
+            protocol="awg1",
+            config={
+                "private_key": "C" * 43 + "=",
+                "public_key": "D" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.21.2/32",
+                "endpoint_host": "198.51.100.31",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=True,
+        )
+        iface_nl, _ = self.store.create_interface(
+            name="NL Amsterdam",
+            protocol="awg1",
+            config={
+                "private_key": "E" * 43 + "=",
+                "public_key": "F" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.22.2/32",
+                "endpoint_host": "198.51.100.32",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=True,
+        )
+        tbl_de = self.store.create_table(
+            name="Германия",
+            interface_ids=[iface_de["id"]],
+        )
+        tbl_nl = self.store.create_table(
+            name="Нидерланды",
+            interface_ids=[iface_nl["id"]],
+        )
+        route_video, _ = self.store.create_route(
+            name="Видео",
+            priority=110.0,
+            action="table",
+            table_id=tbl_de["id"],
+        )
+        route_work, _ = self.store.create_route(
+            name="Работа",
+            priority=120.0,
+            action="table",
+            table_id=tbl_nl["id"],
+        )
+        route_drop, _ = self.store.create_route(
+            name="Блокировка",
+            priority=10.0,
+            action="drop",
+        )
+
+        now_ts = int(time.time())
+        written = self.metrics_db.record_site_usage_batch(
+            [
+                {
+                    "ts": now_ts - 600,
+                    "client_id": "c_alice",
+                    "site": "youtube.com",
+                    "is_ip": False,
+                    "direction_id": route_video["id"],
+                    "table_id": tbl_de["id"],
+                    "interface_id": iface_de["id"],
+                    "hits": 10,
+                    "rx_bytes": 100_000,
+                    "tx_bytes": 10_000,
+                },
+                {
+                    "ts": now_ts - 500,
+                    "client_id": "c_bob",
+                    "site": "slack.com",
+                    "is_ip": False,
+                    "direction_id": route_work["id"],
+                    "table_id": tbl_nl["id"],
+                    "interface_id": iface_nl["id"],
+                    "hits": 6,
+                    "rx_bytes": 60_000,
+                    "tx_bytes": 6_000,
+                },
+                {
+                    "ts": now_ts - 400,
+                    "client_id": "c_alice",
+                    "site": "example.org",
+                    "is_ip": False,
+                    "direction_id": "direct",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 4,
+                    "rx_bytes": 40_000,
+                    "tx_bytes": 4_000,
+                },
+                {
+                    "ts": now_ts - 300,
+                    "client_id": "__other__",
+                    "site": "ads.blocked.test",
+                    "is_ip": False,
+                    "direction_id": route_drop["id"],
+                    "table_id": "",
+                    "interface_id": "__drop__",
+                    "hits": 2,
+                    "rx_bytes": 2_000,
+                    "tx_bytes": 500,
+                },
+            ]
+        )
+        self.assertEqual(written, 4)
+
+        # 1. Мультивыбор по клиентам (повторяющийся client_id и CSV с client_ids, включая __other__)
+        status, _, body = self._raw_get(
+            "/api/traffic-log?hours=24&client_id=c_bob&client_id=__other__",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        clients_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(clients_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in clients_payload["items"]},
+            {"slack.com", "ads.blocked.test"},
+        )
+        self.assertEqual(clients_payload["summary"]["total_hits"], 8)
+        self.assertEqual(clients_payload["summary"]["total_bytes"], 68_500)
+        clients_by_site = {item["site"]: item for item in clients_payload["items"]}
+        self.assertEqual(clients_by_site["slack.com"]["client_name"], "Phone Bob")
+        self.assertEqual(clients_by_site["ads.blocked.test"]["client_name"], "Прочие клиенты")
+
+        csv_status, csv_headers, csv_body = self._raw_get(
+            "/api/traffic-log/export.csv?hours=24&client_ids=c_bob,__other__",
+            headers=auth_headers,
+        )
+        self.assertEqual(csv_status, 200)
+        self.assertEqual(csv_headers.get("content-type"), "text/csv; charset=utf-8")
+        csv_rows = list(csv.reader(io.StringIO(csv_body.decode("utf-8-sig"))))
+        self.assertEqual(
+            {row[2] for row in csv_rows[1:]},
+            {"slack.com", "ads.blocked.test"},
+        )
+
+        # 2. Мультивыбор по маршрутам (direction_id и CSV с direction_ids, включая direct и drop-маршрут)
+        status, _, body = self._raw_get(
+            f"/api/traffic-log?hours=24&direction_id=direct&direction_id={route_video['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        routes_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(routes_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in routes_payload["items"]},
+            {"youtube.com", "example.org"},
+        )
+        self.assertEqual(routes_payload["summary"]["total_hits"], 14)
+
+        csv_status, csv_headers, csv_body = self._raw_get(
+            f"/api/traffic-log/export.csv?hours=24&direction_ids={route_work['id']},{route_drop['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(csv_status, 200)
+        self.assertEqual(csv_headers.get("content-type"), "text/csv; charset=utf-8")
+        csv_rows = list(csv.reader(io.StringIO(csv_body.decode("utf-8-sig"))))
+        self.assertEqual(
+            {row[2] for row in csv_rows[1:]},
+            {"slack.com", "ads.blocked.test"},
+        )
+
+        # 3. Мультивыбор по таблицам (включая __none__ и исключение невыбранных таблиц)
+        status, _, body = self._raw_get(
+            f"/api/traffic-log?hours=24&table_id=__none__&table_id={tbl_de['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        tables_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(tables_payload.get("total_count"), 3)
+        self.assertEqual(
+            {item["site"] for item in tables_payload["items"]},
+            {"youtube.com", "example.org", "ads.blocked.test"},
+        )
+
+        status, _, body = self._raw_get(
+            f"/api/traffic-log?hours=24&table_ids={tbl_de['id']},{tbl_nl['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        only_tables_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(only_tables_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in only_tables_payload["items"]},
+            {"youtube.com", "slack.com"},
+        )
+
+        # 4. Мультивыбор по туннелям (включая __direct__, __drop__ и конкретные туннели)
+        status, _, body = self._raw_get(
+            f"/api/traffic-log?hours=24&interface_id=__direct__&interface_id={iface_de['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        ifaces_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(ifaces_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in ifaces_payload["items"]},
+            {"youtube.com", "example.org"},
+        )
+
+        status, _, body = self._raw_get(
+            "/api/traffic-log?hours=24&interface_id=__direct__&interface_id=__drop__",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        special_ifaces_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(special_ifaces_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in special_ifaces_payload["items"]},
+            {"example.org", "ads.blocked.test"},
+        )
+        special_by_site = {item["site"]: item for item in special_ifaces_payload["items"]}
+        self.assertEqual(special_by_site["example.org"]["interface_name"], "direct")
+        self.assertEqual(special_by_site["ads.blocked.test"]["interface_name"], "drop")
+
+        status, _, body = self._raw_get(
+            f"/api/traffic-log?hours=24&interface_ids=__drop__,{iface_nl['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        drop_nl_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(drop_nl_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in drop_nl_payload["items"]},
+            {"slack.com", "ads.blocked.test"},
+        )
+
+        # 5. Комбинированный мультивыбор (AND между фильтрами, OR внутри каждого) в JSON и CSV
+        status, _, body = self._raw_get(
+            f"/api/traffic-log?hours=24&client_id=c_alice&client_id=__other__"
+            f"&table_id=__none__&table_id={tbl_de['id']}"
+            f"&interface_id=__direct__&interface_id=__drop__",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        combined_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(combined_payload.get("total_count"), 2)
+        self.assertEqual(
+            {item["site"] for item in combined_payload["items"]},
+            {"example.org", "ads.blocked.test"},
+        )
+        self.assertEqual(combined_payload["summary"]["total_hits"], 6)
+        self.assertEqual(combined_payload["summary"]["total_bytes"], 46_500)
+
+        csv_status, csv_headers, csv_body = self._raw_get(
+            f"/api/traffic-log/export.csv?hours=24&table_ids=__none__,{tbl_de['id']}"
+            f"&interface_ids=__direct__,__drop__,{iface_de['id']}",
+            headers=auth_headers,
+        )
+        self.assertEqual(csv_status, 200)
+        self.assertEqual(csv_headers.get("content-type"), "text/csv; charset=utf-8")
+        self.assertTrue(csv_body.startswith(b"\xef\xbb\xbf"))
+        combined_csv_rows = list(csv.reader(io.StringIO(csv_body.decode("utf-8-sig"))))
+        self.assertEqual(len(combined_csv_rows), 4)  # 1 заголовок + 3 строки (slack.com исключён)
+        combined_csv_by_site = {row[2]: row for row in combined_csv_rows[1:]}
+        self.assertEqual(
+            set(combined_csv_by_site.keys()),
+            {"youtube.com", "example.org", "ads.blocked.test"},
+        )
+        self.assertEqual(combined_csv_by_site["youtube.com"][6], "Германия")
+        self.assertEqual(combined_csv_by_site["youtube.com"][7], "DE Frankfurt")
+        self.assertEqual(combined_csv_by_site["example.org"][6], "—")
+        self.assertEqual(combined_csv_by_site["example.org"][7], "direct")
+        self.assertEqual(combined_csv_by_site["ads.blocked.test"][1], "Прочие клиенты")
+        self.assertEqual(combined_csv_by_site["ads.blocked.test"][5], "Блокировка")
+        self.assertEqual(combined_csv_by_site["ads.blocked.test"][6], "—")
+        self.assertEqual(combined_csv_by_site["ads.blocked.test"][7], "drop")
 
 
 if __name__ == "__main__":
