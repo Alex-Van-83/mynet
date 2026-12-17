@@ -860,6 +860,105 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
                 f"В webui/css/styles.css отсутствует стиль '{marker}'",
             )
 
+    def test_dashboard_cpu_active_clients_and_layout(self) -> None:
+        charts_js = (WEBUI_DIR / "js" / "charts.js").read_text(encoding="utf-8")
+        sys_chart_idx = charts_js.find("export function renderSystemMetricsChart")
+        self.assertNotEqual(
+            sys_chart_idx,
+            -1,
+            "В webui/js/charts.js должна быть функция renderSystemMetricsChart",
+        )
+        sys_chart_body = charts_js[sys_chart_idx:]
+        self.assertIn(
+            "cpu_pct",
+            sys_chart_body,
+            "В renderSystemMetricsChart должна обрабатываться метрика cpu_pct",
+        )
+        self.assertRegex(
+            sys_chart_body,
+            r"""name\s*:\s*['"]CPU['"]""",
+            "В renderSystemMetricsChart должна присутствовать серия 'CPU'",
+        )
+
+        dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
+        for marker in (
+            "cpu_pct",
+            "CPU, RAM и Conntrack (%)",
+            "data-active-clients-section",
+            "data-active-clients-badge",
+            "data-active-clients-period-badge",
+            "data-nav-clients",
+            "Активные клиенты",
+            "active-clients-wrap",
+            "active-clients-table",
+            "kpi-sub-lines",
+        ):
+            self.assertIn(
+                marker,
+                dashboard_js,
+                f"В webui/js/views/dashboard.js отсутствует '{marker}'",
+            )
+
+        # Проверяем порядок секций в ensureLayout()
+        idx_tunnels_table = dashboard_js.find('aria-label="Состояние upstream-туннелей"')
+        idx_res_and_clients = dashboard_js.find('aria-label="Ресурсы сервера и активные клиенты"')
+        idx_chart_system = dashboard_js.find("data-chart-system", idx_res_and_clients)
+        idx_active_clients = dashboard_js.find("data-active-clients-section", idx_res_and_clients)
+        idx_tunnels_chart = dashboard_js.find('aria-label="Скорость и качество туннелей"')
+        idx_traffic_chart = dashboard_js.find('aria-label="Скорость и объём трафика"')
+
+        self.assertNotEqual(idx_tunnels_table, -1)
+        self.assertNotEqual(idx_res_and_clients, -1)
+        self.assertNotEqual(idx_chart_system, -1)
+        self.assertNotEqual(idx_active_clients, -1)
+        self.assertNotEqual(idx_tunnels_chart, -1)
+        self.assertNotEqual(idx_traffic_chart, -1)
+
+        self.assertLess(
+            idx_tunnels_table,
+            idx_res_and_clients,
+            "Таблица «Состояние upstream-туннелей» должна идти раньше ряда «Ресурсы сервера и активные клиенты»",
+        )
+        self.assertLess(
+            idx_chart_system,
+            idx_active_clients,
+            "Внутри «Ресурсы сервера и активные клиенты» блок data-chart-system должен идти раньше data-active-clients-section",
+        )
+        self.assertLess(
+            idx_active_clients,
+            idx_tunnels_chart,
+            "Секция «Скорость и качество туннелей» должна идти после «Ресурсы сервера и активные клиенты»",
+        )
+        self.assertLess(
+            idx_tunnels_chart,
+            idx_traffic_chart,
+            "Секция «Скорость и качество туннелей» должна идти перед «Скорость и объём трафика»",
+        )
+        between_tunnels_and_traffic = dashboard_js[idx_tunnels_chart:idx_traffic_chart]
+        self.assertEqual(
+            between_tunnels_and_traffic.count("<section "),
+            1,
+            "График «Скорость и качество туннелей» должен располагаться непосредственно перед «Скорость и объём трафика»",
+        )
+
+        styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+        for marker in (
+            ".active-clients-wrap",
+            ".active-clients-table",
+            ".active-client-cell",
+            ".active-client-name",
+            ".active-client-ip",
+            ".active-client-speed",
+            ".active-client-traffic",
+            ".kpi-sub-lines",
+            ".kpi-sub-line",
+        ):
+            self.assertIn(
+                marker,
+                styles_css,
+                f"В webui/css/styles.css отсутствует стиль '{marker}'",
+            )
+
     def test_stacked_area_chart_render_with_node(self) -> None:
         node_bin = shutil.which("node")
         if not node_bin:

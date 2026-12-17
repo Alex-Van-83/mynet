@@ -62,6 +62,8 @@ __all__ = [
     "parse_ping_output",
     "parse_proc_loadavg",
     "parse_proc_meminfo",
+    "parse_proc_stat_cpu",
+    "compute_cpu_usage_pct",
 ]
 
 _PING_STATS_RE: re.Pattern[str] = re.compile(
@@ -84,6 +86,7 @@ _PING_LINE_TIME_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 _MEMINFO_LINE_RE: re.Pattern[str] = re.compile(r"^\s*([A-Za-z0-9_()]+):\s*(\d+)")
+_PROC_STAT_CPU_CORE_RE: re.Pattern[str] = re.compile(r"^cpu\d+$")
 
 _CONNTRACK_CMD: tuple[str, ...] = (
     "sh",
@@ -270,6 +273,53 @@ def parse_proc_meminfo(raw: str) -> dict[str, int]:
     }
 
 
+def parse_proc_stat_cpu(raw: str) -> tuple[int, int, int | None]:
+    """Parse `/proc/stat` content into `(total_ticks, idle_ticks, cpu_cores)`."""
+    total_ticks: int | None = None
+    idle_ticks: int | None = None
+    core_count = 0
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        label = parts[0]
+        if label == "cpu" and total_ticks is None:
+            if len(parts) < 5:
+                raise ValueError(f"Malformed /proc/stat cpu line: {line!r}")
+            try:
+                values = [int(tok, 10) for tok in parts[1:]]
+            except ValueError as exc:
+                raise ValueError(f"Non-numeric /proc/stat cpu values: {line!r}") from exc
+            if any(v < 0 for v in values):
+                raise ValueError(f"Negative /proc/stat cpu values: {line!r}")
+            idle_ticks = values[3] + (values[4] if len(values) > 4 else 0)
+            total_ticks = sum(values[:8])
+        elif _PROC_STAT_CPU_CORE_RE.match(label) is not None:
+            core_count += 1
+
+    if total_ticks is None or idle_ticks is None:
+        raise ValueError("Missing aggregate cpu line in /proc/stat")
+
+    return total_ticks, idle_ticks, (core_count if core_count > 0 else None)
+
+
+def compute_cpu_usage_pct(
+    previous: tuple[int, int] | None,
+    current: tuple[int, int],
+) -> float | None:
+    """Compute CPU busy percentage (0.0..100.0) from two `(total_ticks, idle_ticks)` samples."""
+    if previous is None:
+        return None
+    total_delta = int(current[0]) - int(previous[0])
+    idle_delta = int(current[1]) - int(previous[1])
+    if total_delta <= 0:
+        return None
+    busy_delta = max(0, total_delta - max(0, idle_delta))
+    return round(max(0.0, min(100.0, (busy_delta / total_delta) * 100.0)), 2)
+
+
 def _parse_conntrack_output(raw: str) -> tuple[int | None, int | None]:
     """Parse two-line output of `cat nf_conntrack_count nf_conntrack_max`."""
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
@@ -358,6 +408,7 @@ class HealthMonitor:
         self._cri_snapshot: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._last_client_name_sync_ts: float | None = None
 
+        self._prev_cpu_ticks: tuple[int, int] | None = None
         self._system_snapshot: dict[str, Any] = {}
 
     @property
@@ -764,6 +815,22 @@ class HealthMonitor:
         except (OSError, ValueError) as exc:
             logger.debug("Не удалось прочитать %s/meminfo: %s", self._proc_root, exc)
 
+        cpu_pct: float | None = None
+        cpu_cores: int | None = None
+        cpu_ok = False
+        try:
+            raw_stat = (self._proc_root / "stat").read_text(encoding="utf-8")
+            total_ticks, idle_ticks, cpu_cores = parse_proc_stat_cpu(raw_stat)
+            with self._state_lock:
+                cpu_pct = compute_cpu_usage_pct(
+                    self._prev_cpu_ticks,
+                    (total_ticks, idle_ticks),
+                )
+                self._prev_cpu_ticks = (total_ticks, idle_ticks)
+            cpu_ok = True
+        except (OSError, ValueError) as exc:
+            logger.debug("Не удалось прочитать %s/stat: %s", self._proc_root, exc)
+
         conntrack_count: int | None = None
         conntrack_max: int | None = None
         if target_container is not None:
@@ -791,6 +858,8 @@ class HealthMonitor:
             "load1": load1,
             "load5": load5,
             "load15": load15,
+            "cpu_pct": cpu_pct,
+            "cpu_cores": cpu_cores,
             "mem_total_kb": mem_total_kb,
             "mem_used_kb": mem_used_kb,
             "mem_available_kb": mem_available_kb,
@@ -810,7 +879,7 @@ class HealthMonitor:
             ),
         }
 
-        if load_ok or mem_ok or conntrack_count is not None:
+        if load_ok or mem_ok or cpu_ok or conntrack_count is not None:
             self._metrics_db.record_system_sample(
                 now_ts,
                 load1=load1,
@@ -821,6 +890,7 @@ class HealthMonitor:
                 mem_available_kb=mem_available_kb,
                 conntrack_count=conntrack_count,
                 conntrack_max=conntrack_max,
+                cpu_pct=cpu_pct,
             )
 
         with self._state_lock:

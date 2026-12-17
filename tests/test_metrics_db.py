@@ -1747,6 +1747,175 @@ class MetricsDBTests(unittest.TestCase):
             self.assertEqual(rem[0]["interface_id"], "if_1")
             self.assertEqual(rem[0]["rx_bytes"], 300)
 
+    def test_system_points_cpu_pct_recording_default_and_clamping(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = self.base_ts
+
+            # Backward-compatible call without cpu_pct defaults to None
+            db.record_system_sample(
+                now - 300,
+                load1=0.25,
+                load5=0.20,
+                load15=0.15,
+                mem_total_kb=2_000_000,
+                mem_used_kb=500_000,
+                mem_available_kb=1_500_000,
+                conntrack_count=100,
+                conntrack_max=65536,
+            )
+            # Normal cpu_pct value
+            db.record_system_sample(
+                now - 240,
+                load1=0.50,
+                load5=0.40,
+                load15=0.30,
+                mem_total_kb=2_000_000,
+                mem_used_kb=600_000,
+                mem_available_kb=1_400_000,
+                conntrack_count=150,
+                conntrack_max=65536,
+                cpu_pct=37.45,
+            )
+            # Rounding to 2 decimal places
+            db.record_system_sample(
+                now - 180,
+                load1=0.60,
+                load5=0.50,
+                load15=0.40,
+                mem_total_kb=2_000_000,
+                mem_used_kb=700_000,
+                mem_available_kb=1_300_000,
+                conntrack_count=160,
+                conntrack_max=65536,
+                cpu_pct=37.456,
+            )
+            # Out-of-range values clamped to [0.0, 100.0]
+            db.record_system_sample(
+                now - 120,
+                load1=0.10,
+                load5=0.10,
+                load15=0.10,
+                mem_total_kb=2_000_000,
+                mem_used_kb=400_000,
+                mem_available_kb=1_600_000,
+                conntrack_count=50,
+                conntrack_max=65536,
+                cpu_pct=-12.5,
+            )
+            db.record_system_sample(
+                now - 60,
+                load1=4.00,
+                load5=3.50,
+                load15=2.50,
+                mem_total_kb=2_000_000,
+                mem_used_kb=1_800_000,
+                mem_available_kb=200_000,
+                conntrack_count=5000,
+                conntrack_max=65536,
+                cpu_pct=145.9,
+            )
+
+            rows = db.get_system_history(hours=24, now_ts=now)
+            self.assertEqual(len(rows), 5)
+            self.assertIn("cpu_pct", rows[0])
+            self.assertIsNone(rows[0]["cpu_pct"])
+            self.assertEqual(rows[1]["cpu_pct"], 37.45)
+            self.assertEqual(rows[2]["cpu_pct"], 37.46)
+            self.assertEqual(rows[3]["cpu_pct"], 0.0)
+            self.assertEqual(rows[4]["cpu_pct"], 100.0)
+
+    def test_migrate_legacy_system_points_adds_cpu_pct_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_system.db"
+            legacy_ts = self.base_ts - 600
+            new_ts = self.base_ts - 60
+
+            # Build a legacy SQLite DB where system_points has NO cpu_pct column
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE system_points (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts INTEGER NOT NULL,
+                        load1 REAL NOT NULL,
+                        load5 REAL NOT NULL,
+                        load15 REAL NOT NULL,
+                        mem_total_kb INTEGER NOT NULL,
+                        mem_used_kb INTEGER NOT NULL,
+                        mem_available_kb INTEGER NOT NULL,
+                        conntrack_count INTEGER,
+                        conntrack_max INTEGER
+                    );
+                    CREATE INDEX idx_system_points_ts
+                        ON system_points (ts);
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO system_points (
+                        ts, load1, load5, load15,
+                        mem_total_kb, mem_used_kb, mem_available_kb,
+                        conntrack_count, conntrack_max
+                    )
+                    VALUES (?, 0.75, 0.55, 0.35, 4096000, 1024000, 3072000, 321, 65536)
+                    """,
+                    (legacy_ts,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # First open with MetricsDB must add nullable cpu_pct column and preserve legacy row
+            with MetricsDB(db_path) as db:
+                cols = {
+                    row["name"]
+                    for row in db._conn.execute("PRAGMA table_info(system_points)").fetchall()
+                }
+                self.assertIn("cpu_pct", cols)
+
+                hist_before = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_before), 1)
+                legacy_row = hist_before[0]
+                self.assertEqual(legacy_row["ts"], legacy_ts)
+                self.assertAlmostEqual(legacy_row["load1"], 0.75)
+                self.assertAlmostEqual(legacy_row["load5"], 0.55)
+                self.assertAlmostEqual(legacy_row["load15"], 0.35)
+                self.assertEqual(legacy_row["mem_total_kb"], 4096000)
+                self.assertEqual(legacy_row["mem_used_kb"], 1024000)
+                self.assertEqual(legacy_row["mem_available_kb"], 3072000)
+                self.assertEqual(legacy_row["conntrack_count"], 321)
+                self.assertEqual(legacy_row["conntrack_max"], 65536)
+                self.assertIsNone(legacy_row["cpu_pct"])
+
+                # Write new row with cpu_pct=42.5
+                db.record_system_sample(
+                    new_ts,
+                    load1=1.25,
+                    load5=1.05,
+                    load15=0.85,
+                    mem_total_kb=4096000,
+                    mem_used_kb=1500000,
+                    mem_available_kb=2596000,
+                    conntrack_count=450,
+                    conntrack_max=65536,
+                    cpu_pct=42.5,
+                )
+
+                hist_after = db.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_after), 2)
+                self.assertIsNone(hist_after[0]["cpu_pct"])
+                self.assertEqual(hist_after[1]["ts"], new_ts)
+                self.assertEqual(hist_after[1]["cpu_pct"], 42.5)
+
+            # Re-opening DB and re-running _init_schema() must succeed idempotently
+            with MetricsDB(db_path) as db2:
+                db2._init_schema()
+                hist_reopen = db2.get_system_history(hours=24, now_ts=self.base_ts)
+                self.assertEqual(len(hist_reopen), 2)
+                self.assertIsNone(hist_reopen[0]["cpu_pct"])
+                self.assertEqual(hist_reopen[1]["cpu_pct"], 42.5)
+
 
 if __name__ == "__main__":
     unittest.main()

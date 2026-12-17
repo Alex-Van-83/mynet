@@ -950,6 +950,7 @@ class TestMyNetAPI(unittest.TestCase):
             mem_available_kb=1024000,
             conntrack_count=100,
             conntrack_max=65536,
+            cpu_pct=42.75,
         )
         self.metrics_db.open_tunnel_incident(
             self.iface_online["id"],
@@ -991,6 +992,7 @@ class TestMyNetAPI(unittest.TestCase):
         r_sys = self._request("GET", "/api/metrics/history?type=system&hours=12", cookie=cookie)
         self.assertEqual(r_sys.status, 200)
         self.assertEqual(len(r_sys.json()["items"]), 1)
+        self.assertAlmostEqual(r_sys.json()["items"][0]["cpu_pct"], 42.75)
 
         # type=daily + clamping days=999 -> 90
         r_daily = self._request(
@@ -1030,6 +1032,57 @@ class TestMyNetAPI(unittest.TestCase):
         r_bad_hours = self._request("GET", "/api/metrics/history?type=tunnels&hours=abc", cookie=cookie)
         self.assertEqual(r_bad_hours.status, 400)
         self.assertEqual(r_bad_hours.json()["code"], "INVALID_QUERY_PARAM")
+
+    def test_system_cpu_metrics_in_dashboard_snapshot_and_history(self) -> None:
+        _, cookie = self._login()
+        stat_path = self.proc_dir / "stat"
+
+        # Tick 1: baseline /proc/stat with 2 logical cores -> cpu_pct is None, cpu_cores == 2
+        stat_path.write_text(
+            "cpu  1000 0 200 3800 0 0 0 0 0 0\n"
+            "cpu0 500 0 100 1900 0 0 0 0 0 0\n"
+            "cpu1 500 0 100 1900 0 0 0 0 0 0\n",
+            encoding="utf-8",
+        )
+        self.health_monitor.run_once()
+
+        dash1 = self._request("GET", "/api/dashboard", cookie=cookie)
+        self.assertEqual(dash1.status, 200)
+        self.assertIsNone(dash1.json()["system"]["cpu_pct"])
+        self.assertEqual(dash1.json()["system"]["cpu_cores"], 2)
+
+        sys1 = self._request("GET", "/api/metrics/system", cookie=cookie)
+        self.assertEqual(sys1.status, 200)
+        self.assertIsNone(sys1.json()["system"]["cpu_pct"])
+        self.assertEqual(sys1.json()["system"]["cpu_cores"], 2)
+
+        # Tick 2: +100 busy, +300 idle -> 25.0% CPU
+        self.now_ts += 15
+        self.runner.now_ts = self.now_ts
+        stat_path.write_text(
+            "cpu  1080 0 220 4050 50 0 0 0 10 0\n"
+            "cpu0 540 0 110 2025 25 0 0 0 5 0\n"
+            "cpu1 540 0 110 2025 25 0 0 0 5 0\n",
+            encoding="utf-8",
+        )
+        self.health_monitor.run_once()
+
+        dash2 = self._request("GET", "/api/dashboard", cookie=cookie)
+        self.assertEqual(dash2.status, 200)
+        self.assertEqual(dash2.json()["system"]["cpu_pct"], 25.0)
+        self.assertEqual(dash2.json()["system"]["cpu_cores"], 2)
+
+        sys2 = self._request("GET", "/api/metrics/system", cookie=cookie)
+        self.assertEqual(sys2.status, 200)
+        self.assertEqual(sys2.json()["system"]["cpu_pct"], 25.0)
+        self.assertEqual(sys2.json()["system"]["cpu_cores"], 2)
+
+        hist_resp = self._request("GET", "/api/metrics/history?type=system&hours=12", cookie=cookie)
+        self.assertEqual(hist_resp.status, 200)
+        items = hist_resp.json()["items"]
+        self.assertEqual(len(items), 2)
+        self.assertIsNone(items[0]["cpu_pct"])
+        self.assertEqual(items[1]["cpu_pct"], 25.0)
 
     # ------------------------------------------------------------------
     # Clients, Status, Apply & Diagnostics tests

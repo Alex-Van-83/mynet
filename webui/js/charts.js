@@ -2154,7 +2154,7 @@ export function renderBarBreakdown(containerEl, options = {}) {
 }
 
 /**
- * Отрисовка системных метрик входного сервера (RAM/Conntrack % или CPU Load Average).
+ * Отрисовка системных метрик входного сервера (CPU/RAM/Conntrack % или CPU Load Average).
  */
 export function renderSystemMetricsChart(containerEl, options = {}) {
   if (!containerEl) return null;
@@ -2200,6 +2200,7 @@ export function renderSystemMetricsChart(containerEl, options = {}) {
     });
   }
 
+  const cpuPoints = [];
   const ramPoints = [];
   const ctPoints = [];
 
@@ -2208,6 +2209,9 @@ export function renderSystemMetricsChart(containerEl, options = {}) {
     if (!item || typeof item !== 'object') continue;
     const ts = toFiniteNumber(item.ts);
     if (ts === null) continue;
+
+    const rawCpu = toFiniteNumber(item.cpu_pct);
+    const cpuPct = rawCpu !== null ? Math.max(0, Math.min(100, rawCpu)) : null;
 
     const memTotal = toFiniteNumber(item.mem_total_kb);
     const memUsed = toFiniteNumber(item.mem_used_kb);
@@ -2223,12 +2227,14 @@ export function renderSystemMetricsChart(containerEl, options = {}) {
         ? Math.max(0, (ctCount / ctMax) * 100)
         : null;
 
+    cpuPoints.push({ ts, value: cpuPct });
     ramPoints.push({ ts, value: ramPct });
     ctPoints.push({ ts, value: ctPct });
   }
 
   return renderLineChart(containerEl, {
     series: [
+      { name: 'CPU', color: CHART_PALETTE[3], points: cpuPoints },
       { name: 'RAM', color: CHART_PALETTE[0], points: ramPoints },
       { name: 'Conntrack', color: CHART_PALETTE[2], points: ctPoints },
     ],

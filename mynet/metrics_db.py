@@ -222,7 +222,8 @@ class MetricsDB:
                     mem_used_kb INTEGER NOT NULL,
                     mem_available_kb INTEGER NOT NULL,
                     conntrack_count INTEGER,
-                    conntrack_max INTEGER
+                    conntrack_max INTEGER,
+                    cpu_pct REAL
                 );
                 CREATE INDEX IF NOT EXISTS idx_system_points_ts
                     ON system_points (ts);
@@ -305,6 +306,7 @@ class MetricsDB:
                 """
             )
             self._migrate_client_route_tables_to_3d()
+            self._migrate_system_points_cpu()
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_cr_points_iface_ts
@@ -327,6 +329,25 @@ class MetricsDB:
     def _table_columns(self, table_name: str) -> set[str]:
         rows = self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
         return {str(row["name"]) for row in rows}
+
+    def _migrate_system_points_cpu(self) -> None:
+        """Idempotently add nullable cpu_pct column to legacy system_points tables."""
+        if "cpu_pct" in self._table_columns("system_points"):
+            return
+
+        started_tx = False
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+
+        try:
+            self._conn.execute("ALTER TABLE system_points ADD COLUMN cpu_pct REAL")
+            if started_tx:
+                self._conn.commit()
+        except Exception:
+            if started_tx and self._conn.in_transaction:
+                self._conn.rollback()
+            raise
 
     def _migrate_client_route_tables_to_3d(self) -> None:
         """Idempotently migrate legacy 2D client_route_* tables to 3D (with interface_id)."""
@@ -868,11 +889,13 @@ class MetricsDB:
         mem_available_kb: int,
         conntrack_count: int | None,
         conntrack_max: int | None,
+        cpu_pct: float | None = None,
     ) -> None:
         """Record an entry-server resource usage sample."""
         ts_int = int(ts)
         ct_count = None if conntrack_count is None else int(conntrack_count)
         ct_max = None if conntrack_max is None else int(conntrack_max)
+        cpu_val = None if cpu_pct is None else round(max(0.0, min(100.0, float(cpu_pct))), 2)
 
         with self._lock, self._conn:
             self._conn.execute(
@@ -880,9 +903,9 @@ class MetricsDB:
                 INSERT INTO system_points (
                     ts, load1, load5, load15,
                     mem_total_kb, mem_used_kb, mem_available_kb,
-                    conntrack_count, conntrack_max
+                    conntrack_count, conntrack_max, cpu_pct
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts_int,
@@ -894,6 +917,7 @@ class MetricsDB:
                     int(mem_available_kb),
                     ct_count,
                     ct_max,
+                    cpu_val,
                 ),
             )
 
@@ -1221,7 +1245,7 @@ class MetricsDB:
                 SELECT
                     id, ts, load1, load5, load15,
                     mem_total_kb, mem_used_kb, mem_available_kb,
-                    conntrack_count, conntrack_max
+                    conntrack_count, conntrack_max, cpu_pct
                 FROM system_points
                 WHERE ts >= ?
                 ORDER BY ts ASC, id ASC

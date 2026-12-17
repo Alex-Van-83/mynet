@@ -24,10 +24,12 @@ from mynet.healthcheck import (
     PRUNE_INTERVAL_SECONDS,
     HealthMonitor,
     PingResult,
+    compute_cpu_usage_pct,
     parse_awg_all_dump,
     parse_ping_output,
     parse_proc_loadavg,
     parse_proc_meminfo,
+    parse_proc_stat_cpu,
 )
 from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps
 from mynet.net_rules import (
@@ -544,6 +546,55 @@ class PureParsersTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_proc_meminfo("MemFree: 1000 kB\n")
 
+    def test_parse_proc_stat_cpu(self) -> None:
+        # 10 fields: user nice system idle iowait irq softirq steal guest guest_nice
+        # total_ticks must sum only first 8 fields (guest=500, guest_nice=100 not double-counted)
+        # idle_ticks = idle(4000) + iowait(250) = 4250
+        raw_multicore = (
+            "cpu  1000 100 500 4000 250 50 100 0 500 100\n"
+            "cpu0 500 50 250 2000 125 25 50 0 250 50\n"
+            "cpu1 500 50 250 2000 125 25 50 0 250 50\n"
+            "intr 12345 0 0\n"
+            "ctxt 67890\n"
+        )
+        total, idle, cores = parse_proc_stat_cpu(raw_multicore)
+        self.assertEqual(total, 1000 + 100 + 500 + 4000 + 250 + 50 + 100 + 0)
+        self.assertEqual(idle, 4000 + 250)
+        self.assertEqual(cores, 2)
+
+        # Minimal 4 fields without iowait and without per-core lines -> cores is None
+        total_min, idle_min, cores_min = parse_proc_stat_cpu("cpu  10 20 30 40\n")
+        self.assertEqual(total_min, 100)
+        self.assertEqual(idle_min, 40)
+        self.assertIsNone(cores_min)
+
+        for bad_raw in (
+            "",
+            "intr 123 456\n",
+            "cpu0 10 20 30 40\n",
+            "cpu 10 20 30\n",
+            "cpu 10 20 abc 40\n",
+            "cpu 10 -1 30 40\n",
+        ):
+            with self.subTest(bad_raw=bad_raw):
+                with self.assertRaises(ValueError):
+                    parse_proc_stat_cpu(bad_raw)
+
+    def test_compute_cpu_usage_pct(self) -> None:
+        self.assertIsNone(compute_cpu_usage_pct(None, (1000, 800)))
+        # 25% busy: total_delta=400, idle_delta=300 -> busy=100
+        self.assertEqual(compute_cpu_usage_pct((1000, 800), (1400, 1100)), 25.0)
+        # 0% busy: total_delta=400, idle_delta=400 -> busy=0
+        self.assertEqual(compute_cpu_usage_pct((1000, 800), (1400, 1200)), 0.0)
+        # 100% busy: total_delta=400, idle_delta=0 -> busy=400
+        self.assertEqual(compute_cpu_usage_pct((1000, 800), (1400, 800)), 100.0)
+        # Counter stall or rollback -> None
+        self.assertIsNone(compute_cpu_usage_pct((1000, 800), (1000, 800)))
+        self.assertIsNone(compute_cpu_usage_pct((1000, 800), (900, 700)))
+        # Clamping edge cases: negative idle_delta -> 100.0; idle_delta > total_delta -> 0.0
+        self.assertEqual(compute_cpu_usage_pct((1000, 800), (1100, 750)), 100.0)
+        self.assertEqual(compute_cpu_usage_pct((1000, 800), (1100, 950)), 0.0)
+
 
 class HealthMonitorStateMachineTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -914,6 +965,9 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         self.assertEqual(sys_snap["mem_available_kb"], 2048000)
         self.assertEqual(sys_snap["conntrack_count"], 412)
         self.assertEqual(sys_snap["conntrack_max"], 65536)
+        # No /proc/stat file created in default fixture -> cpu fields gracefully None
+        self.assertIsNone(sys_snap["cpu_pct"])
+        self.assertIsNone(sys_snap["cpu_cores"])
 
         sys_hist = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
         self.assertEqual(len(sys_hist), 1)
@@ -1994,6 +2048,54 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         )
         tree_no_unassigned = self.monitor.get_tunnels_tree_snapshot(days=30)
         self.assertIsNone(tree_no_unassigned["unassigned"])
+
+    def test_cpu_metrics_collection_from_proc_stat(self) -> None:
+        stat_path = self.proc_dir / "stat"
+        # Tick 1: baseline ticks (total=6000, idle+iowait=4250, 2 cores)
+        stat_path.write_text(
+            "cpu  1000 100 500 4000 250 50 100 0 20 5\n"
+            "cpu0 500 50 250 2000 125 25 50 0 10 2\n"
+            "cpu1 500 50 250 2000 125 25 50 0 10 3\n",
+            encoding="utf-8",
+        )
+        res1 = self.monitor.run_once()
+        self.assertIsNone(res1["system"]["cpu_pct"])
+        self.assertEqual(res1["system"]["cpu_cores"], 2)
+
+        hist1 = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
+        self.assertEqual(len(hist1), 1)
+        self.assertIsNone(hist1[0]["cpu_pct"])
+
+        # Tick 2: +100 user, +50 system, +200 idle, +50 iowait -> d_total=400, d_idle=250 -> 37.5%
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        stat_path.write_text(
+            "cpu  1100 100 550 4200 300 50 100 0 40 10\n"
+            "cpu0 550 50 275 2100 150 25 50 0 20 5\n"
+            "cpu1 550 50 275 2100 150 25 50 0 20 5\n",
+            encoding="utf-8",
+        )
+        res2 = self.monitor.run_once()
+        self.assertEqual(res2["system"]["cpu_pct"], 37.5)
+        self.assertEqual(res2["system"]["cpu_cores"], 2)
+
+        snap2 = self.monitor.get_system_snapshot()
+        self.assertEqual(snap2["cpu_pct"], 37.5)
+        self.assertEqual(snap2["cpu_cores"], 2)
+
+        hist2 = self.db.get_system_history(hours=24, now_ts=int(self.clock.now))
+        self.assertEqual(len(hist2), 2)
+        self.assertEqual(hist2[-1]["cpu_pct"], 37.5)
+
+        # Tick 3: malformed /proc/stat does not break other system metrics
+        self.clock.advance(15)
+        self.mock_awg_handshake = int(self.clock.now) - 2
+        stat_path.write_text("malformed content\n", encoding="utf-8")
+        res3 = self.monitor.run_once()
+        self.assertIsNone(res3["system"]["cpu_pct"])
+        self.assertIsNone(res3["system"]["cpu_cores"])
+        self.assertEqual(res3["system"]["load1"], 0.25)
+        self.assertEqual(res3["system"]["mem_total_kb"], 4096000)
 
 
 if __name__ == "__main__":

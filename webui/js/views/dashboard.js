@@ -71,7 +71,7 @@ const TUNNEL_METRICS = [
 const MULTISELECT_KINDS = ['clients', 'routes', 'tunnel-clients', 'tunnel-routes'];
 
 const SYSTEM_MODES = [
-  { id: 'resources', label: 'RAM и Conntrack (%)' },
+  { id: 'resources', label: 'CPU, RAM и Conntrack (%)' },
   { id: 'load', label: 'CPU Load Average' },
 ];
 
@@ -584,7 +584,22 @@ function renderKpiCardsHtml(dashboard) {
   const system = dashboard?.system && typeof dashboard.system === 'object'
     ? dashboard.system
     : {};
+  const cpuPct = toFiniteNumber(system.cpu_pct);
+  const cpuCores = toFiniteNumber(system.cpu_cores);
   const load1 = toFiniteNumber(system.load1);
+  const coresSuffix =
+    cpuCores !== null && cpuCores > 0 ? ` (${Math.round(cpuCores)} яд.)` : '';
+  const serverPrimaryValue =
+    cpuPct !== null
+      ? `CPU ${formatPercent(cpuPct)}`
+      : load1 !== null
+        ? `Load ${load1.toFixed(2)}`
+        : '—';
+  const serverFirstSubLine =
+    cpuPct !== null
+      ? `Load: ${load1 !== null ? load1.toFixed(2) : '—'}${coresSuffix}`
+      : `CPU: —${coresSuffix}`;
+
   const memTotalKb = toFiniteNumber(system.mem_total_kb);
   const memUsedKb = toFiniteNumber(system.mem_used_kb);
   let memPct = toFiniteNumber(system.mem_used_pct);
@@ -609,10 +624,14 @@ function renderKpiCardsHtml(dashboard) {
       : memPct !== null && memPct >= 75
         ? 'is-warning'
         : '';
+  const peakServerPct = Math.max(
+    cpuPct !== null ? cpuPct : -1,
+    memPct !== null ? memPct : -1
+  );
   const serverIconCls =
-    memPct !== null && memPct >= 90
+    peakServerPct >= 90
       ? 'kpi-icon kpi-icon-danger'
-      : memPct !== null && memPct >= 75
+      : peakServerPct >= 75
         ? 'kpi-icon kpi-icon-warning'
         : 'kpi-icon';
 
@@ -681,11 +700,12 @@ function renderKpiCardsHtml(dashboard) {
         <span class="${serverIconCls}">${icon('cpu')}</span>
       </div>
       <div class="kpi-value mono">
-        ${load1 !== null ? `Load ${load1.toFixed(2)}` : '—'}
+        ${escapeHtml(serverPrimaryValue)}
       </div>
-      <div class="kpi-sub">
-        <span class="mono">RAM: ${escapeHtml(ramText)}</span>
-        <span class="mono">Conntrack: ${escapeHtml(conntrackText)}</span>
+      <div class="kpi-sub kpi-sub-lines">
+        <span class="kpi-sub-line mono">${escapeHtml(serverFirstSubLine)}</span>
+        <span class="kpi-sub-line mono">RAM: ${escapeHtml(ramText)}</span>
+        <span class="kpi-sub-line mono">Conntrack: ${escapeHtml(conntrackText)}</span>
       </div>
       ${
         hasMem && memPct !== null
@@ -995,6 +1015,101 @@ function renderTunnelsTableHtml(dashboard) {
             <th>Трафик</th>
             <th>Handshake</th>
             <th class="text-right">Падения 24ч</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderActiveClientsHtml(clientsList, periodText) {
+  const list = Array.isArray(clientsList) ? clientsList : [];
+  const onlineClients = list
+    .filter((c) => Boolean(c && c.online))
+    .sort((a, b) => {
+      const speedA = toNonNegNumber(a.tx_mbps) + toNonNegNumber(a.rx_mbps);
+      const speedB = toNonNegNumber(b.tx_mbps) + toNonNegNumber(b.rx_mbps);
+      const speedDiff = speedB - speedA;
+      if (Math.abs(speedDiff) >= 1e-6) {
+        return speedDiff;
+      }
+      const totalA =
+        a.total_bytes !== null && a.total_bytes !== undefined
+          ? toNonNegNumber(a.total_bytes)
+          : toNonNegNumber(a.total_tx_bytes) + toNonNegNumber(a.total_rx_bytes);
+      const totalB =
+        b.total_bytes !== null && b.total_bytes !== undefined
+          ? toNonNegNumber(b.total_bytes)
+          : toNonNegNumber(b.total_tx_bytes) + toNonNegNumber(b.total_rx_bytes);
+      if (totalB !== totalA) {
+        return totalB - totalA;
+      }
+      const nameA = String(a.name || a.id || '');
+      const nameB = String(b.name || b.id || '');
+      return nameA.localeCompare(nameB, 'ru');
+    });
+
+  if (!onlineClients.length) {
+    return `
+      <div class="panel-body">
+        ${renderEmptyState({
+          iconName: 'clients',
+          title: 'Нет активных клиентов',
+          description: 'Сейчас ни один VPN-клиент не активен в сети Amnezia.',
+        })}
+      </div>
+    `;
+  }
+
+  const rowsHtml = onlineClients
+    .map((client) => {
+      const name = String(client.name || client.id || 'Без имени');
+      const ip = String(client.ip || '—');
+      const downMbps = formatMbps(client.tx_mbps);
+      const upMbps = formatMbps(client.rx_mbps);
+      const downBytes = formatBytes(toNonNegNumber(client.total_tx_bytes));
+      const upBytes = formatBytes(toNonNegNumber(client.total_rx_bytes));
+      const handshakeText = formatHandshakeAge(client.handshake_age_sec);
+
+      return `
+        <tr>
+          <td>
+            <div class="active-client-cell">
+              <div class="active-client-name" title="${escapeHtml(name)}">
+                <span class="status-dot status-dot-online" aria-hidden="true"></span>
+                <span class="truncate">${escapeHtml(name)}</span>
+              </div>
+              <div class="active-client-ip">${escapeHtml(ip)}</div>
+            </div>
+          </td>
+          <td title="↓ Скачано клиентом / ↑ Отдано клиентом">
+            <div class="active-client-speed">
+              <div>↓ ${escapeHtml(downMbps)}</div>
+              <div class="text-secondary">↑ ${escapeHtml(upMbps)}</div>
+            </div>
+          </td>
+          <td title="↓ Скачано клиентом / ↑ Отдано клиентом">
+            <div class="active-client-traffic">
+              <div>↓ ${escapeHtml(downBytes)}</div>
+              <div class="text-secondary">↑ ${escapeHtml(upBytes)}</div>
+            </div>
+          </td>
+          <td class="text-secondary text-right">${escapeHtml(handshakeText)}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="active-clients-wrap">
+      <table class="data-table active-clients-table">
+        <thead>
+          <tr>
+            <th>Клиент</th>
+            <th title="↓ Скачано клиентом / ↑ Отдано клиентом">Скорость</th>
+            <th title="↓ Скачано клиентом / ↑ Отдано клиентом">Трафик (${escapeHtml(periodText)})</th>
+            <th class="text-right">Handshake</th>
           </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>
@@ -1958,28 +2073,7 @@ export function mountDashboard(container, ctx = {}) {
         <div data-tunnels-section></div>
       </section>
 
-      <section class="dashboard-grid" aria-label="Исторические графики">
-        <div class="panel-card">
-          <div class="panel-header">
-            <h3 class="panel-title">${icon('activity')}<span>Скорость и качество туннелей</span></h3>
-            <div class="chart-controls">
-              <div class="time-range-tabs" role="group" aria-label="Группировка графика туннелей" data-tunnel-group-by-wrap>
-                ${tunnelGroupByTabsHtml}
-              </div>
-              <div class="time-range-tabs" role="group" aria-label="Метрика туннелей">
-                ${tunnelMetricTabsHtml}
-              </div>
-              <div class="time-range-tabs" role="group" aria-label="Направление трафика туннелей" data-tunnel-dir-wrap>
-                ${tunnelDirTabsHtml}
-              </div>
-            </div>
-          </div>
-          <div class="panel-body">
-            <div class="chart-filter-hint hidden" data-tunnels-chart-hint></div>
-            <div class="chart-box" data-chart-tunnels></div>
-          </div>
-        </div>
-
+      <section class="dashboard-grid" aria-label="Ресурсы сервера и активные клиенты">
         <div class="panel-card">
           <div class="panel-header">
             <h3 class="panel-title">${icon('cpu')}<span>Ресурсы входного сервера</span></h3>
@@ -1990,6 +2084,41 @@ export function mountDashboard(container, ctx = {}) {
           <div class="panel-body">
             <div class="chart-box" data-chart-system></div>
           </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h3 class="panel-title">${icon('clients')}<span>Активные клиенты</span></h3>
+              <span class="badge badge-neutral" data-active-clients-badge>0</span>
+              <span class="badge badge-neutral" data-active-clients-period-badge>За 24ч</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-nav-clients>
+              <span>Клиенты →</span>
+            </button>
+          </div>
+          <div data-active-clients-section></div>
+        </div>
+      </section>
+
+      <section class="panel-card mb-4" aria-label="Скорость и качество туннелей">
+        <div class="panel-header">
+          <h3 class="panel-title">${icon('activity')}<span>Скорость и качество туннелей</span></h3>
+          <div class="chart-controls">
+            <div class="time-range-tabs" role="group" aria-label="Группировка графика туннелей" data-tunnel-group-by-wrap>
+              ${tunnelGroupByTabsHtml}
+            </div>
+            <div class="time-range-tabs" role="group" aria-label="Метрика туннелей">
+              ${tunnelMetricTabsHtml}
+            </div>
+            <div class="time-range-tabs" role="group" aria-label="Направление трафика туннелей" data-tunnel-dir-wrap>
+              ${tunnelDirTabsHtml}
+            </div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="chart-filter-hint hidden" data-tunnels-chart-hint></div>
+          <div class="chart-box" data-chart-tunnels></div>
         </div>
       </section>
 
@@ -2110,6 +2239,36 @@ export function mountDashboard(container, ctx = {}) {
         state.collapsedTableIds,
         colPeriodText
       );
+    }
+  }
+
+  function renderActiveClientsSection() {
+    if (!bodyEl) {
+      return;
+    }
+    const rangeCfg = getTimeRangeConfig(state.hours);
+    const activeDays = rangeCfg.days;
+    const badgePeriodText = activeDays === 1 ? 'За 24ч' : `За ${activeDays}д`;
+    const colPeriodText = activeDays === 1 ? '24ч' : `${activeDays}д`;
+
+    const list = Array.isArray(state.clientsList) ? state.clientsList : [];
+    const onlineCount = list.filter((c) => Boolean(c && c.online)).length;
+
+    const countBadgeEl = bodyEl.querySelector('[data-active-clients-badge]');
+    if (countBadgeEl) {
+      countBadgeEl.className =
+        onlineCount > 0 ? 'badge badge-online' : 'badge badge-neutral';
+      countBadgeEl.textContent = String(onlineCount);
+    }
+
+    const periodBadgeEl = bodyEl.querySelector('[data-active-clients-period-badge]');
+    if (periodBadgeEl) {
+      periodBadgeEl.textContent = badgePeriodText;
+    }
+
+    const activeClientsEl = bodyEl.querySelector('[data-active-clients-section]');
+    if (activeClientsEl) {
+      activeClientsEl.innerHTML = renderActiveClientsHtml(list, colPeriodText);
     }
   }
 
@@ -2509,6 +2668,7 @@ export function mountDashboard(container, ctx = {}) {
     }
 
     renderTunnelsSection();
+    renderActiveClientsSection();
 
     const incidentsEl = bodyEl.querySelector('[data-incidents-section]');
     if (incidentsEl) {
@@ -3065,6 +3225,14 @@ export function mountDashboard(container, ctx = {}) {
     if (navTunnelsBtn && container.contains(navTunnelsBtn)) {
       if (ctx && typeof ctx.navigate === 'function') {
         ctx.navigate('tunnels');
+      }
+      return;
+    }
+
+    const navClientsBtn = target.closest('[data-nav-clients]');
+    if (navClientsBtn && container.contains(navClientsBtn)) {
+      if (ctx && typeof ctx.navigate === 'function') {
+        ctx.navigate('clients');
       }
       return;
     }
