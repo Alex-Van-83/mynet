@@ -17,6 +17,7 @@ import tempfile
 import threading
 from typing import Any
 
+from mynet.cascade import resolve_effective_states
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
     DEFAULT_DOMAIN_GROUPS_DIR,
@@ -432,6 +433,7 @@ class ApplyEngine:
         """Idempotently apply MyNet ipsets, tunnels, routing tables, ip rules, and iptables."""
         with self.lock:
             settings = self._store.get_snapshot()
+            cascade = resolve_effective_states(settings)
             amnezia_raw = settings.get("amnezia")
             amnezia_cfg: dict[str, Any] = dict(amnezia_raw) if isinstance(amnezia_raw, Mapping) else {}
             current_subnet_raw = amnezia_cfg.get("subnet")
@@ -477,10 +479,20 @@ class ApplyEngine:
 
             # 4a. Sync domain groups (full apply) — URL fetch failures must not break apply
             domain_groups_cfg = settings.get("domain_groups") or ()
+            active_domain_groups_cfg = [
+                g
+                for g in domain_groups_cfg
+                if isinstance(g, Mapping)
+                and (gid := str(g.get("id") or "").strip())
+                and (
+                    gid not in cascade.domain_groups
+                    or cascade.domain_groups[gid].effective_enabled
+                )
+            ]
             if reconcile_tunnels or fetch_missing_ipsets:
                 try:
                     dg_statuses = self._domain_group_manager.ensure_all_groups(
-                        domain_groups_cfg,
+                        active_domain_groups_cfg,
                         fetch_missing=fetch_missing_ipsets,
                     )
                     for gid, dg_status in dg_statuses.items():
@@ -494,12 +506,23 @@ class ApplyEngine:
 
             # 4b. Sync ipsets (full apply) or reuse current runtime statuses (fast routing-only path)
             ipsets_cfg = settings.get("ipsets") or []
+            active_ipsets_cfg = [
+                item
+                for item in ipsets_cfg
+                if isinstance(item, Mapping)
+                and (sid := str(item.get("id") or "").strip())
+                and (sid not in cascade.ipsets or cascade.ipsets[sid].effective_enabled)
+            ]
             if reconcile_tunnels or fetch_missing_ipsets:
-                raw_statuses = self._ipset_manager.ensure_all_ipsets(
+                updated_statuses = self._ipset_manager.ensure_all_ipsets(
                     resolved_container,
-                    ipsets_cfg,
+                    active_ipsets_cfg,
                     fetch_missing=fetch_missing_ipsets,
                 )
+                raw_statuses = {
+                    **self._ipset_manager.get_all_statuses(),
+                    **updated_statuses,
+                }
             else:
                 raw_statuses = self._ipset_manager.get_all_statuses()
 
@@ -586,12 +609,12 @@ class ApplyEngine:
             )
             pre_flush_stats = _serialize_counters(pre_flush_counters)
 
-            # 9. Destroy orphaned mynet_* ipsets AFTER iptables rules no longer reference them
+            # 9. Destroy orphaned and inactive mynet_* ipsets AFTER iptables rules no longer reference them
             if reconcile_tunnels:
                 active_ipset_ids = [
-                    str(item["id"])
-                    for item in ipsets_cfg
-                    if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
+                    str(item["id"]).strip()
+                    for item in active_ipsets_cfg
+                    if isinstance(item.get("id"), str) and item["id"].strip()
                 ]
                 try:
                     self._ipset_manager.cleanup_unused_ipsets(
@@ -607,7 +630,7 @@ class ApplyEngine:
             if reconcile_tunnels:
                 try:
                     domains_map = self._domain_group_manager.get_all_domains_map(
-                        domain_groups_cfg
+                        active_domain_groups_cfg
                     )
                     dns_status = self._dns_manager.apply_dns(
                         resolved_container,

@@ -299,6 +299,7 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                 {
                     "id": "set_legacy",
                     "name": "Legacy Static",
+                    "enabled": True,
                     "mode": "static",
                     "urls": ["https://example.invalid/list.txt"],
                     "manual_entries": ["203.0.113.10"],
@@ -891,6 +892,7 @@ class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
                 {
                     "id": "set_yt_dyn",
                     "name": "YouTube Dyn",
+                    "enabled": True,
                     "mode": "dynamic",
                     "urls": [],
                     "manual_entries": [],
@@ -948,9 +950,11 @@ class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
                     config=_make_interface_config(),
                 ),
                 lambda: store.get_table("tbl_missing"),
+                lambda: store.toggle_table("tbl_missing"),
                 lambda: store.update_table("tbl_missing", name="X", interface_ids=["if_1"]),
                 lambda: store.delete_table("tbl_missing"),
                 lambda: store.get_ipset("set_missing"),
+                lambda: store.toggle_ipset("set_missing"),
                 lambda: store.update_ipset(
                     "set_missing",
                     name="X",
@@ -958,11 +962,15 @@ class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
                 ),
                 lambda: store.delete_ipset("set_missing"),
                 lambda: store.get_domain_group("dg_missing"),
+                lambda: store.toggle_domain_group("dg_missing"),
                 lambda: store.update_domain_group(
                     "dg_missing",
                     {"name": "X", "manual_domains": ["example.com"]},
                 ),
                 lambda: store.delete_domain_group("dg_missing"),
+                lambda: store.get_client("client_missing"),
+                lambda: store.toggle_client("client_missing"),
+                lambda: store.set_client_admin("client_missing", True),
                 lambda: store.get_route("route_missing"),
                 lambda: store.get_route_warnings("route_missing"),
                 lambda: store.toggle_route("route_missing"),
@@ -1018,6 +1026,471 @@ class SettingsStoreCrudAndIntegrityTests(unittest.TestCase):
                 "rx_bytes",
             ):
                 self.assertNotIn(forbidden, raw_text)
+
+
+class SettingsStoreToggleAndAdminTests(unittest.TestCase):
+    """Tests for entity enabled flags, toggle_* methods, legacy loading, and admin safeguards."""
+
+    def test_legacy_settings_defaults_duplicate_admin_dedup_and_invalid_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            settings_path = Path(tmp_dir) / "settings.json"
+            legacy_doc: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "amnezia": {
+                    "container_name": "amnezia-awg2",
+                    "interface": "awg0",
+                    "gateway_ip": "10.8.1.1",
+                    "subnet": "10.8.1.0/24",
+                    "dns_ip": "10.8.1.1",
+                    "config_dir": "/opt/amnezia/awg",
+                    "last_sync_at": "",
+                },
+                "clients": [
+                    {
+                        "id": "c_legacy",
+                        "public_key": KEY_PUB,
+                        "name": "Телефон",
+                        "ip": "10.8.1.2",
+                        "present_in_amnezia": True,
+                    }
+                ],
+                "interfaces": [
+                    {
+                        "id": "if_1",
+                        "name": "EU-1",
+                        "linux_iface": "mynet0",
+                        "enabled": True,
+                        "protocol": "awg1",
+                        "ping_target": None,
+                        "config": _make_interface_config("10.9.0.2/32"),
+                    }
+                ],
+                "tables": [
+                    {
+                        "id": "tbl_legacy",
+                        "name": "Legacy Table",
+                        "interface_ids": ["if_1"],
+                    }
+                ],
+                "domain_groups": [
+                    {
+                        "id": "dg_legacy",
+                        "name": "Legacy DG",
+                        "urls": [],
+                        "manual_domains": ["example.com"],
+                    }
+                ],
+                "ipsets": [
+                    {
+                        "id": "set_legacy",
+                        "name": "Legacy Set",
+                        "urls": [],
+                        "manual_entries": ["203.0.113.10"],
+                    }
+                ],
+                "routes": [],
+            }
+            settings_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
+
+            store = SettingsStore(settings_path)
+            self.assertIs(store.get_table("tbl_legacy")["enabled"], True)
+            self.assertIs(store.get_domain_group("dg_legacy")["enabled"], True)
+            self.assertIs(store.get_ipset("set_legacy")["enabled"], True)
+            self.assertEqual(
+                store.get_client("c_legacy"),
+                {
+                    "id": "c_legacy",
+                    "public_key": KEY_PUB,
+                    "name": "Телефон",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
+                },
+            )
+            self.assertIsNone(store.get_active_admin_client_id())
+
+            # Duplicate is_admin on disk: keeps first live+enabled admin
+            dup_live_doc = json.loads(json.dumps(legacy_doc))
+            dup_live_doc["clients"] = [
+                {
+                    "id": "c_removed",
+                    "public_key": KEY_PRIV,
+                    "name": "Removed",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": False,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+                {
+                    "id": "c_disabled",
+                    "public_key": KEY_PUB,
+                    "name": "Disabled",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,
+                    "enabled": False,
+                    "is_admin": True,
+                },
+                {
+                    "id": "c_live_1",
+                    "public_key": KEY_PSK,
+                    "name": "Live 1",
+                    "ip": "10.8.1.4",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+                {
+                    "id": "c_live_2",
+                    "public_key": KEY_PSK,
+                    "name": "Live 2",
+                    "ip": "10.8.1.5",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+            ]
+            settings_path.write_text(json.dumps(dup_live_doc), encoding="utf-8")
+            store_dup_live = SettingsStore(settings_path)
+            admins = [c["id"] for c in store_dup_live.list_clients() if c["is_admin"]]
+            self.assertEqual(admins, ["c_live_1"])
+            self.assertEqual(store_dup_live.get_active_admin_client_id(), "c_live_1")
+
+            # Duplicate is_admin when none are live+enabled: keeps first in list
+            dup_none_live_doc = json.loads(json.dumps(legacy_doc))
+            dup_none_live_doc["clients"] = [
+                {
+                    "id": "c_removed_1",
+                    "public_key": KEY_PRIV,
+                    "name": "Removed 1",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": False,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+                {
+                    "id": "c_disabled_2",
+                    "public_key": KEY_PUB,
+                    "name": "Disabled 2",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,
+                    "enabled": False,
+                    "is_admin": True,
+                },
+            ]
+            settings_path.write_text(json.dumps(dup_none_live_doc), encoding="utf-8")
+            store_dup_none = SettingsStore(settings_path)
+            admins_none = [c["id"] for c in store_dup_none.list_clients() if c["is_admin"]]
+            self.assertEqual(admins_none, ["c_removed_1"])
+            self.assertIsNone(store_dup_none.get_active_admin_client_id())
+
+            # Non-boolean enabled in tables / domain_groups / ipsets / clients fails on load
+            for section, field, bad_val in (
+                ("tables", "enabled", "yes"),
+                ("tables", "enabled", None),
+                ("domain_groups", "enabled", 1),
+                ("ipsets", "enabled", "false"),
+                ("clients", "enabled", "yes"),
+                ("clients", "is_admin", 1),
+            ):
+                with self.subTest(section=section, field=field, bad_val=bad_val):
+                    broken = json.loads(json.dumps(legacy_doc))
+                    broken[section][0][field] = bad_val
+                    settings_path.write_text(json.dumps(broken), encoding="utf-8")
+                    with self.assertRaises(BadRequestError) as ctx:
+                        SettingsStore(settings_path)
+                    self.assertEqual(ctx.exception.http_status, 400)
+
+    def test_toggle_table_domain_group_and_ipset_and_update_preserves_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            settings_path = Path(tmp_dir) / "settings.json"
+            store = SettingsStore(settings_path)
+            iface, _ = store.create_interface(
+                name="EU-1",
+                protocol="awg1",
+                config=_make_interface_config("10.9.0.2/32"),
+            )
+
+            # Tables: default enabled=True, explicit enabled=False, toggle, update preserves
+            tbl = store.create_table(name="Pool A", interface_ids=[iface["id"]])
+            self.assertIs(tbl["enabled"], True)
+
+            tbl_off = store.create_table(
+                name="Pool B",
+                interface_ids=[iface["id"]],
+                enabled=False,
+            )
+            self.assertIs(tbl_off["enabled"], False)
+
+            toggled = store.toggle_table(tbl["id"])
+            self.assertIs(toggled["enabled"], False)
+            self.assertIs(store.toggle_table(tbl["id"])["enabled"], True)
+            self.assertIs(store.toggle_table(tbl["id"], enabled=False)["enabled"], False)
+            self.assertIs(store.toggle_table(tbl["id"], enabled=False)["enabled"], False)
+
+            # update_table without enabled preserves False; explicit True enables it
+            upd_tbl = store.update_table(
+                tbl["id"],
+                name="Pool A Renamed",
+                interface_ids=[iface["id"]],
+            )
+            self.assertIs(upd_tbl["enabled"], False)
+            upd_tbl_on = store.update_table(
+                tbl["id"],
+                name="Pool A Enabled",
+                interface_ids=[iface["id"]],
+                enabled=True,
+            )
+            self.assertIs(upd_tbl_on["enabled"], True)
+
+            with self.assertRaises(BadRequestError):
+                store.toggle_table(tbl["id"], enabled="yes")  # type: ignore[arg-type]
+
+            # Domain groups: default True, explicit False, toggle, update preserves when omitted/None
+            dg = store.create_domain_group(
+                {"id": "dg_video", "name": "Video", "manual_domains": ["youtube.com"]}
+            )
+            self.assertIs(dg["enabled"], True)
+            dg_off = store.create_domain_group(
+                {
+                    "id": "dg_paused",
+                    "name": "Paused",
+                    "manual_domains": ["example.org"],
+                    "enabled": False,
+                }
+            )
+            self.assertIs(dg_off["enabled"], False)
+
+            self.assertIs(store.toggle_domain_group("dg_video")["enabled"], False)
+            self.assertIs(store.toggle_domain_group("dg_video", enabled=True)["enabled"], True)
+            self.assertIs(store.toggle_domain_group("dg_video", enabled=False)["enabled"], False)
+
+            upd_dg_omit = store.update_domain_group(
+                "dg_video",
+                {"name": "Video Renamed", "manual_domains": ["youtu.be"]},
+            )
+            self.assertIs(upd_dg_omit["enabled"], False)
+            upd_dg_none = store.update_domain_group(
+                "dg_video",
+                {"name": "Video Still Off", "manual_domains": ["youtu.be"], "enabled": None},
+            )
+            self.assertIs(upd_dg_none["enabled"], False)
+            upd_dg_on = store.update_domain_group(
+                "dg_video",
+                {"name": "Video On", "manual_domains": ["youtu.be"], "enabled": True},
+            )
+            self.assertIs(upd_dg_on["enabled"], True)
+
+            with self.assertRaises(BadRequestError):
+                store.toggle_domain_group("dg_video", enabled=1)  # type: ignore[arg-type]
+
+            # Ipsets (static & dynamic): default True, explicit False, toggle, update preserves
+            ipset_static = store.create_ipset(
+                name="Static Set",
+                manual_entries=["203.0.113.10"],
+                ipset_id="set_static",
+            )
+            self.assertIs(ipset_static["enabled"], True)
+
+            ipset_dyn = store.create_ipset(
+                name="Dynamic Set",
+                mode="dynamic",
+                domain_group_ids=["dg_video"],
+                ipset_id="set_dyn",
+                enabled=False,
+            )
+            self.assertIs(ipset_dyn["enabled"], False)
+
+            self.assertIs(store.toggle_ipset("set_static")["enabled"], False)
+            self.assertIs(store.toggle_ipset("set_static")["enabled"], True)
+            self.assertIs(store.toggle_ipset("set_static", enabled=False)["enabled"], False)
+
+            upd_set = store.update_ipset(
+                "set_static",
+                name="Static Updated",
+                manual_entries=["203.0.113.11"],
+            )
+            self.assertIs(upd_set["enabled"], False)
+            upd_set_on = store.update_ipset(
+                "set_static",
+                name="Static Re-enabled",
+                manual_entries=["203.0.113.11"],
+                enabled=True,
+            )
+            self.assertIs(upd_set_on["enabled"], True)
+
+            with self.assertRaises(BadRequestError):
+                store.toggle_ipset("set_static", enabled="false")  # type: ignore[arg-type]
+
+            # Reload from disk confirms persistence
+            reloaded = SettingsStore(settings_path)
+            self.assertEqual(reloaded.get_snapshot(), store.get_snapshot())
+            self.assertIs(reloaded.get_table(tbl_off["id"])["enabled"], False)
+            self.assertIs(reloaded.get_domain_group("dg_paused")["enabled"], False)
+            self.assertIs(reloaded.get_ipset("set_dyn")["enabled"], False)
+
+    def test_client_admin_role_and_toggle_client_safeguards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            settings_path = Path(tmp_dir) / "settings.json"
+            store = SettingsStore(settings_path)
+
+            base_clients = [
+                {
+                    "id": "c_laptop",
+                    "public_key": KEY_PRIV,
+                    "name": "Ноутбук",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "c_phone",
+                    "public_key": KEY_PUB,
+                    "name": "Телефон",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "c_tablet",
+                    "public_key": KEY_PSK,
+                    "name": "Планшет",
+                    "ip": "10.8.1.4",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "c_removed",
+                    "public_key": KEY_PSK,
+                    "name": "Удалённый",
+                    "ip": "10.8.1.5",
+                    "present_in_amnezia": False,
+                },
+            ]
+            store.update_amnezia_and_clients(
+                amnezia={"container_name": "amnezia-awg2"},
+                clients=base_clients,
+            )
+
+            # Deepcopy isolation on get_client
+            fetched = store.get_client("c_laptop")
+            self.assertIs(fetched["enabled"], True)
+            self.assertIs(fetched["is_admin"], False)
+            fetched["is_admin"] = True
+            self.assertIs(store.get_client("c_laptop")["is_admin"], False)
+            self.assertIsNone(store.get_active_admin_client_id())
+
+            # 1. Cannot disable any client without an assigned active admin (409 ADMIN_NOT_ASSIGNED)
+            with self.assertRaises(ConflictError) as ctx_no_admin:
+                store.toggle_client("c_phone")
+            self.assertEqual(ctx_no_admin.exception.http_status, 409)
+            self.assertEqual(ctx_no_admin.exception.code, "ADMIN_NOT_ASSIGNED")
+            self.assertEqual(ctx_no_admin.exception.details, {"client_id": "c_phone"})
+
+            # Non-bool is_admin or enabled rejected with 400
+            for bad_bool in ("true", 1, 0, None):
+                with self.subTest(bad_is_admin=bad_bool):
+                    with self.assertRaises(BadRequestError) as ctx_bad_admin:
+                        store.set_client_admin("c_laptop", bad_bool)  # type: ignore[arg-type]
+                    self.assertEqual(ctx_bad_admin.exception.http_status, 400)
+                    self.assertEqual(ctx_bad_admin.exception.details.get("field"), "is_admin")
+
+            with self.assertRaises(BadRequestError):
+                store.toggle_client("c_phone", enabled="false")  # type: ignore[arg-type]
+
+            # 2. Cannot assign removed client as admin (400 INVALID_ADMIN_CLIENT)
+            with self.assertRaises(BadRequestError) as ctx_removed:
+                store.set_client_admin("c_removed", True)
+            self.assertEqual(ctx_removed.exception.http_status, 400)
+            self.assertEqual(ctx_removed.exception.code, "INVALID_ADMIN_CLIENT")
+            self.assertEqual(ctx_removed.exception.details["present_in_amnezia"], False)
+
+            # 3. Assign c_laptop as admin
+            admin_rec = store.set_client_admin("c_laptop", True)
+            self.assertIs(admin_rec["is_admin"], True)
+            self.assertEqual(store.get_active_admin_client_id(), "c_laptop")
+
+            # 4. Cannot disable admin itself (409 CANNOT_DISABLE_ADMIN)
+            with self.assertRaises(ConflictError) as ctx_self:
+                store.toggle_client("c_laptop")
+            self.assertEqual(ctx_self.exception.http_status, 409)
+            self.assertEqual(ctx_self.exception.code, "CANNOT_DISABLE_ADMIN")
+            self.assertEqual(
+                ctx_self.exception.details,
+                {"client_id": "c_laptop", "admin_client_id": "c_laptop"},
+            )
+            # Idempotent enable=True on admin succeeds
+            self.assertIs(store.toggle_client("c_laptop", enabled=True)["enabled"], True)
+
+            # 5. Disable another client c_phone succeeds and persists
+            disabled_phone = store.toggle_client("c_phone")
+            self.assertIs(disabled_phone["enabled"], False)
+            self.assertIs(SettingsStore(settings_path).get_client("c_phone")["enabled"], False)
+
+            # 6. Cannot assign disabled client as admin (400 INVALID_ADMIN_CLIENT)
+            with self.assertRaises(BadRequestError) as ctx_dis_admin:
+                store.set_client_admin("c_phone", True)
+            self.assertEqual(ctx_dis_admin.exception.http_status, 400)
+            self.assertEqual(ctx_dis_admin.exception.code, "INVALID_ADMIN_CLIENT")
+            self.assertEqual(ctx_dis_admin.exception.details["enabled"], False)
+
+            # 7. Cannot revoke admin role while any client is disabled
+            with self.assertRaises(ConflictError) as ctx_revoke:
+                store.set_client_admin("c_laptop", False)
+            self.assertEqual(ctx_revoke.exception.http_status, 409)
+            self.assertEqual(
+                ctx_revoke.exception.code,
+                "ADMIN_REQUIRED_WHILE_CLIENTS_DISABLED",
+            )
+            self.assertEqual(ctx_revoke.exception.details, {"client_id": "c_laptop"})
+
+            # Setting is_admin=False on a non-admin is a safe no-op even with disabled clients
+            self.assertIs(store.set_client_admin("c_tablet", False)["is_admin"], False)
+
+            # 8. Transfer admin role to c_tablet -> auto-clears is_admin on c_laptop
+            new_admin = store.set_client_admin("c_tablet", True)
+            self.assertIs(new_admin["is_admin"], True)
+            self.assertIs(store.get_client("c_laptop")["is_admin"], False)
+            self.assertEqual(store.get_active_admin_client_id(), "c_tablet")
+
+            # 9. Sync without enabled/is_admin fields preserves existing flags
+            store.update_amnezia_and_clients(
+                amnezia={"last_sync_at": "2026-03-01T00:00:00Z"},
+                clients=base_clients,
+            )
+            self.assertIs(store.get_client("c_tablet")["is_admin"], True)
+            self.assertIs(store.get_client("c_phone")["enabled"], False)
+
+            # 10. Previous admin becomes present_in_amnezia=False -> no active admin
+            clients_admin_gone = json.loads(json.dumps(base_clients))
+            for c in clients_admin_gone:
+                if c["id"] == "c_tablet":
+                    c["present_in_amnezia"] = False
+            store.update_amnezia_and_clients(
+                amnezia={"last_sync_at": "2026-03-01T01:00:00Z"},
+                clients=clients_admin_gone,
+            )
+            self.assertIs(store.get_client("c_tablet")["is_admin"], True)
+            self.assertIsNone(store.get_active_admin_client_id())
+
+            # Cannot disable c_laptop while admin is missing in Amnezia
+            with self.assertRaises(ConflictError) as ctx_gone:
+                store.toggle_client("c_laptop", enabled=False)
+            self.assertEqual(ctx_gone.exception.http_status, 409)
+            self.assertEqual(ctx_gone.exception.code, "ADMIN_NOT_ASSIGNED")
+
+            # Re-enabling disabled c_phone is ALWAYS allowed even without active admin
+            reenabled_phone = store.toggle_client("c_phone")
+            self.assertIs(reenabled_phone["enabled"], True)
+
+            # Assigning c_laptop as admin auto-clears is_admin from removed c_tablet
+            store.set_client_admin("c_laptop", True)
+            self.assertIs(store.get_client("c_laptop")["is_admin"], True)
+            self.assertIs(store.get_client("c_tablet")["is_admin"], False)
+            self.assertEqual(store.get_active_admin_client_id(), "c_laptop")
+
+            # 11. Now that all clients are enabled, revoking admin role succeeds
+            revoked = store.set_client_admin("c_laptop", False)
+            self.assertIs(revoked["is_admin"], False)
+            self.assertIsNone(store.get_active_admin_client_id())
+            self.assertIsNone(SettingsStore(settings_path).get_active_admin_client_id())
 
 
 class SettingsStoreConcurrencyTests(unittest.TestCase):

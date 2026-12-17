@@ -635,6 +635,8 @@ class TestMyNetAPI(unittest.TestCase):
             ("GET", "/api/metrics/history"),
             ("GET", "/api/clients"),
             ("POST", "/api/clients/sync"),
+            ("PATCH", "/api/clients/cli_1/toggle"),
+            ("PATCH", "/api/clients/cli_1/admin"),
             ("GET", "/api/interfaces"),
             ("POST", "/api/interfaces"),
             ("PUT", "/api/interfaces/if_1"),
@@ -643,10 +645,13 @@ class TestMyNetAPI(unittest.TestCase):
             ("GET", "/api/tables"),
             ("POST", "/api/tables"),
             ("PUT", "/api/tables/tbl_1"),
+            ("PATCH", "/api/tables/tbl_1/toggle"),
             ("DELETE", "/api/tables/tbl_1"),
+            ("PATCH", "/api/domain-groups/dg_1/toggle"),
             ("GET", "/api/ipsets"),
             ("POST", "/api/ipsets"),
             ("PUT", "/api/ipsets/set_1"),
+            ("PATCH", "/api/ipsets/set_1/toggle"),
             ("POST", "/api/ipsets/set_1/refresh"),
             ("DELETE", "/api/ipsets/set_1"),
             ("GET", "/api/routes"),
@@ -894,6 +899,7 @@ class TestMyNetAPI(unittest.TestCase):
                 "online": 1,
                 "present_in_amnezia": 1,
                 "removed_in_amnezia": 1,
+                "disabled": 0,
             },
         )
         self.assertGreaterEqual(len(dash["routes"]), 2)  # direct + local
@@ -1891,7 +1897,7 @@ class TestMyNetAPI(unittest.TestCase):
         _, cookie = self._login()
         self.health_monitor.run_once()
 
-        # Table 1: only disabled interface -> kill_switch_active = True
+        # Table 1: only manually disabled interface -> cascade paused (kill_switch_active = False)
         r_tbl_ks = self._request(
             "POST",
             "/api/tables",
@@ -1904,6 +1910,10 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(r_tbl_ks.status, 201)
         tbl_ks_id = r_tbl_ks.json()["table"]["id"]
         self.assertTrue(r_tbl_ks.json()["apply"]["ok"])
+        self.assertTrue(r_tbl_ks.json()["table"]["enabled"])
+        self.assertFalse(r_tbl_ks.json()["table"]["effective_enabled"])
+        self.assertTrue(r_tbl_ks.json()["table"]["cascade_disabled"])
+        self.assertEqual(r_tbl_ks.json()["table"]["disabled_reasons"], ["no_enabled_interfaces"])
 
         # Table 2: online + disabled interface -> online_count = 1, kill_switch_active = False
         r_tbl_ok = self._request(
@@ -1918,24 +1928,57 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(r_tbl_ok.status, 201)
         tbl_ok_id = r_tbl_ok.json()["table"]["id"]
 
-        # GET /api/tables verifies interfaces enrichment, online_count and kill_switch_active
+        # Table 3: enabled interface that is OFFLINE -> emergency kill_switch_active = True
+        iface_offline, _ = self.store.create_interface(
+            name="Offline Tunnel",
+            protocol="awg1",
+            config=_sample_interface_config(
+                address="10.9.50.2/32",
+                endpoint_host="198.51.100.50",
+                key_seed="Q",
+            ),
+            enabled=True,
+        )
+        r_tbl_offline = self._request(
+            "POST",
+            "/api/tables",
+            json_body={
+                "name": "Emergency Pool",
+                "interface_ids": [iface_offline["id"]],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl_offline.status, 201)
+        tbl_offline_id = r_tbl_offline.json()["table"]["id"]
+
+        # GET /api/tables verifies interfaces enrichment, online_count, cascade fields & kill_switch_active
         list_resp = self._request("GET", "/api/tables", cookie=cookie)
         self.assertEqual(list_resp.status, 200)
         tables_by_id = {t["id"]: t for t in list_resp.json()["tables"]}
 
         self.assertEqual(tables_by_id[tbl_ks_id]["online_count"], 0)
-        self.assertTrue(tables_by_id[tbl_ks_id]["kill_switch_active"])
+        self.assertFalse(tables_by_id[tbl_ks_id]["kill_switch_active"])
+        self.assertFalse(tables_by_id[tbl_ks_id]["effective_enabled"])
+        self.assertTrue(tables_by_id[tbl_ks_id]["cascade_disabled"])
+        self.assertEqual(tables_by_id[tbl_ks_id]["disabled_reasons"], ["no_enabled_interfaces"])
         self.assertEqual(tables_by_id[tbl_ks_id]["interfaces"][0]["status"], "DISABLED")
+
+        self.assertEqual(tables_by_id[tbl_offline_id]["online_count"], 0)
+        self.assertTrue(tables_by_id[tbl_offline_id]["effective_enabled"])
+        self.assertFalse(tables_by_id[tbl_offline_id]["cascade_disabled"])
+        self.assertTrue(tables_by_id[tbl_offline_id]["kill_switch_active"])
+        self.assertEqual(tables_by_id[tbl_offline_id]["interfaces"][0]["status"], "OFFLINE")
 
         self.assertEqual(tables_by_id[tbl_ok_id]["online_count"], 1)
         self.assertFalse(tables_by_id[tbl_ok_id]["kill_switch_active"])
+        self.assertTrue(tables_by_id[tbl_ok_id]["effective_enabled"])
         ok_iface_statuses = {
             item["id"]: item["status"] for item in tables_by_id[tbl_ok_id]["interfaces"]
         }
         self.assertEqual(ok_iface_statuses[self.iface_online["id"]], "ONLINE")
         self.assertEqual(ok_iface_statuses[self.iface_disabled["id"]], "DISABLED")
 
-        # Toggle online interface off -> Active Pool switches to kill_switch_active=True immediately
+        # Toggle online interface off -> Active Pool enters cascade pause (kill_switch_active=False)
         self.assertEqual(
             self._request(
                 "PATCH",
@@ -1948,7 +1991,20 @@ class TestMyNetAPI(unittest.TestCase):
         list_after_toggle = self._request("GET", "/api/tables", cookie=cookie)
         t_after = {t["id"]: t for t in list_after_toggle.json()["tables"]}[tbl_ok_id]
         self.assertEqual(t_after["online_count"], 0)
-        self.assertTrue(t_after["kill_switch_active"])
+        self.assertFalse(t_after["effective_enabled"])
+        self.assertTrue(t_after["cascade_disabled"])
+        self.assertEqual(t_after["disabled_reasons"], ["no_enabled_interfaces"])
+        self.assertFalse(t_after["kill_switch_active"])
+
+        # Clean up extra emergency table & interface
+        self.assertEqual(
+            self._request("DELETE", f"/api/tables/{tbl_offline_id}", cookie=cookie).status,
+            200,
+        )
+        self.assertEqual(
+            self._request("DELETE", f"/api/interfaces/{iface_offline['id']}", cookie=cookie).status,
+            200,
+        )
 
         # Re-enable online interface
         self.assertEqual(
@@ -4387,6 +4443,1039 @@ class TestMyNetAPI(unittest.TestCase):
         rows_plural = list(csv.reader(io.StringIO(csv_plural.body.decode("utf-8-sig"))))
         self.assertEqual(len(rows_plural), 3)  # header + 2 filtered rows
         self.assertEqual([row[2] for row in rows_plural[1:]], ["eu.example", "us.example"])
+
+    # ------------------------------------------------------------------
+    # Sprint 20: ADR-009 entity toggle, non-destructive cascade & client admin
+    # ------------------------------------------------------------------
+
+    def test_tables_toggle_and_right_branch_cascade(self) -> None:
+        _, cookie = self._login()
+        self.health_monitor.run_once()
+
+        # Enabled interface with no live peer -> OFFLINE (emergency Kill-Switch when table enabled)
+        iface_offline, _ = self.store.create_interface(
+            name="Offline Upstream",
+            protocol="awg1",
+            config=_sample_interface_config(
+                address="10.9.60.2/32",
+                endpoint_host="198.51.100.60",
+                key_seed="M",
+            ),
+            enabled=True,
+        )
+
+        # Verify interface cascade fields in GET /api/interfaces
+        iface_list = self._request("GET", "/api/interfaces", cookie=cookie).json()["interfaces"]
+        ifaces_by_id = {item["id"]: item for item in iface_list}
+        self.assertTrue(ifaces_by_id[self.iface_online["id"]]["effective_enabled"])
+        self.assertFalse(ifaces_by_id[self.iface_online["id"]]["cascade_disabled"])
+        self.assertEqual(ifaces_by_id[self.iface_online["id"]]["disabled_reasons"], [])
+        self.assertFalse(ifaces_by_id[self.iface_disabled["id"]]["effective_enabled"])
+        self.assertEqual(ifaces_by_id[self.iface_disabled["id"]]["disabled_reasons"], ["manual"])
+
+        tbl_emerg_resp = self._request(
+            "POST",
+            "/api/tables",
+            json_body={"name": "Emergency Table", "interface_ids": [iface_offline["id"]]},
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_emerg_resp.status, 201)
+        tbl_emerg_id = tbl_emerg_resp.json()["table"]["id"]
+
+        tbl_live_resp = self._request(
+            "POST",
+            "/api/tables",
+            json_body={"name": "Live Table", "interface_ids": [self.iface_online["id"]]},
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_live_resp.status, 201)
+        tbl_live_id = tbl_live_resp.json()["table"]["id"]
+
+        route_emerg = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Route Emergency",
+                "priority": 10,
+                "action": "table",
+                "table_id": tbl_emerg_id,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(route_emerg.status, 201)
+        r_emerg_id = route_emerg.json()["route"]["id"]
+        self.assertTrue(route_emerg.json()["route"]["effective_enabled"])
+        self.assertFalse(route_emerg.json()["route"]["cascade_disabled"])
+        self.assertEqual(route_emerg.json()["route"]["disabled_reasons"], [])
+
+        route_live = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Route Live",
+                "priority": 20,
+                "action": "table",
+                "table_id": tbl_live_id,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(route_live.status, 201)
+        r_live_id = route_live.json()["route"]["id"]
+
+        # Initially tbl_emerg has kill_switch_active=True (enabled, OFFLINE tunnel)
+        tables_before = {
+            t["id"]: t for t in self._request("GET", "/api/tables", cookie=cookie).json()["tables"]
+        }
+        self.assertTrue(tables_before[tbl_emerg_id]["kill_switch_active"])
+        self.assertTrue(tables_before[tbl_emerg_id]["effective_enabled"])
+
+        # PATCH /api/tables/{id}/toggle -> False: disables table, clears kill_switch_active, pauses route
+        toggle_off = self._request(
+            "PATCH",
+            f"/api/tables/{tbl_emerg_id}/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(toggle_off.status, 200)
+        off_body = toggle_off.json()
+        self.assertFalse(off_body["table"]["enabled"])
+        self.assertFalse(off_body["table"]["effective_enabled"])
+        self.assertFalse(off_body["table"]["cascade_disabled"])
+        self.assertEqual(off_body["table"]["disabled_reasons"], ["manual"])
+        self.assertTrue(off_body["apply"]["ok"])
+
+        tables_after_off = {
+            t["id"]: t for t in self._request("GET", "/api/tables", cookie=cookie).json()["tables"]
+        }
+        self.assertFalse(tables_after_off[tbl_emerg_id]["enabled"])
+        self.assertFalse(tables_after_off[tbl_emerg_id]["effective_enabled"])
+        self.assertFalse(tables_after_off[tbl_emerg_id]["kill_switch_active"])
+        self.assertEqual(tables_after_off[tbl_emerg_id]["disabled_reasons"], ["manual"])
+
+        routes_after_off = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_after_off[r_emerg_id]["enabled"])
+        self.assertFalse(routes_after_off[r_emerg_id]["effective_enabled"])
+        self.assertTrue(routes_after_off[r_emerg_id]["cascade_disabled"])
+        self.assertEqual(routes_after_off[r_emerg_id]["disabled_reasons"], ["table_disabled"])
+        self.assertTrue(routes_after_off[r_live_id]["effective_enabled"])
+
+        # PATCH /api/tables/{id}/toggle with empty body -> inverts False -> True and auto-restores route
+        toggle_on = self._request(
+            "PATCH",
+            f"/api/tables/{tbl_emerg_id}/toggle",
+            cookie=cookie,
+        )
+        self.assertEqual(toggle_on.status, 200)
+        self.assertTrue(toggle_on.json()["table"]["enabled"])
+        self.assertTrue(toggle_on.json()["table"]["effective_enabled"])
+        self.assertEqual(toggle_on.json()["table"]["disabled_reasons"], [])
+
+        routes_after_on = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_after_on[r_emerg_id]["effective_enabled"])
+        self.assertFalse(routes_after_on[r_emerg_id]["cascade_disabled"])
+        self.assertEqual(routes_after_on[r_emerg_id]["disabled_reasons"], [])
+
+        # Turning off the tunnel cascades to tbl_live (no_enabled_interfaces) and route_live (table_disabled)
+        iface_off = self._request(
+            "PATCH",
+            f"/api/interfaces/{self.iface_online['id']}/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(iface_off.status, 200)
+        self.assertFalse(iface_off.json()["interface"]["effective_enabled"])
+        self.assertEqual(iface_off.json()["interface"]["disabled_reasons"], ["manual"])
+
+        tables_after_iface_off = {
+            t["id"]: t for t in self._request("GET", "/api/tables", cookie=cookie).json()["tables"]
+        }
+        self.assertTrue(tables_after_iface_off[tbl_live_id]["cascade_disabled"])
+        self.assertFalse(tables_after_iface_off[tbl_live_id]["effective_enabled"])
+        self.assertFalse(tables_after_iface_off[tbl_live_id]["kill_switch_active"])
+        self.assertEqual(
+            tables_after_iface_off[tbl_live_id]["disabled_reasons"],
+            ["no_enabled_interfaces"],
+        )
+        routes_after_iface_off = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_after_iface_off[r_live_id]["cascade_disabled"])
+        self.assertEqual(routes_after_iface_off[r_live_id]["disabled_reasons"], ["table_disabled"])
+
+        # Re-enable tunnel -> table and route recover automatically
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                f"/api/interfaces/{self.iface_online['id']}/toggle",
+                json_body={"enabled": True},
+                cookie=cookie,
+            ).status,
+            200,
+        )
+        routes_recovered = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_recovered[r_live_id]["effective_enabled"])
+        self.assertFalse(routes_recovered[r_live_id]["cascade_disabled"])
+
+        # 404 on unknown table & 400 on non-bool enabled
+        self.assertEqual(
+            self._request("PATCH", "/api/tables/tbl_missing/toggle", cookie=cookie).status,
+            404,
+        )
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                f"/api/tables/{tbl_live_id}/toggle",
+                json_body={"enabled": "yes"},
+                cookie=cookie,
+            ).status,
+            400,
+        )
+
+    def test_domain_groups_toggle_auto_flush_and_left_branch_cascade(self) -> None:
+        _, cookie = self._login()
+
+        # Create 2 domain groups and 2 dynamic ipsets (one single-group, one multi-group)
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/domain-groups",
+                json_body={
+                    "id": "dg_alpha",
+                    "name": "Alpha",
+                    "manual_domains": ["alpha.example.com"],
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/domain-groups",
+                json_body={
+                    "id": "dg_beta",
+                    "name": "Beta",
+                    "manual_domains": ["beta.example.com"],
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "dyn_alpha",
+                    "name": "Dyn Alpha Only",
+                    "mode": "dynamic",
+                    "domain_group_ids": ["dg_alpha"],
+                    "dynamic_ttl": 3600,
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "dyn_combo",
+                    "name": "Dyn Combo",
+                    "mode": "dynamic",
+                    "domain_group_ids": ["dg_alpha", "dg_beta"],
+                    "dynamic_ttl": 3600,
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+
+        # Enable DNS so dnsmasq config is generated and verified
+        self.assertEqual(
+            self._request("PUT", "/api/dns", json_body={"enabled": True}, cookie=cookie).status,
+            200,
+        )
+        self.assertIn("alpha.example.com", self.runner.dnsmasq_conf)
+        self.assertIn("beta.example.com", self.runner.dnsmasq_conf)
+
+        r_alpha_resp = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Route Alpha",
+                "priority": 10,
+                "action": "direct",
+                "ipset_ids": ["dyn_alpha"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(r_alpha_resp.status, 201)
+        r_alpha_id = r_alpha_resp.json()["route"]["id"]
+
+        r_combo_resp = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Route Combo",
+                "priority": 20,
+                "action": "direct",
+                "ipset_ids": ["dyn_combo"],
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(r_combo_resp.status, 201)
+        r_combo_id = r_combo_resp.json()["route"]["id"]
+
+        # Simulate accumulated kernel entries in both dynamic ipsets
+        self.runner.ipset_counts["mynet_dyn_alpha"] = 14
+        self.runner.ipset_counts["mynet_dyn_combo"] = 9
+        cmd_idx = len(self.runner.commands)
+
+        # PATCH /api/domain-groups/dg_alpha/toggle -> False triggers auto-flush + apply + cascade pause
+        off_resp = self._request(
+            "PATCH",
+            "/api/domain-groups/dg_alpha/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(off_resp.status, 200)
+        off_data = off_resp.json()
+        self.assertFalse(off_data["domain_group"]["enabled"])
+        self.assertFalse(off_data["domain_group"]["effective_enabled"])
+        self.assertFalse(off_data["domain_group"]["cascade_disabled"])
+        self.assertEqual(off_data["domain_group"]["disabled_reasons"], ["manual"])
+        self.assertEqual(set(off_data["flushed_ipset_ids"]), {"dyn_alpha", "dyn_combo"})
+        self.assertTrue(off_data["apply"]["ok"])
+
+        new_cmds = self.runner.commands[cmd_idx:]
+        self.assertTrue(
+            any(cmd[-3:] == ["ipset", "flush", "mynet_dyn_alpha"] for cmd in new_cmds),
+            "Expected auto-flush of mynet_dyn_alpha on domain group disable",
+        )
+        self.assertTrue(
+            any(cmd[-3:] == ["ipset", "flush", "mynet_dyn_combo"] for cmd in new_cmds),
+            "Expected auto-flush of mynet_dyn_combo on domain group disable",
+        )
+        self.assertEqual(self.runner.ipset_counts["mynet_dyn_alpha"], 0)
+        self.assertEqual(self.runner.ipset_counts["mynet_dyn_combo"], 0)
+
+        # dnsmasq must drop alpha.example.com and keep beta.example.com
+        self.assertNotIn("alpha.example.com", self.runner.dnsmasq_conf)
+        self.assertIn("beta.example.com", self.runner.dnsmasq_conf)
+
+        # Verify GET /api/domain-groups, GET /api/ipsets and GET /api/routes cascade states
+        dg_map = {
+            g["id"]: g
+            for g in self._request("GET", "/api/domain-groups", cookie=cookie).json()["domain_groups"]
+        }
+        self.assertFalse(dg_map["dg_alpha"]["effective_enabled"])
+        self.assertEqual(dg_map["dg_alpha"]["disabled_reasons"], ["manual"])
+        self.assertTrue(dg_map["dg_beta"]["effective_enabled"])
+
+        ipset_map = {
+            s["id"]: s for s in self._request("GET", "/api/ipsets", cookie=cookie).json()["ipsets"]
+        }
+        self.assertTrue(ipset_map["dyn_alpha"]["enabled"])
+        self.assertFalse(ipset_map["dyn_alpha"]["effective_enabled"])
+        self.assertTrue(ipset_map["dyn_alpha"]["cascade_disabled"])
+        self.assertEqual(
+            ipset_map["dyn_alpha"]["disabled_reasons"],
+            ["no_enabled_domain_groups"],
+        )
+        self.assertTrue(ipset_map["dyn_combo"]["effective_enabled"])
+        self.assertFalse(ipset_map["dyn_combo"]["cascade_disabled"])
+
+        route_map = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(route_map[r_alpha_id]["enabled"])
+        self.assertFalse(route_map[r_alpha_id]["effective_enabled"])
+        self.assertTrue(route_map[r_alpha_id]["cascade_disabled"])
+        self.assertEqual(route_map[r_alpha_id]["disabled_reasons"], ["no_enabled_ipsets"])
+        self.assertTrue(route_map[r_combo_id]["effective_enabled"])
+
+        # DNS fallback status when Amnezia is unreachable still respects disabled domain groups
+        self.runner.reachable = False
+        try:
+            dns_fallback = self._request("GET", "/api/dns", cookie=cookie)
+            self.assertEqual(dns_fallback.status, 200)
+            self.assertEqual(dns_fallback.json()["status"]["bound_domains_count"], 1)
+            self.assertEqual(dns_fallback.json()["status"]["dynamic_ipsets_count"], 1)
+        finally:
+            self.runner.reachable = True
+
+        # Re-enable dg_alpha via empty-body toggle -> no flush, auto-recovers dyn_alpha and route
+        cmd_idx_on = len(self.runner.commands)
+        on_resp = self._request(
+            "PATCH",
+            "/api/domain-groups/dg_alpha/toggle",
+            cookie=cookie,
+        )
+        self.assertEqual(on_resp.status, 200)
+        on_data = on_resp.json()
+        self.assertTrue(on_data["domain_group"]["enabled"])
+        self.assertTrue(on_data["domain_group"]["effective_enabled"])
+        self.assertEqual(on_data["flushed_ipset_ids"], [])
+        self.assertFalse(
+            any(
+                "ipset" in cmd and "flush" in cmd
+                for cmd in self.runner.commands[cmd_idx_on:]
+            ),
+            "Enabling a domain group must not flush dynamic ipsets",
+        )
+        self.assertIn("alpha.example.com", self.runner.dnsmasq_conf)
+
+        ipsets_rec = {
+            s["id"]: s for s in self._request("GET", "/api/ipsets", cookie=cookie).json()["ipsets"]
+        }
+        self.assertTrue(ipsets_rec["dyn_alpha"]["effective_enabled"])
+        self.assertFalse(ipsets_rec["dyn_alpha"]["cascade_disabled"])
+        self.assertEqual(ipsets_rec["dyn_alpha"]["disabled_reasons"], [])
+
+        routes_rec = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_rec[r_alpha_id]["effective_enabled"])
+        self.assertFalse(routes_rec[r_alpha_id]["cascade_disabled"])
+        self.assertEqual(routes_rec[r_alpha_id]["disabled_reasons"], [])
+
+        # 404 & 400 validation
+        self.assertEqual(
+            self._request("PATCH", "/api/domain-groups/dg_missing/toggle", cookie=cookie).status,
+            404,
+        )
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                "/api/domain-groups/dg_alpha/toggle",
+                json_body={"enabled": 123},
+                cookie=cookie,
+            ).status,
+            400,
+        )
+
+    def test_ipsets_toggle_static_and_dynamic_with_auto_flush_and_route_cascade(self) -> None:
+        _, cookie = self._login()
+
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "st_list",
+                    "name": "Static List",
+                    "mode": "static",
+                    "manual_entries": ["203.0.113.10/32"],
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/domain-groups",
+                json_body={"id": "dg_dyn", "name": "Dyn DG", "manual_domains": ["svc.example"]},
+                cookie=cookie,
+            ).status,
+            201,
+        )
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "dy_list",
+                    "name": "Dynamic List",
+                    "mode": "dynamic",
+                    "domain_group_ids": ["dg_dyn"],
+                    "dynamic_ttl": 3600,
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+
+        r_st = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Static Route",
+                "priority": 10,
+                "action": "direct",
+                "ipset_ids": ["st_list"],
+            },
+            cookie=cookie,
+        ).json()["route"]["id"]
+        r_dy = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Dynamic Route",
+                "priority": 20,
+                "action": "direct",
+                "ipset_ids": ["dy_list"],
+            },
+            cookie=cookie,
+        ).json()["route"]["id"]
+        r_both = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "Both Route",
+                "priority": 30,
+                "action": "direct",
+                "ipset_ids": ["st_list", "dy_list"],
+            },
+            cookie=cookie,
+        ).json()["route"]["id"]
+        r_all = self._request(
+            "POST",
+            "/api/routes",
+            json_body={
+                "name": "All IPv4 Route",
+                "priority": 40,
+                "action": "direct",
+                "ipset_ids": [],
+            },
+            cookie=cookie,
+        ).json()["route"]["id"]
+
+        # 1. Disable static ipset -> no kernel flush, pauses r_st only
+        cmd_idx_st = len(self.runner.commands)
+        st_off = self._request(
+            "PATCH",
+            "/api/ipsets/st_list/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(st_off.status, 200)
+        st_off_data = st_off.json()
+        self.assertFalse(st_off_data["ipset"]["enabled"])
+        self.assertFalse(st_off_data["ipset"]["effective_enabled"])
+        self.assertFalse(st_off_data["ipset"]["cascade_disabled"])
+        self.assertEqual(st_off_data["ipset"]["disabled_reasons"], ["manual"])
+        self.assertTrue(st_off_data["apply"]["ok"])
+        self.assertFalse(
+            any(
+                cmd[-3:] == ["ipset", "flush", "mynet_st_list"]
+                for cmd in self.runner.commands[cmd_idx_st:]
+            )
+        )
+
+        routes_1 = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_1[r_st]["cascade_disabled"])
+        self.assertEqual(routes_1[r_st]["disabled_reasons"], ["no_enabled_ipsets"])
+        self.assertTrue(routes_1[r_dy]["effective_enabled"])
+        self.assertTrue(routes_1[r_both]["effective_enabled"])
+        self.assertTrue(routes_1[r_all]["effective_enabled"])
+
+        # 2. Disable dynamic ipset -> runs auto-flush mynet_dy_list, pauses r_dy AND r_both
+        self.runner.ipset_counts["mynet_dy_list"] = 11
+        cmd_idx_dy = len(self.runner.commands)
+        dy_off = self._request(
+            "PATCH",
+            "/api/ipsets/dy_list/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(dy_off.status, 200)
+        self.assertFalse(dy_off.json()["ipset"]["enabled"])
+        self.assertFalse(dy_off.json()["ipset"]["effective_enabled"])
+        self.assertEqual(dy_off.json()["ipset"]["disabled_reasons"], ["manual"])
+        self.assertTrue(
+            any(
+                cmd[-3:] == ["ipset", "flush", "mynet_dy_list"]
+                for cmd in self.runner.commands[cmd_idx_dy:]
+            ),
+            "Expected auto-flush of mynet_dy_list on dynamic ipset disable",
+        )
+        self.assertEqual(self.runner.ipset_counts["mynet_dy_list"], 0)
+
+        routes_2 = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_2[r_st]["cascade_disabled"])
+        self.assertTrue(routes_2[r_dy]["cascade_disabled"])
+        self.assertTrue(routes_2[r_both]["cascade_disabled"])
+        self.assertEqual(routes_2[r_both]["disabled_reasons"], ["no_enabled_ipsets"])
+        # Empty ipset_ids route ("All IPv4") is unaffected
+        self.assertTrue(routes_2[r_all]["effective_enabled"])
+
+        # 3. Re-enable dynamic ipset via empty body -> restores r_dy and r_both, no flush
+        cmd_idx_re = len(self.runner.commands)
+        dy_on = self._request("PATCH", "/api/ipsets/dy_list/toggle", cookie=cookie)
+        self.assertEqual(dy_on.status, 200)
+        self.assertTrue(dy_on.json()["ipset"]["enabled"])
+        self.assertTrue(dy_on.json()["ipset"]["effective_enabled"])
+        self.assertFalse(
+            any(
+                "ipset" in cmd and "flush" in cmd
+                for cmd in self.runner.commands[cmd_idx_re:]
+            )
+        )
+        routes_3 = {
+            r["id"]: r for r in self._request("GET", "/api/routes", cookie=cookie).json()["routes"]
+        }
+        self.assertTrue(routes_3[r_st]["cascade_disabled"])
+        self.assertTrue(routes_3[r_dy]["effective_enabled"])
+        self.assertTrue(routes_3[r_both]["effective_enabled"])
+
+        # 404 & 400 validation
+        self.assertEqual(
+            self._request("PATCH", "/api/ipsets/no_such_set/toggle", cookie=cookie).status,
+            404,
+        )
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                "/api/ipsets/st_list/toggle",
+                json_body={"enabled": "no"},
+                cookie=cookie,
+            ).status,
+            400,
+        )
+
+    def test_post_put_optional_enabled_for_tables_domain_groups_and_ipsets(self) -> None:
+        _, cookie = self._login()
+
+        # 1. Tables POST/PUT with optional enabled
+        tbl_post = self._request(
+            "POST",
+            "/api/tables",
+            json_body={
+                "name": "Disabled On Create",
+                "interface_ids": [self.iface_online["id"]],
+                "enabled": False,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_post.status, 201)
+        tbl_id = tbl_post.json()["table"]["id"]
+        self.assertFalse(tbl_post.json()["table"]["enabled"])
+        self.assertFalse(tbl_post.json()["table"]["effective_enabled"])
+        self.assertEqual(tbl_post.json()["table"]["disabled_reasons"], ["manual"])
+
+        # PUT omitting enabled preserves enabled=False
+        tbl_put_keep = self._request(
+            "PUT",
+            f"/api/tables/{tbl_id}",
+            json_body={"name": "Still Disabled"},
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_put_keep.status, 200)
+        self.assertFalse(tbl_put_keep.json()["table"]["enabled"])
+        self.assertFalse(tbl_put_keep.json()["table"]["effective_enabled"])
+
+        # PUT with enabled=True enables table
+        tbl_put_on = self._request(
+            "PUT",
+            f"/api/tables/{tbl_id}",
+            json_body={"enabled": True},
+            cookie=cookie,
+        )
+        self.assertEqual(tbl_put_on.status, 200)
+        self.assertTrue(tbl_put_on.json()["table"]["enabled"])
+        self.assertTrue(tbl_put_on.json()["table"]["effective_enabled"])
+
+        # 2. Domain groups POST/PUT with optional enabled + auto-flush on PUT enabled True -> False
+        dg_fetch_calls: list[str] = []
+        orig_dg_fetcher = self.domain_group_manager._fetcher
+
+        def tracking_dg_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            dg_fetch_calls.append(url)
+            return orig_dg_fetcher(url, timeout, max_bytes)
+
+        self.domain_group_manager._fetcher = tracking_dg_fetcher
+
+        # POST with enabled=False skips URL fetch and dnsmasq restart
+        dg_post = self._request(
+            "POST",
+            "/api/domain-groups",
+            json_body={
+                "id": "dg_opt",
+                "name": "Disabled DG",
+                "urls": ["https://example.invalid/domains.txt"],
+                "manual_domains": ["opt.example"],
+                "enabled": False,
+            },
+            cookie=cookie,
+        )
+        self.assertEqual(dg_post.status, 201)
+        self.assertFalse(dg_post.json()["domain_group"]["enabled"])
+        self.assertFalse(dg_post.json()["domain_group"]["effective_enabled"])
+        self.assertEqual(dg_post.json()["domain_group"]["disabled_reasons"], ["manual"])
+        self.assertEqual(dg_fetch_calls, [])
+
+        # PUT omitting enabled keeps enabled=False and skips URL fetch / apply
+        dg_put_keep = self._request(
+            "PUT",
+            "/api/domain-groups/dg_opt",
+            json_body={"name": "Still Disabled DG"},
+            cookie=cookie,
+        )
+        self.assertEqual(dg_put_keep.status, 200)
+        self.assertFalse(dg_put_keep.json()["domain_group"]["enabled"])
+        self.assertNotIn("apply", dg_put_keep.json())
+        self.assertEqual(dg_fetch_calls, [])
+
+        # PUT with enabled=True fetches URLs and runs apply
+        dg_put_on = self._request(
+            "PUT",
+            "/api/domain-groups/dg_opt",
+            json_body={"enabled": True},
+            cookie=cookie,
+        )
+        self.assertEqual(dg_put_on.status, 200)
+        self.assertTrue(dg_put_on.json()["domain_group"]["enabled"])
+        self.assertTrue(dg_put_on.json()["domain_group"]["effective_enabled"])
+        self.assertEqual(len(dg_fetch_calls), 1)
+        self.assertTrue(dg_put_on.json()["apply"]["ok"])
+        self.assertEqual(dg_put_on.json()["flushed_ipset_ids"], [])
+
+        # Attach dynamic ipset and disable via PUT enabled=False -> auto-flushes dynamic ipset
+        self.assertEqual(
+            self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "dyn_via_put",
+                    "name": "Dyn Put",
+                    "mode": "dynamic",
+                    "domain_group_ids": ["dg_opt"],
+                    "dynamic_ttl": 3600,
+                },
+                cookie=cookie,
+            ).status,
+            201,
+        )
+        self.runner.ipset_counts["mynet_dyn_via_put"] = 6
+        cmd_idx_dg_put = len(self.runner.commands)
+        dg_put_off = self._request(
+            "PUT",
+            "/api/domain-groups/dg_opt",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(dg_put_off.status, 200)
+        self.assertFalse(dg_put_off.json()["domain_group"]["enabled"])
+        self.assertEqual(dg_put_off.json()["flushed_ipset_ids"], ["dyn_via_put"])
+        self.assertTrue(dg_put_off.json()["apply"]["ok"])
+        self.assertTrue(
+            any(
+                cmd[-3:] == ["ipset", "flush", "mynet_dyn_via_put"]
+                for cmd in self.runner.commands[cmd_idx_dg_put:]
+            )
+        )
+        self.assertEqual(self.runner.ipset_counts["mynet_dyn_via_put"], 0)
+
+        # 3. Ipsets POST/PUT with optional enabled (static & dynamic)
+        with (
+            mock.patch.object(
+                self.apply_engine,
+                "apply",
+                wraps=self.apply_engine.apply,
+            ) as apply_spy,
+            mock.patch.object(
+                self.ipset_manager,
+                "sync_ipset",
+                wraps=self.ipset_manager.sync_ipset,
+            ) as sync_spy,
+        ):
+            st_post_off = self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "st_disabled",
+                    "name": "Disabled Static",
+                    "mode": "static",
+                    "manual_entries": ["192.0.2.55/32"],
+                    "enabled": False,
+                },
+                cookie=cookie,
+            )
+            self.assertEqual(st_post_off.status, 201)
+            self.assertFalse(st_post_off.json()["ipset"]["enabled"])
+            self.assertFalse(st_post_off.json()["ipset"]["effective_enabled"])
+            self.assertEqual(st_post_off.json()["ipset"]["disabled_reasons"], ["manual"])
+            self.assertNotIn("apply", st_post_off.json())
+
+            # Dynamic ipset created with enabled=False also skips apply
+            dy_post_off = self._request(
+                "POST",
+                "/api/ipsets",
+                json_body={
+                    "id": "dy_disabled",
+                    "name": "Disabled Dynamic",
+                    "mode": "dynamic",
+                    "domain_group_ids": ["dg_opt"],
+                    "dynamic_ttl": 3600,
+                    "enabled": False,
+                },
+                cookie=cookie,
+            )
+            self.assertEqual(dy_post_off.status, 201)
+            self.assertFalse(dy_post_off.json()["ipset"]["enabled"])
+            self.assertNotIn("apply", dy_post_off.json())
+
+            # PUT static disabled ipset omitting enabled stays disabled without sync/apply
+            st_put_keep = self._request(
+                "PUT",
+                "/api/ipsets/st_disabled",
+                json_body={"name": "Still Disabled Static"},
+                cookie=cookie,
+            )
+            self.assertEqual(st_put_keep.status, 200)
+            self.assertFalse(st_put_keep.json()["ipset"]["enabled"])
+            self.assertNotIn("apply", st_put_keep.json())
+
+            self.assertEqual(apply_spy.call_count, 0)
+            self.assertEqual(sync_spy.call_count, 0)
+
+        # PUT static disabled ipset with enabled=True runs apply and enables it
+        st_put_on = self._request(
+            "PUT",
+            "/api/ipsets/st_disabled",
+            json_body={"enabled": True},
+            cookie=cookie,
+        )
+        self.assertEqual(st_put_on.status, 200)
+        self.assertTrue(st_put_on.json()["ipset"]["enabled"])
+        self.assertTrue(st_put_on.json()["ipset"]["effective_enabled"])
+        self.assertTrue(st_put_on.json()["apply"]["ok"])
+
+        # PUT dynamic enabled ipset with enabled=False triggers auto-flush + apply
+        self.runner.ipset_counts["mynet_dyn_via_put"] = 4
+        cmd_idx_dy_put = len(self.runner.commands)
+        dy_put_off = self._request(
+            "PUT",
+            "/api/ipsets/dyn_via_put",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(dy_put_off.status, 200)
+        self.assertFalse(dy_put_off.json()["ipset"]["enabled"])
+        self.assertTrue(dy_put_off.json()["apply"]["ok"])
+        self.assertTrue(
+            any(
+                cmd[-3:] == ["ipset", "flush", "mynet_dyn_via_put"]
+                for cmd in self.runner.commands[cmd_idx_dy_put:]
+            )
+        )
+        self.assertEqual(self.runner.ipset_counts["mynet_dyn_via_put"], 0)
+
+    def test_clients_admin_role_and_toggle_safeguards(self) -> None:
+        _, cookie = self._login()
+
+        # Sync clients so we have 2 live clients (cli_alice + Laptop Bob) and 1 removed (cli_removed)
+        sync_resp = self._request("POST", "/api/clients/sync", cookie=cookie)
+        self.assertEqual(sync_resp.status, 200)
+        sync_body = sync_resp.json()
+        self.assertIsNone(sync_body["admin_client_id"])
+        bob_client = next(c for c in sync_body["clients"] if c["name"] == "Laptop Bob")
+        bob_id = bob_client["id"]
+
+        # GET /api/clients exposes admin_client_id=None and enabled/is_admin flags
+        list_init = self._request("GET", "/api/clients", cookie=cookie)
+        self.assertEqual(list_init.status, 200)
+        self.assertIsNone(list_init.json()["admin_client_id"])
+        clients_init = {c["id"]: c for c in list_init.json()["clients"]}
+        self.assertTrue(clients_init["cli_alice"]["enabled"])
+        self.assertFalse(clients_init["cli_alice"]["is_admin"])
+
+        # 1. Disabling any client without an active admin -> 409 ADMIN_NOT_ASSIGNED
+        no_admin_resp = self._request(
+            "PATCH",
+            f"/api/clients/{bob_id}/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(no_admin_resp.status, 409)
+        self.assertEqual(no_admin_resp.json()["code"], "ADMIN_NOT_ASSIGNED")
+
+        # 2. Invalid PATCH /api/clients/{id}/admin payload -> 400 VALIDATION_ERROR
+        for bad_body in ({}, {"is_admin": "true"}, {"is_admin": 1}, {"is_admin": None}):
+            with self.subTest(bad_body=bad_body):
+                bad_admin = self._request(
+                    "PATCH",
+                    "/api/clients/cli_alice/admin",
+                    json_body=bad_body,
+                    cookie=cookie,
+                )
+                self.assertEqual(bad_admin.status, 400)
+                self.assertEqual(bad_admin.json()["code"], "VALIDATION_ERROR")
+
+        # 3. Assigning removed client as admin -> 400 INVALID_ADMIN_CLIENT
+        removed_admin = self._request(
+            "PATCH",
+            "/api/clients/cli_removed/admin",
+            json_body={"is_admin": True},
+            cookie=cookie,
+        )
+        self.assertEqual(removed_admin.status, 400)
+        self.assertEqual(removed_admin.json()["code"], "INVALID_ADMIN_CLIENT")
+
+        # 4. Assigning cli_alice as admin -> 200 OK, NO apply() / apply_routing_only() called
+        with (
+            mock.patch.object(
+                self.apply_engine,
+                "apply",
+                wraps=self.apply_engine.apply,
+            ) as spy_apply,
+            mock.patch.object(
+                self.apply_engine,
+                "apply_routing_only",
+                wraps=self.apply_engine.apply_routing_only,
+            ) as spy_routing_only,
+        ):
+            set_alice_admin = self._request(
+                "PATCH",
+                "/api/clients/cli_alice/admin",
+                json_body={"is_admin": True},
+                cookie=cookie,
+            )
+            self.assertEqual(set_alice_admin.status, 200)
+            body_admin = set_alice_admin.json()
+            self.assertTrue(body_admin["client"]["is_admin"])
+            self.assertEqual(body_admin["admin_client_id"], "cli_alice")
+            self.assertNotIn("apply", body_admin)
+            spy_apply.assert_not_called()
+            spy_routing_only.assert_not_called()
+
+        # GET /api/clients reflects admin_client_id
+        self.assertEqual(
+            self._request("GET", "/api/clients", cookie=cookie).json()["admin_client_id"],
+            "cli_alice",
+        )
+
+        # 5. Disabling the admin client itself -> 409 CANNOT_DISABLE_ADMIN
+        disable_admin = self._request(
+            "PATCH",
+            "/api/clients/cli_alice/toggle",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(disable_admin.status, 409)
+        self.assertEqual(disable_admin.json()["code"], "CANNOT_DISABLE_ADMIN")
+
+        # 6. Disabling non-admin client bob_id -> 200 OK + calls apply_routing_only()
+        with mock.patch.object(
+            self.apply_engine,
+            "apply_routing_only",
+            wraps=self.apply_engine.apply_routing_only,
+        ) as spy_routing_only:
+            disable_bob = self._request(
+                "PATCH",
+                f"/api/clients/{bob_id}/toggle",
+                json_body={"enabled": False},
+                cookie=cookie,
+            )
+            self.assertEqual(disable_bob.status, 200)
+            bob_off_body = disable_bob.json()
+            self.assertFalse(bob_off_body["client"]["enabled"])
+            self.assertEqual(bob_off_body["admin_client_id"], "cli_alice")
+            self.assertTrue(bob_off_body["apply"]["ok"])
+            spy_routing_only.assert_called_once()
+
+        # Dashboard reflects disabled=1
+        dash_disabled = self._request("GET", "/api/dashboard", cookie=cookie)
+        self.assertEqual(dash_disabled.status, 200)
+        self.assertEqual(dash_disabled.json()["clients"]["disabled"], 1)
+
+        # 7. Assigning a disabled client as admin -> 400 INVALID_ADMIN_CLIENT
+        bob_as_admin = self._request(
+            "PATCH",
+            f"/api/clients/{bob_id}/admin",
+            json_body={"is_admin": True},
+            cookie=cookie,
+        )
+        self.assertEqual(bob_as_admin.status, 400)
+        self.assertEqual(bob_as_admin.json()["code"], "INVALID_ADMIN_CLIENT")
+
+        # 8. Revoking admin while another client is disabled -> 409 ADMIN_REQUIRED_WHILE_CLIENTS_DISABLED
+        revoke_while_disabled = self._request(
+            "PATCH",
+            "/api/clients/cli_alice/admin",
+            json_body={"is_admin": False},
+            cookie=cookie,
+        )
+        self.assertEqual(revoke_while_disabled.status, 409)
+        self.assertEqual(
+            revoke_while_disabled.json()["code"],
+            "ADMIN_REQUIRED_WHILE_CLIENTS_DISABLED",
+        )
+
+        # Sync preserves admin_client_id and disabled state
+        sync_after = self._request("POST", "/api/clients/sync", cookie=cookie)
+        self.assertEqual(sync_after.status, 200)
+        self.assertEqual(sync_after.json()["admin_client_id"], "cli_alice")
+        synced_by_id = {c["id"]: c for c in sync_after.json()["clients"]}
+        self.assertFalse(synced_by_id[bob_id]["enabled"])
+        self.assertTrue(synced_by_id["cli_alice"]["is_admin"])
+
+        # 9. Re-enabling bob_id with empty body (invert False -> True)
+        enable_bob = self._request(
+            "PATCH",
+            f"/api/clients/{bob_id}/toggle",
+            cookie=cookie,
+        )
+        self.assertEqual(enable_bob.status, 200)
+        self.assertTrue(enable_bob.json()["client"]["enabled"])
+        self.assertEqual(enable_bob.json()["admin_client_id"], "cli_alice")
+        self.assertEqual(
+            self._request("GET", "/api/dashboard", cookie=cookie).json()["clients"]["disabled"],
+            0,
+        )
+
+        # 10. Transfer admin role to bob_id, then revoke it cleanly
+        transfer_admin = self._request(
+            "PATCH",
+            f"/api/clients/{bob_id}/admin",
+            json_body={"is_admin": True},
+            cookie=cookie,
+        )
+        self.assertEqual(transfer_admin.status, 200)
+        self.assertEqual(transfer_admin.json()["admin_client_id"], bob_id)
+        clients_after_transfer = {
+            c["id"]: c for c in self._request("GET", "/api/clients", cookie=cookie).json()["clients"]
+        }
+        self.assertFalse(clients_after_transfer["cli_alice"]["is_admin"])
+        self.assertTrue(clients_after_transfer[bob_id]["is_admin"])
+
+        revoke_ok = self._request(
+            "PATCH",
+            f"/api/clients/{bob_id}/admin",
+            json_body={"is_admin": False},
+            cookie=cookie,
+        )
+        self.assertEqual(revoke_ok.status, 200)
+        self.assertFalse(revoke_ok.json()["client"]["is_admin"])
+        self.assertIsNone(revoke_ok.json()["admin_client_id"])
+
+        # 404 on unknown client for /toggle and /admin
+        self.assertEqual(
+            self._request("PATCH", "/api/clients/cli_missing/toggle", cookie=cookie).status,
+            404,
+        )
+        self.assertEqual(
+            self._request(
+                "PATCH",
+                "/api/clients/cli_missing/admin",
+                json_body={"is_admin": True},
+                cookie=cookie,
+            ).status,
+            404,
+        )
 
 
 if __name__ == "__main__":

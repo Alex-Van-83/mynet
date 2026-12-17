@@ -13,8 +13,10 @@ import {
   escapeHtml,
   formatApiError,
   formatBytes,
+  formatDisabledReasons,
   formatMbps,
   openModal,
+  renderCascadeBadge,
   renderEmptyState,
   renderLoadingState,
   showToast,
@@ -26,7 +28,7 @@ const FILTERS = [
   { id: 'table', label: 'Таблица' },
   { id: 'direct', label: 'Напрямую' },
   { id: 'drop', label: 'DROP' },
-  { id: 'disabled', label: 'Отключённые' },
+  { id: 'disabled', label: 'Отключённые / Пауза' },
 ];
 
 const ROUTE_ACTIONS = [
@@ -102,7 +104,7 @@ function matchesFilter(route, filterId) {
     case 'drop':
       return route.action === 'drop';
     case 'disabled':
-      return !route.enabled;
+      return !route.enabled || Boolean(route.cascade_disabled) || route.effective_enabled === false;
     default:
       return true;
   }
@@ -308,6 +310,9 @@ export function mountRoutes(container, ctx = {}) {
           `;
         }
         const tip = client.ip ? `${client.name} (${client.ip})` : client.name || cid;
+        if (client.enabled === false) {
+          return `<span class="pill pill-disabled" title="${escapeHtml(tip)} — внешний трафик отключён (только VPN)">${escapeHtml(label)}</span>`;
+        }
         return `<span class="pill" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
       })
       .join('');
@@ -327,6 +332,11 @@ export function mountRoutes(container, ctx = {}) {
           ipset && typeof ipset.entry_count === 'number'
             ? ` — ${ipset.entry_count.toLocaleString('ru-RU')} зап.`
             : '';
+        const isInactive = ipset && (ipset.enabled === false || ipset.effective_enabled === false);
+        if (isInactive) {
+          const reason = ipset.enabled === false ? 'отключён' : 'пауза (каскад)';
+          return `<span class="pill pill-disabled" title="mynet_${escapeHtml(sid)}${escapeHtml(countSuffix)} — ${escapeHtml(reason)}">${escapeHtml(label)}</span>`;
+        }
         return `<span class="pill" title="mynet_${escapeHtml(sid)}${escapeHtml(countSuffix)}">${escapeHtml(label)}</span>`;
       })
       .join('');
@@ -338,23 +348,41 @@ export function mountRoutes(container, ctx = {}) {
     if (action === 'table') {
       const table = route.table_id ? tablesById.get(String(route.table_id)) : null;
       const tableName = table?.name || route.table_id || 'Не указана';
-      const killSwitchHtml =
-        table && table.kill_switch_active
-          ? `
-            <span
-              class="badge badge-danger"
-              title="В таблице нет активных ONLINE-туннелей — сработал Kill-Switch"
-            >
-              ${icon('killSwitch', 'icon-sm')}
-              <span>Kill-Switch</span>
-            </span>
-          `
-          : '';
+      const tableDisabled = table && table.enabled === false;
+      const tablePaused = table && !tableDisabled && Boolean(table.cascade_disabled);
+      const showKillSwitch =
+        table && !tableDisabled && !tablePaused && Boolean(table.kill_switch_active);
+
+      let tableDetailHtml;
+      if (tableDisabled) {
+        tableDetailHtml = `
+          <span class="pill pill-disabled" title="Таблица отключена вручную">${escapeHtml(tableName)}</span>
+          <span class="badge badge-disabled">Отключена</span>
+        `;
+      } else if (tablePaused) {
+        tableDetailHtml = `
+          <span class="pill pill-disabled" title="Все туннели таблицы отключены">${escapeHtml(tableName)}</span>
+          ${renderCascadeBadge(table, { label: 'Пауза' })}
+        `;
+      } else if (showKillSwitch) {
+        tableDetailHtml = `
+          <span class="text-primary">${escapeHtml(tableName)}</span>
+          <span
+            class="badge badge-danger"
+            title="В таблице нет активных ONLINE-туннелей — сработал Kill-Switch"
+          >
+            ${icon('killSwitch', 'icon-sm')}
+            <span>Kill-Switch</span>
+          </span>
+        `;
+      } else {
+        tableDetailHtml = `<span class="text-primary">${escapeHtml(tableName)}</span>`;
+      }
+
       return `
         <div class="flex flex-wrap items-center gap-2">
           <span class="badge badge-accent">TABLE</span>
-          <span class="text-primary">${escapeHtml(tableName)}</span>
-          ${killSwitchHtml}
+          ${tableDetailHtml}
         </div>
       `;
     }
@@ -471,11 +499,21 @@ export function mountRoutes(container, ctx = {}) {
           const warnings = extractWarningMessages(route.warnings);
           const warningsText = warnings.join(' ');
           const isEnabled = Boolean(route.enabled);
+          const isCascadePaused = isEnabled && Boolean(route.cascade_disabled);
+          const isEffective =
+            route.effective_enabled !== undefined
+              ? Boolean(route.effective_enabled)
+              : isEnabled && !isCascadePaused;
+          const cascadeReasonText = isCascadePaused
+            ? formatDisabledReasons(route.disabled_reasons)
+            : '';
           const isToggling = togglingIds.has(id);
 
           const rowClasses = [];
           if (!isEnabled) {
             rowClasses.push('row-disabled');
+          } else if (isCascadePaused) {
+            rowClasses.push('row-paused');
           }
           if (warnings.length > 0) {
             rowClasses.push('row-warning');
@@ -489,12 +527,18 @@ export function mountRoutes(container, ctx = {}) {
               <td>
                 <div class="cell-primary">
                   <span>${escapeHtml(route.name || id)}</span>
+                  ${isCascadePaused ? renderCascadeBadge(route) : ''}
                   ${
                     warnings.length > 0
                       ? `<span class="text-warning" title="${escapeHtml(warningsText)}">${icon('warning', 'icon-sm')}</span>`
                       : ''
                   }
                 </div>
+                ${
+                  cascadeReasonText
+                    ? `<div class="cell-sub" title="${escapeHtml(cascadeReasonText)}">${escapeHtml(cascadeReasonText)}</div>`
+                    : ''
+                }
                 ${
                   warnings.length > 0
                     ? `<div class="cell-sub text-warning truncate" style="max-width: 280px;" title="${escapeHtml(warningsText)}">${escapeHtml(warningsText)}</div>`
@@ -504,7 +548,7 @@ export function mountRoutes(container, ctx = {}) {
               <td>${renderClientsCell(route)}</td>
               <td>${renderIpsetsCell(route)}</td>
               <td>${renderActionCell(route)}</td>
-              <td>${renderTrafficCell(routeMetricsById.get(id), { enabled: isEnabled })}</td>
+              <td>${renderTrafficCell(routeMetricsById.get(id), { enabled: isEffective })}</td>
               <td>
                 <label class="toggle-switch" title="${isEnabled ? 'Выключить правило' : 'Включить правило'}">
                   <input
@@ -783,8 +827,16 @@ export function mountRoutes(container, ctx = {}) {
             .map((tbl) => {
               const total = Array.isArray(tbl.interface_ids) ? tbl.interface_ids.length : 0;
               const online = Number(tbl.online_count ?? 0);
-              const ksText = tbl.kill_switch_active ? ' · Kill-Switch' : '';
-              const label = `${tbl.name || tbl.id} (онлайн: ${online}/${total}${ksText})`;
+              const tblDisabled = tbl.enabled === false;
+              const tblPaused = !tblDisabled && Boolean(tbl.cascade_disabled);
+              const statusSuffix = tblDisabled
+                ? ' · отключена'
+                : tblPaused
+                  ? ' · пауза (каскад)'
+                  : tbl.kill_switch_active
+                    ? ' · Kill-Switch'
+                    : '';
+              const label = `${tbl.name || tbl.id} (онлайн: ${online}/${total}${statusSuffix})`;
               const selected = String(tbl.id) === String(initialTableId) ? 'selected' : '';
               return `<option value="${escapeHtml(tbl.id)}" ${selected}>${escapeHtml(label)}</option>`;
             })
@@ -800,9 +852,11 @@ export function mountRoutes(container, ctx = {}) {
               const isRemoved = c.present_in_amnezia === false;
               const statusHtml = isRemoved
                 ? statusBadge('REMOVED')
-                : c.online
-                  ? statusBadge('ONLINE')
-                  : '<span class="badge badge-neutral">Офлайн</span>';
+                : c.enabled === false
+                  ? statusBadge('VPN_ONLY')
+                  : c.online
+                    ? statusBadge('ONLINE')
+                    : '<span class="badge badge-neutral">Офлайн</span>';
               const searchKey = `${c.name || ''} ${c.ip || ''} ${cid}`.toLowerCase();
 
               return `
@@ -829,6 +883,12 @@ export function mountRoutes(container, ctx = {}) {
               const checked = selectedIpsetsSet.has(sid) ? 'checked' : '';
               const count = Number(s.entry_count ?? 0);
               const searchKey = `${s.name || ''} ${sid} mynet_${sid}`.toLowerCase();
+              const ipsetStatusHtml =
+                s.enabled === false
+                  ? '<span class="badge badge-disabled">Отключён</span>'
+                  : s.cascade_disabled
+                    ? renderCascadeBadge(s, { label: 'Пауза' })
+                    : '';
 
               return `
                 <label class="checklist-item" data-checklist-item data-search-key="${escapeHtml(searchKey)}">
@@ -839,7 +899,10 @@ export function mountRoutes(container, ctx = {}) {
                       <span class="mono text-muted" style="margin-left: 6px;">mynet_${escapeHtml(sid)}</span>
                     </span>
                   </span>
-                  <span class="pill mono">${escapeHtml(count.toLocaleString('ru-RU'))} зап.</span>
+                  <span class="flex items-center gap-2">
+                    ${ipsetStatusHtml}
+                    <span class="pill mono">${escapeHtml(count.toLocaleString('ru-RU'))} зап.</span>
+                  </span>
                 </label>
               `;
             })

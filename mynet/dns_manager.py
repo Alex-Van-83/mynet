@@ -9,6 +9,7 @@ import re
 import shlex
 from typing import Any
 
+from mynet.cascade import resolve_effective_states
 from mynet.constants import (
     DEFAULT_AMNEZIA_INTERFACE,
     DEFAULT_DNS_LISTEN_PORT,
@@ -117,6 +118,7 @@ def render_dnsmasq_config(
     listen_interfaces: Sequence[str] = (),
     ipsets: Sequence[Mapping[str, Any]],
     domains_by_group: Mapping[str, Sequence[str]],
+    domain_groups: Sequence[Mapping[str, Any]] | None = None,
     log_queries: bool = False,
     log_facility_path: str | None = None,
 ) -> tuple[str, int, int]:
@@ -187,22 +189,47 @@ def render_dnsmasq_config(
     domain_to_sets: dict[str, set[str]] = {}
     dynamic_ipsets_count = 0
 
+    cascade = (
+        resolve_effective_states({"ipsets": ipsets, "domain_groups": domain_groups})
+        if domain_groups is not None
+        else None
+    )
+
     for ipset_cfg in ipsets:
         if not isinstance(ipset_cfg, Mapping):
             continue
-        if ipset_cfg.get("mode") != "dynamic":
+        mode = str(ipset_cfg.get("mode") or "").strip().lower()
+        if mode != "dynamic":
             continue
         raw_id = ipset_cfg.get("id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             continue
         validated_id = validate_ipset_id(raw_id.strip())
+
+        if cascade is not None:
+            ipset_state = cascade.ipsets.get(validated_id)
+            if ipset_state is None or not ipset_state.effective_enabled:
+                continue
+            group_ids: Sequence[Any] = cascade.active_domain_group_ids_by_ipset.get(
+                validated_id,
+                (),
+            )
+        else:
+            raw_enabled = ipset_cfg.get("enabled")
+            if raw_enabled is not None and not bool(raw_enabled):
+                continue
+            raw_group_ids = ipset_cfg.get("domain_group_ids") or ()
+            group_ids = (
+                ()
+                if not isinstance(raw_group_ids, Sequence)
+                or isinstance(raw_group_ids, (str, bytes, bytearray))
+                else raw_group_ids
+            )
+
         dynamic_ipsets_count += 1
         kernel_set_name = f"{IPSET_PREFIX}{validated_id}"
 
-        raw_group_ids = ipset_cfg.get("domain_group_ids") or ()
-        if isinstance(raw_group_ids, (str, bytes, bytearray)):
-            continue
-        for group_id in raw_group_ids:
+        for group_id in group_ids:
             if not isinstance(group_id, str):
                 continue
             raw_domains = domains_by_group.get(group_id)
@@ -330,6 +357,13 @@ class DnsManager:
             and not isinstance(raw_ipsets, (str, bytes, bytearray))
             else ()
         )
+        raw_domain_groups = settings.get("domain_groups")
+        domain_groups: Sequence[Mapping[str, Any]] = (
+            raw_domain_groups
+            if isinstance(raw_domain_groups, Sequence)
+            and not isinstance(raw_domain_groups, (str, bytes, bytearray))
+            else ()
+        )
         listen_interfaces = _extract_listen_interfaces(settings)
         listen_port = _resolve_listen_port(dns_cfg)
         enabled = bool(dns_cfg.get("enabled", False))
@@ -347,6 +381,7 @@ class DnsManager:
             listen_interfaces=listen_interfaces,
             ipsets=ipsets,
             domains_by_group=domains_by_group,
+            domain_groups=domain_groups,
             log_queries=log_queries,
             log_facility_path=self._dns_log_path if log_queries else None,
         )
@@ -442,6 +477,13 @@ class DnsManager:
             and not isinstance(raw_ipsets, (str, bytes, bytearray))
             else ()
         )
+        raw_domain_groups = settings.get("domain_groups")
+        domain_groups: Sequence[Mapping[str, Any]] = (
+            raw_domain_groups
+            if isinstance(raw_domain_groups, Sequence)
+            and not isinstance(raw_domain_groups, (str, bytes, bytearray))
+            else ()
+        )
         listen_interfaces = _extract_listen_interfaces(settings)
         listen_port = _resolve_listen_port(dns_cfg)
         enabled = bool(dns_cfg.get("enabled", False))
@@ -452,6 +494,7 @@ class DnsManager:
             listen_interfaces=listen_interfaces,
             ipsets=ipsets,
             domains_by_group=domains_by_group,
+            domain_groups=domain_groups,
         )
 
         pid = self._read_running_pid(container_name)

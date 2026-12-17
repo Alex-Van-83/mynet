@@ -11,6 +11,7 @@ import time
 from typing import Any
 
 from mynet.apply_engine import ApplyEngine, ApplyResult
+from mynet.cascade import resolve_effective_states
 from mynet.constants import AMNEZIA_CONTAINER_PREFIX, DEFAULT_IPSET_MODE, MyNetError
 from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient
@@ -187,6 +188,7 @@ class IPSetUpdater:
     ) -> dict[str, IPSetRuntimeStatus]:
         """Refresh URL-backed static ipsets and domain groups without holding ``store.lock`` during HTTP fetches."""
         snapshot = self._store.get_snapshot()
+        cascade = resolve_effective_states(snapshot)
         raw_ipsets = snapshot.get("ipsets") or ()
         url_ipsets = [
             item
@@ -194,15 +196,24 @@ class IPSetUpdater:
             if isinstance(item, Mapping)
             and str(item.get("mode") or DEFAULT_IPSET_MODE).strip().lower() != "dynamic"
             and _has_non_empty_urls(item)
+            and (
+                (sid := str(item.get("id") or "").strip()) not in cascade.ipsets
+                or cascade.ipsets[sid].effective_enabled
+            )
         ]
 
         raw_domain_groups = snapshot.get("domain_groups") or ()
+        active_domain_groups = [
+            item
+            for item in raw_domain_groups
+            if isinstance(item, Mapping)
+            and (
+                (gid := str(item.get("id") or "").strip()) not in cascade.domain_groups
+                or cascade.domain_groups[gid].effective_enabled
+            )
+        ]
         url_domain_groups = (
-            [
-                item
-                for item in raw_domain_groups
-                if isinstance(item, Mapping) and _has_non_empty_urls(item)
-            ]
+            [item for item in active_domain_groups if _has_non_empty_urls(item)]
             if self._domain_group_manager is not None
             else []
         )
@@ -289,7 +300,7 @@ class IPSetUpdater:
                         container_name=container_name,
                     )
                 domains_map = self._domain_group_manager.get_all_domains_map(
-                    raw_domain_groups
+                    active_domain_groups
                 )
                 self._dns_manager.apply_dns(target_container, snapshot, domains_map)
             except Exception as exc:

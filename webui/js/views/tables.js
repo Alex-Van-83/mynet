@@ -12,6 +12,7 @@ import {
   escapeHtml,
   formatApiError,
   openModal,
+  renderCascadeBadge,
   renderEmptyState,
   renderLoadingState,
   showToast,
@@ -22,7 +23,27 @@ const FILTER_OPTIONS = [
   { key: 'ALL', label: 'Все' },
   { key: 'ACTIVE', label: 'Активна' },
   { key: 'KILL_SWITCH', label: 'Kill-Switch' },
+  { key: 'DISABLED', label: 'Отключены / Пауза' },
 ];
+
+/**
+ * Классифицирует состояние таблицы балансировки с учётом ручного отключения и каскадной паузы.
+ * @param {Record<string, any> | null | undefined} table
+ * @returns {{
+ *   isManuallyDisabled: boolean,
+ *   isCascadePaused: boolean,
+ *   isKillSwitch: boolean,
+ *   isActive: boolean,
+ * }}
+ */
+function classifyTableState(table) {
+  const isManuallyDisabled = table?.enabled === false;
+  const isCascadePaused = !isManuallyDisabled && Boolean(table?.cascade_disabled);
+  const isKillSwitch =
+    !isManuallyDisabled && !isCascadePaused && Boolean(table?.kill_switch_active);
+  const isActive = !isManuallyDisabled && !isCascadePaused && !isKillSwitch;
+  return { isManuallyDisabled, isCascadePaused, isKillSwitch, isActive };
+}
 
 /**
  * Возвращает CSS-класс цветной точки статуса туннеля.
@@ -74,6 +95,7 @@ export function mountTables(container, ctx = {}) {
   let searchQuery = '';
   let stateFilter = 'ALL';
   let requestSeq = 0;
+  const togglingIds = new Set();
   let unbindDblClick = null;
 
   const notifyGlobalStatus = () => {
@@ -140,11 +162,15 @@ export function mountTables(container, ctx = {}) {
   function getFilteredTables() {
     const q = searchQuery.trim().toLowerCase();
     return tables.filter((table) => {
-      const isKillSwitch = Boolean(table.kill_switch_active);
-      if (stateFilter === 'ACTIVE' && isKillSwitch) {
+      const { isManuallyDisabled, isCascadePaused, isKillSwitch, isActive } =
+        classifyTableState(table);
+      if (stateFilter === 'ACTIVE' && !isActive) {
         return false;
       }
       if (stateFilter === 'KILL_SWITCH' && !isKillSwitch) {
+        return false;
+      }
+      if (stateFilter === 'DISABLED' && !(isManuallyDisabled || isCascadePaused)) {
         return false;
       }
       if (!q) {
@@ -166,9 +192,12 @@ export function mountTables(container, ctx = {}) {
     if (!filterChipsEl) {
       return;
     }
-    const counts = { ALL: tables.length, ACTIVE: 0, KILL_SWITCH: 0 };
+    const counts = { ALL: tables.length, ACTIVE: 0, KILL_SWITCH: 0, DISABLED: 0 };
     for (const table of tables) {
-      if (table.kill_switch_active) {
+      const { isManuallyDisabled, isCascadePaused, isKillSwitch } = classifyTableState(table);
+      if (isManuallyDisabled || isCascadePaused) {
+        counts.DISABLED += 1;
+      } else if (isKillSwitch) {
         counts.KILL_SWITCH += 1;
       } else {
         counts.ACTIVE += 1;
@@ -200,14 +229,17 @@ export function mountTables(container, ctx = {}) {
         ${poolInterfaces
           .map((iface) => {
             const st = String(iface.status || 'OFFLINE').toUpperCase();
+            const isDisabled = iface.enabled === false || st === 'DISABLED';
+            const dotStatus = isDisabled ? 'DISABLED' : st;
             const label = iface.name || iface.id;
             const linuxIface = iface.linux_iface || '';
+            const statusSuffix = isDisabled ? `${st} (отключён)` : st;
             const titleText = linuxIface
-              ? `${label} (${linuxIface}) — ${st}`
-              : `${label} — ${st}`;
+              ? `${label} (${linuxIface}) — ${statusSuffix}`
+              : `${label} — ${statusSuffix}`;
             return `
-              <span class="pill" title="${escapeHtml(titleText)}">
-                <span class="${statusDotClass(st)}"></span>
+              <span class="pill${isDisabled ? ' pill-disabled' : ''}" title="${escapeHtml(titleText)}">
+                <span class="${statusDotClass(dotStatus)}"></span>
                 <span>${escapeHtml(label)}</span>
                 ${linuxIface ? `<span class="mono text-muted">${escapeHtml(linuxIface)}</span>` : ''}
               </span>
@@ -219,19 +251,44 @@ export function mountTables(container, ctx = {}) {
   }
 
   function renderRow(table) {
+    const id = String(table.id ?? '');
     const poolInterfaces = Array.isArray(table.interfaces) ? table.interfaces : [];
     const totalCount = poolInterfaces.length;
     const onlineCount = Number(table.online_count) || 0;
-    const isKillSwitch = Boolean(table.kill_switch_active);
+    const { isManuallyDisabled, isCascadePaused, isKillSwitch } = classifyTableState(table);
+    const isToggling = togglingIds.has(id);
 
-    const stateBadgeHtml = isKillSwitch
-      ? '<span class="badge badge-danger"><span class="status-dot"></span>Kill-Switch: DROP</span>'
-      : '<span class="badge badge-online"><span class="status-dot"></span>Активна</span>';
+    let stateBadgeHtml;
+    if (isManuallyDisabled) {
+      stateBadgeHtml =
+        '<span class="badge badge-disabled" title="Отключена вручную (туннели остаются включёнными)"><span class="status-dot"></span>Отключена</span>';
+    } else if (isCascadePaused) {
+      stateBadgeHtml = renderCascadeBadge(table);
+    } else if (isKillSwitch) {
+      stateBadgeHtml =
+        '<span class="badge badge-danger"><span class="status-dot"></span>Kill-Switch: DROP</span>';
+    } else {
+      stateBadgeHtml =
+        '<span class="badge badge-online"><span class="status-dot"></span>Активна</span>';
+    }
 
-    const onlineClass = onlineCount > 0 ? 'text-success' : 'text-danger';
+    const rowClass = isManuallyDisabled
+      ? 'row-disabled'
+      : isCascadePaused
+        ? 'row-paused'
+        : isKillSwitch
+          ? 'row-warning'
+          : '';
+
+    const onlineClass =
+      isManuallyDisabled || isCascadePaused
+        ? 'text-muted'
+        : onlineCount > 0
+          ? 'text-success'
+          : 'text-danger';
 
     return `
-      <tr data-row-id="${escapeHtml(table.id)}"${isKillSwitch ? ' class="row-warning"' : ''}>
+      <tr data-row-id="${escapeHtml(table.id)}"${rowClass ? ` class="${rowClass}"` : ''}>
         <td>
           <div class="cell-primary">
             <span class="truncate">${escapeHtml(table.name || table.id)}</span>
@@ -243,6 +300,18 @@ export function mountTables(container, ctx = {}) {
           <span class="mono ${onlineClass}">${onlineCount} / ${totalCount}</span>
         </td>
         <td>${stateBadgeHtml}</td>
+        <td class="text-center">
+          <label class="toggle-switch" title="${!isManuallyDisabled ? 'Выключить таблицу' : 'Включить таблицу'}">
+            <input
+              type="checkbox"
+              data-toggle-id="${escapeHtml(table.id)}"
+              ${!isManuallyDisabled ? 'checked' : ''}
+              ${isToggling ? 'disabled' : ''}
+              aria-label="Переключить таблицу ${escapeHtml(table.name || table.id)}"
+            >
+            <span class="toggle-slider"></span>
+          </label>
+        </td>
         <td class="text-right">
           <div class="row-actions">
             <button
@@ -340,6 +409,7 @@ export function mountTables(container, ctx = {}) {
               <th>Туннели в пуле</th>
               <th>Онлайн</th>
               <th>Состояние</th>
+              <th class="text-center">Вкл</th>
               <th class="text-right">Действия</th>
             </tr>
           </thead>
@@ -395,6 +465,45 @@ export function mountTables(container, ctx = {}) {
     }
   }
 
+  async function handleToggleTable(id, checked, inputEl) {
+    const key = String(id || '');
+    if (!key || togglingIds.has(key)) {
+      return;
+    }
+    togglingIds.add(key);
+    if (inputEl) {
+      inputEl.disabled = true;
+    }
+
+    try {
+      await api.toggleTable(key, checked);
+      togglingIds.delete(key);
+      if (unmounted) {
+        return;
+      }
+      showToast(
+        checked
+          ? 'Таблица включена и применена'
+          : 'Таблица отключена (зависимые маршруты приостановлены)',
+        'success'
+      );
+      await loadData({ silent: true });
+      if (inputEl && !unmounted) {
+        inputEl.disabled = false;
+      }
+      notifyGlobalStatus();
+    } catch (err) {
+      togglingIds.delete(key);
+      if (!unmounted) {
+        if (inputEl) {
+          inputEl.checked = !checked;
+          inputEl.disabled = false;
+        }
+        showToast(formatApiError(err), 'error', 6500);
+      }
+    }
+  }
+
   async function handleDelete(table) {
     const confirmed = await confirmModal({
       title: 'Удалить таблицу балансировки?',
@@ -443,6 +552,7 @@ export function mountTables(container, ctx = {}) {
     }
 
     const isEdit = Boolean(existingTable);
+    const initialEnabled = isEdit ? existingTable.enabled !== false : true;
     const initialSelected = new Set(
       isEdit && Array.isArray(existingTable.interface_ids)
         ? existingTable.interface_ids.map(String)
@@ -492,7 +602,7 @@ export function mountTables(container, ctx = {}) {
                         <div class="cell-sub mono truncate">${escapeHtml(subParts.join(' · '))}</div>
                       </div>
                     </div>
-                    ${statusBadge(iface.status)}
+                    ${statusBadge(iface.enabled === false ? 'DISABLED' : iface.status)}
                   </label>
                 `;
               })
@@ -551,6 +661,24 @@ export function mountTables(container, ctx = {}) {
           </p>
         </div>
 
+        <div class="form-section">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <label class="form-label" for="table-enabled" style="margin: 0;">Таблица активна</label>
+              <p class="form-hint">Отключённая таблица ставит зависимые маршруты на паузу, но сами туннели остаются включёнными и работают в других таблицах.</p>
+            </div>
+            <label class="toggle-switch">
+              <input
+                type="checkbox"
+                id="table-enabled"
+                name="enabled"
+                ${initialEnabled ? 'checked' : ''}
+              >
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
         <div class="alert-banner alert-banner-warning mt-3 hidden" data-ks-warning role="status">
           ${icon('killSwitch')}
           <div>Внимание: все выбранные туннели сейчас не в сети — для таблицы активируется Kill-Switch (DROP).</div>
@@ -583,6 +711,9 @@ export function mountTables(container, ctx = {}) {
       onMount({ el, close }) {
         const form = /** @type {HTMLFormElement | null} */ (el.querySelector('#table-form'));
         const nameInput = /** @type {HTMLInputElement | null} */ (el.querySelector('input[name="name"]'));
+        const enabledInput = /** @type {HTMLInputElement | null} */ (
+          el.querySelector('#table-enabled')
+        );
         const selectedCountEl = el.querySelector('[data-selected-count]');
         const ksWarningEl = el.querySelector('[data-ks-warning]');
         const checklistSearchInput = /** @type {HTMLInputElement | null} */ (
@@ -625,16 +756,43 @@ export function mountTables(container, ctx = {}) {
           if (selectedCountEl) {
             selectedCountEl.textContent = `Выбрано: ${selectedIds.length} из ${interfaces.length}`;
           }
-          if (ksWarningEl) {
-            const hasOnline = selectedIds.some((id) => {
-              const iface = interfacesById.get(id);
-              return iface && String(iface.status || '').toUpperCase() === 'ONLINE';
-            });
-            if (selectedIds.length > 0 && !hasOnline) {
-              ksWarningEl.classList.remove('hidden');
-            } else {
-              ksWarningEl.classList.add('hidden');
-            }
+          if (!ksWarningEl) {
+            return;
+          }
+          const isTableEnabled = enabledInput ? Boolean(enabledInput.checked) : true;
+          if (!isTableEnabled || selectedIds.length === 0) {
+            ksWarningEl.classList.add('hidden');
+            return;
+          }
+
+          const selectedIfaces = selectedIds
+            .map((id) => interfacesById.get(id))
+            .filter(Boolean);
+          const enabledSelected = selectedIfaces.filter(
+            (iface) =>
+              iface.enabled !== false && String(iface.status || '').toUpperCase() !== 'DISABLED'
+          );
+
+          if (selectedIfaces.length > 0 && enabledSelected.length === 0) {
+            ksWarningEl.innerHTML = `
+              ${icon('pause')}
+              <div>Все выбранные туннели отключены вручную — таблица будет находиться на каскадной паузе (маршруты не активируются).</div>
+            `;
+            ksWarningEl.classList.remove('hidden');
+            return;
+          }
+
+          const hasOnline = enabledSelected.some(
+            (iface) => String(iface.status || '').toUpperCase() === 'ONLINE'
+          );
+          if (!hasOnline) {
+            ksWarningEl.innerHTML = `
+              ${icon('killSwitch')}
+              <div>Внимание: все выбранные туннели сейчас не в сети — для таблицы активируется Kill-Switch (DROP).</div>
+            `;
+            ksWarningEl.classList.remove('hidden');
+          } else {
+            ksWarningEl.classList.add('hidden');
           }
         };
 
@@ -644,7 +802,7 @@ export function mountTables(container, ctx = {}) {
           form.addEventListener('change', (event) => {
             if (
               event.target instanceof HTMLInputElement &&
-              event.target.name === 'interface_ids'
+              (event.target.name === 'interface_ids' || event.target.name === 'enabled')
             ) {
               setFormError('');
               syncSelectionState();
@@ -685,6 +843,7 @@ export function mountTables(container, ctx = {}) {
 
           const name = nameInput ? nameInput.value.trim() : '';
           const interfaceIds = getSelectedIds();
+          const enabled = enabledInput ? Boolean(enabledInput.checked) : true;
 
           if (!name) {
             setFormError('Укажите название таблицы балансировки.');
@@ -705,7 +864,7 @@ export function mountTables(container, ctx = {}) {
           }
 
           try {
-            const payload = { name, interface_ids: interfaceIds };
+            const payload = { name, interface_ids: interfaceIds, enabled };
             if (isEdit) {
               await api.updateTable(existingTable.id, payload);
             } else {
@@ -809,6 +968,17 @@ export function mountTables(container, ctx = {}) {
           searchInput.value = '';
         }
         renderTable();
+      }
+    });
+
+    tableCardEl.addEventListener('change', (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLInputElement)) {
+        return;
+      }
+      const id = target.getAttribute('data-toggle-id');
+      if (id) {
+        handleToggleTable(id, target.checked, target);
       }
     });
   }

@@ -546,6 +546,9 @@ const STATUS_BADGE_CONFIG = {
   ONLINE: { cls: 'badge-online', label: 'ONLINE', dot: true },
   OFFLINE: { cls: 'badge-offline', label: 'OFFLINE', dot: true },
   DISABLED: { cls: 'badge-disabled', label: 'Отключён', dot: true },
+  PAUSED: { cls: 'badge-paused', label: 'Пауза (каскад)', dot: true },
+  ADMIN: { cls: 'badge-admin', label: 'Админ', dot: false },
+  VPN_ONLY: { cls: 'badge-vpn-only', label: 'Только VPN (откл.)', dot: true },
   ACTIVE: { cls: 'badge-online', label: 'Активен', dot: true },
   KILL_SWITCH: { cls: 'badge-danger', label: 'Kill-Switch', dot: true },
   REMOVED: { cls: 'badge-warning', label: 'Удалён в Amnezia', dot: true },
@@ -555,6 +558,51 @@ const STATUS_BADGE_CONFIG = {
   DROP: { cls: 'badge-danger', label: 'Блокировать (drop)', dot: false },
   TABLE: { cls: 'badge-accent', label: 'Таблица', dot: false },
 };
+
+const DISABLED_REASON_LABELS = {
+  manual: 'Отключено вручную',
+  no_enabled_domain_groups: 'Все доменные группы отключены',
+  no_enabled_ipsets: 'Все IP-списки отключены',
+  no_enabled_interfaces: 'Все туннели таблицы отключены',
+  table_disabled: 'Таблица балансировки отключена',
+};
+
+/**
+ * Преобразует массив кодов причин отключения/паузы в человекочитаемую строку.
+ * @param {string[] | null | undefined} reasons
+ * @returns {string}
+ */
+export function formatDisabledReasons(reasons) {
+  if (!Array.isArray(reasons) || reasons.length === 0) {
+    return '';
+  }
+  return reasons
+    .map((code) => {
+      const key = String(code ?? '').trim();
+      if (!key) {
+        return '';
+      }
+      return DISABLED_REASON_LABELS[key] || key;
+    })
+    .filter(Boolean)
+    .join('; ');
+}
+
+/**
+ * Рендерит бейдж каскадной авто-паузы с подсказкой причин.
+ * @param {{ cascade_disabled?: boolean, disabled_reasons?: string[] } | null | undefined} entity
+ * @param {{ label?: string }} [options]
+ * @returns {string}
+ */
+export function renderCascadeBadge(entity, { label = 'Пауза (каскад)' } = {}) {
+  if (!entity || !entity.cascade_disabled) {
+    return '';
+  }
+  const tooltip =
+    formatDisabledReasons(entity.disabled_reasons) ||
+    'Приостановлено каскадом зависимостей';
+  return `<span class="badge badge-paused" title="${escapeHtml(tooltip)}">${icon('pause', 'icon-sm')}<span>${escapeHtml(label)}</span></span>`;
+}
 
 /**
  * Возвращает HTML бейджа статуса.
@@ -710,7 +758,7 @@ export function renderLoadingState(text = 'Загрузка данных...') {
 }
 
 const INTERACTIVE_ROW_SELECTOR =
-  'button, a, input, select, textarea, label, .toggle-switch, .row-actions';
+  'button, a, input, select, textarea, label, .toggle-switch, .admin-toggle-btn, .row-actions';
 
 /**
  * Навешивает обработчик двойного клика на строки таблицы tbody tr[data-row-id].

@@ -590,6 +590,8 @@ AllowedIPs = fd86:ea04:1115::99/128
                     "name": "Домашний ПК",
                     "ip": "10.8.1.2",
                     "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
                 },
                 {
                     "id": phone_id,
@@ -597,6 +599,8 @@ AllowedIPs = fd86:ea04:1115::99/128
                     "name": "Смартфон",
                     "ip": "10.8.1.3",
                     "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
                 },
             ],
         )
@@ -630,6 +634,8 @@ AllowedIPs = fd86:ea04:1115::99/128
                 "name": "Домашний ПК",
                 "ip": "10.8.1.2",
                 "present_in_amnezia": False,
+                "enabled": True,
+                "is_admin": False,
             },
         )
         self.assertTrue(step3[1]["present_in_amnezia"])
@@ -670,6 +676,213 @@ AllowedIPs = fd86:ea04:1115::99/128
         self.assertFalse(merged[0]["present_in_amnezia"])
         self.assertEqual(merged[1]["id"], f"{colliding_id}_2")
         self.assertTrue(merged[1]["present_in_amnezia"])
+
+    def test_merge_clients_preserves_enabled_and_is_admin_on_resync_rename_and_ip_change(
+        self,
+    ) -> None:
+        pc_id = make_client_id(PUBKEY_PC)
+        phone_id = make_client_id(PUBKEY_PHONE)
+        existing = [
+            {
+                "id": pc_id,
+                "public_key": PUBKEY_PC,
+                "name": "Админ ПК",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+                "enabled": True,
+                "is_admin": True,
+            },
+            {
+                "id": phone_id,
+                "public_key": PUBKEY_PHONE,
+                "name": "Смартфон",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": True,
+                "enabled": False,
+                "is_admin": False,
+            },
+        ]
+
+        merged = merge_clients(
+            existing_clients=existing,
+            active_peers=[
+                {"public_key": PUBKEY_PC, "name": "Главный ПК", "ip": "10.8.1.20"},
+                {"public_key": PUBKEY_PHONE, "name": "Рабочий телефон", "ip": "10.8.1.30"},
+            ],
+        )
+
+        self.assertEqual(
+            merged,
+            [
+                {
+                    "id": pc_id,
+                    "public_key": PUBKEY_PC,
+                    "name": "Главный ПК",
+                    "ip": "10.8.1.20",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+                {
+                    "id": phone_id,
+                    "public_key": PUBKEY_PHONE,
+                    "name": "Рабочий телефон",
+                    "ip": "10.8.1.30",
+                    "present_in_amnezia": True,
+                    "enabled": False,
+                    "is_admin": False,
+                },
+            ],
+        )
+
+    def test_merge_clients_preserves_enabled_and_is_admin_when_absent_and_reappearing(
+        self,
+    ) -> None:
+        pc_id = make_client_id(PUBKEY_PC)
+        phone_id = make_client_id(PUBKEY_PHONE)
+        existing = [
+            {
+                "id": pc_id,
+                "public_key": PUBKEY_PC,
+                "name": "Админ ПК",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+                "enabled": True,
+                "is_admin": True,
+            },
+            {
+                "id": phone_id,
+                "public_key": PUBKEY_PHONE,
+                "name": "Смартфон",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": True,
+                "enabled": False,
+                "is_admin": False,
+            },
+        ]
+
+        # Both clients disappear from Amnezia: flags must stay intact with present_in_amnezia=False.
+        absent = merge_clients(existing_clients=existing, active_peers=[])
+        self.assertEqual(
+            absent,
+            [
+                {
+                    "id": pc_id,
+                    "public_key": PUBKEY_PC,
+                    "name": "Админ ПК",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": False,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+                {
+                    "id": phone_id,
+                    "public_key": PUBKEY_PHONE,
+                    "name": "Смартфон",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": False,
+                    "enabled": False,
+                    "is_admin": False,
+                },
+            ],
+        )
+
+        # Both clients reappear in Amnezia: flags must remain preserved.
+        reappeared = merge_clients(
+            existing_clients=absent,
+            active_peers=[
+                {"public_key": PUBKEY_PC, "name": "Админ ПК (вернулся)", "ip": "10.8.1.2"},
+                {"public_key": PUBKEY_PHONE, "name": "Смартфон (вернулся)", "ip": "10.8.1.3"},
+            ],
+        )
+        self.assertEqual(
+            reappeared,
+            [
+                {
+                    "id": pc_id,
+                    "public_key": PUBKEY_PC,
+                    "name": "Админ ПК (вернулся)",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": True,
+                },
+                {
+                    "id": phone_id,
+                    "public_key": PUBKEY_PHONE,
+                    "name": "Смартфон (вернулся)",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,
+                    "enabled": False,
+                    "is_admin": False,
+                },
+            ],
+        )
+
+    def test_merge_clients_defaults_for_legacy_existing_invalid_types_and_new_peers(
+        self,
+    ) -> None:
+        existing = [
+            {
+                # Legacy client present in Amnezia without enabled/is_admin fields.
+                "id": "cli_legacy_present",
+                "public_key": PUBKEY_PC,
+                "name": "Старый ПК",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+            },
+            {
+                # Legacy client absent from Amnezia with non-bool values (must fall back to defaults).
+                "id": "cli_legacy_absent",
+                "public_key": PUBKEY_PHONE,
+                "name": "Старый телефон",
+                "ip": "10.8.1.3",
+                "present_in_amnezia": True,
+                "enabled": 0,
+                "is_admin": "true",
+            },
+        ]
+
+        merged = merge_clients(
+            existing_clients=existing,
+            active_peers=[
+                {"public_key": PUBKEY_PC, "name": "Старый ПК", "ip": "10.8.1.2"},
+                {"public_key": PUBKEY_UNLISTED, "name": "Новый клиент", "ip": "10.8.1.4"},
+            ],
+        )
+
+        self.assertEqual(
+            merged,
+            [
+                {
+                    "id": "cli_legacy_present",
+                    "public_key": PUBKEY_PC,
+                    "name": "Старый ПК",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
+                },
+                {
+                    "id": "cli_legacy_absent",
+                    "public_key": PUBKEY_PHONE,
+                    "name": "Старый телефон",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": False,
+                    "enabled": True,
+                    "is_admin": False,
+                },
+                {
+                    "id": make_client_id(PUBKEY_UNLISTED),
+                    "public_key": PUBKEY_UNLISTED,
+                    "name": "Новый клиент",
+                    "ip": "10.8.1.4",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
+                },
+            ],
+        )
 
     def test_sync_with_amnezia_end_to_end(self) -> None:
         clients_table_json = json.dumps(
@@ -780,6 +993,8 @@ AllowedIPs = fd86:ea04:1115::99/128
                     "name": "Старый телефон",
                     "ip": "10.8.1.3",
                     "present_in_amnezia": False,
+                    "enabled": True,
+                    "is_admin": False,
                 },
                 {
                     "id": make_client_id(PUBKEY_PC),
@@ -787,6 +1002,8 @@ AllowedIPs = fd86:ea04:1115::99/128
                     "name": "ПК",
                     "ip": "10.8.1.2",
                     "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
                 },
                 {
                     "id": make_client_id(PUBKEY_UNLISTED),
@@ -794,6 +1011,8 @@ AllowedIPs = fd86:ea04:1115::99/128
                     "name": "Клиент 10.8.1.4",
                     "ip": "10.8.1.4",
                     "present_in_amnezia": True,
+                    "enabled": True,
+                    "is_admin": False,
                 },
             ],
         )

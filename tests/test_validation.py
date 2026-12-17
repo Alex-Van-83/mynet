@@ -472,8 +472,32 @@ class TableValidationTests(unittest.TestCase):
         )
         self.assertEqual(
             result,
-            {"name": "Основной пул", "interface_ids": ["if_1", "if_2"]},
+            {"name": "Основной пул", "interface_ids": ["if_1", "if_2"], "enabled": True},
         )
+
+        disabled = validate_table_payload(
+            "Резерв",
+            ["if_2"],
+            existing_interfaces=self.existing_interfaces,
+            enabled=False,
+        )
+        self.assertEqual(
+            disabled,
+            {"name": "Резерв", "interface_ids": ["if_2"], "enabled": False},
+        )
+
+    def test_invalid_table_enabled_raises_bad_request(self) -> None:
+        for bad_enabled in ("yes", "true", 1, 0, None):
+            with self.subTest(enabled=bad_enabled):
+                with self.assertRaises(BadRequestError) as ctx:
+                    validate_table_payload(
+                        "Пул",
+                        ["if_1"],
+                        existing_interfaces=self.existing_interfaces,
+                        enabled=bad_enabled,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx.exception.http_status, 400)
+                self.assertEqual(ctx.exception.details.get("field"), "enabled")
 
     def test_invalid_table_name_empty_or_duplicates(self) -> None:
         with self.assertRaises(BadRequestError):
@@ -564,6 +588,7 @@ class IpsetValidationTests(unittest.TestCase):
             {
                 "id": "set_services",
                 "name": "Целевые сервисы",
+                "enabled": True,
                 "mode": "static",
                 "urls": [
                     "https://example.invalid/list1.txt",
@@ -584,6 +609,7 @@ class IpsetValidationTests(unittest.TestCase):
             ["203.0.113.99"],
         )
         self.assertNotIn("id", without_id)
+        self.assertIs(without_id["enabled"], True)
         self.assertEqual(without_id["urls"], [])
         self.assertEqual(without_id["manual_entries"], ["203.0.113.99"])
 
@@ -673,6 +699,7 @@ class IpsetValidationTests(unittest.TestCase):
             {
                 "id": "set_yt_dyn",
                 "name": "YouTube Dynamic",
+                "enabled": True,
                 "mode": "dynamic",
                 "urls": [],
                 "manual_entries": [],
@@ -756,6 +783,74 @@ class IpsetValidationTests(unittest.TestCase):
                 }
             )
         self.assertEqual(ctx_mode.exception.code, "INVALID_IPSET_MODE")
+
+    def test_validate_ipset_payload_enabled_flag(self) -> None:
+        dgs = [{"id": "dg_youtube", "name": "YouTube"}]
+
+        # Positional form: default True, explicit False, invalid type
+        pos_default = validate_ipset_payload("Pos Default", [], ["203.0.113.1"])
+        self.assertIs(pos_default["enabled"], True)
+
+        pos_disabled = validate_ipset_payload(
+            "Pos Disabled",
+            [],
+            ["203.0.113.1"],
+            enabled=False,
+        )
+        self.assertIs(pos_disabled["enabled"], False)
+
+        # Mapping form (static & dynamic): default True, None -> True, explicit False, kwarg override
+        map_none = validate_ipset_payload(
+            {"name": "Map None", "manual_entries": ["203.0.113.1"], "enabled": None}
+        )
+        self.assertIs(map_none["enabled"], True)
+
+        map_disabled_static = validate_ipset_payload(
+            {"name": "Map Static Off", "manual_entries": ["203.0.113.1"], "enabled": False}
+        )
+        self.assertIs(map_disabled_static["enabled"], False)
+
+        map_disabled_dyn = validate_ipset_payload(
+            {
+                "name": "Map Dyn Off",
+                "mode": "dynamic",
+                "domain_group_ids": ["dg_youtube"],
+                "enabled": False,
+            },
+            domain_groups=dgs,
+        )
+        self.assertIs(map_disabled_dyn["enabled"], False)
+
+        kwarg_override = validate_ipset_payload(
+            {"name": "Override", "manual_entries": ["203.0.113.1"], "enabled": True},
+            enabled=False,
+        )
+        self.assertIs(kwarg_override["enabled"], False)
+
+        # Invalid enabled values raise BadRequestError
+        for bad_enabled in ("yes", "false", 1, 0):
+            with self.subTest(source="mapping", enabled=bad_enabled):
+                with self.assertRaises(BadRequestError) as ctx_map:
+                    validate_ipset_payload(
+                        {
+                            "name": "Bad Enabled",
+                            "manual_entries": ["203.0.113.1"],
+                            "enabled": bad_enabled,
+                        }
+                    )
+                self.assertEqual(ctx_map.exception.http_status, 400)
+                self.assertEqual(ctx_map.exception.details.get("field"), "enabled")
+
+            with self.subTest(source="kwarg", enabled=bad_enabled):
+                with self.assertRaises(BadRequestError) as ctx_kw:
+                    validate_ipset_payload(
+                        "Bad Enabled",
+                        [],
+                        ["203.0.113.1"],
+                        enabled=bad_enabled,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx_kw.exception.http_status, 400)
+                self.assertEqual(ctx_kw.exception.details.get("field"), "enabled")
 
 
 class RouteValidationTests(unittest.TestCase):
@@ -1166,10 +1261,43 @@ class DomainGroupAndDnsValidationTests(unittest.TestCase):
             {
                 "id": "dg_youtube",
                 "name": "YouTube",
+                "enabled": True,
                 "urls": ["https://example.invalid/yt.txt"],
                 "manual_domains": ["youtube.com", "youtu.be"],
             },
         )
+
+        # Explicit enabled=False and enabled=None (defaults to True)
+        dg_disabled = validate_domain_group_payload(
+            {
+                "name": "Disabled DG",
+                "manual_domains": ["example.com"],
+                "enabled": False,
+            }
+        )
+        self.assertIs(dg_disabled["enabled"], False)
+
+        dg_none_enabled = validate_domain_group_payload(
+            {
+                "name": "None Enabled DG",
+                "manual_domains": ["example.com"],
+                "enabled": None,
+            }
+        )
+        self.assertIs(dg_none_enabled["enabled"], True)
+
+        for bad_enabled in ("yes", "true", 1, 0):
+            with self.subTest(enabled=bad_enabled):
+                with self.assertRaises(BadRequestError) as ctx_en:
+                    validate_domain_group_payload(
+                        {
+                            "name": "Bad Enabled DG",
+                            "manual_domains": ["example.com"],
+                            "enabled": bad_enabled,
+                        }
+                    )
+                self.assertEqual(ctx_en.exception.http_status, 400)
+                self.assertEqual(ctx_en.exception.details.get("field"), "enabled")
 
         with self.assertRaises(BadRequestError) as ctx_empty:
             validate_domain_group_payload(

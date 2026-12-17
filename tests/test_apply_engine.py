@@ -1717,6 +1717,219 @@ class TestApplyEngineIntegration(unittest.TestCase):
         self.assertTrue(any("nf_conntrack_acct" in w for w in res.warnings))
         self.assertTrue(any("tcpdump" in w for w in res.warnings))
 
+    def test_apply_skips_inactive_domain_groups_and_ipsets_and_unloads_kernel_sets(self) -> None:
+        dg_dir = Path(self._tmp.name) / "data" / "domain_groups"
+        fetched_dg_urls: list[str] = []
+
+        def fake_dg_fetcher(url: str, timeout: float, max_bytes: int) -> str:
+            fetched_dg_urls.append(url)
+            if "active" in url:
+                return "active-url.example\n"
+            if "paused" in url:
+                return "paused-url.example\n"
+            return "never-url.example\n"
+
+        dg_manager = DomainGroupManager(
+            groups_dir=dg_dir,
+            env=self.env_cfg,
+            fetcher=fake_dg_fetcher,
+            lock=self.store.lock,
+        )
+        dns_manager = DnsManager(self.docker)
+        engine = ApplyEngine(
+            self.store,
+            self.docker,
+            self.ipset_manager,
+            env=self.env_cfg,
+            tunnel_manager=self.tunnel_manager,
+            domain_group_manager=dg_manager,
+            dns_manager=dns_manager,
+            runtime_state_path=self.runtime_state_path,
+        )
+
+        self.store.create_domain_group(
+            {
+                "id": "dg_active",
+                "name": "Active DG",
+                "enabled": True,
+                "urls": ["https://example.invalid/active.domains"],
+                "manual_domains": ["active.example"],
+            }
+        )
+        self.store.create_domain_group(
+            {
+                "id": "dg_paused",
+                "name": "To Pause DG",
+                "enabled": True,
+                "urls": ["https://example.invalid/paused.domains"],
+                "manual_domains": ["paused.example"],
+            }
+        )
+        self.store.create_domain_group(
+            {
+                "id": "dg_off",
+                "name": "Disabled DG",
+                "enabled": False,
+                "urls": ["https://example.invalid/never.domains"],
+                "manual_domains": ["never.example"],
+            }
+        )
+        self.store.create_ipset(
+            name="Disabled Static",
+            ipset_id="static_off",
+            urls=["https://example.test/static_off.zone"],
+            manual_entries=["203.0.113.50/32"],
+            enabled=False,
+        )
+        self.store.create_ipset(
+            name="Dynamic Active",
+            ipset_id="dyn_active",
+            mode="dynamic",
+            domain_group_ids=["dg_active"],
+            dynamic_ttl=3600,
+        )
+        self.store.create_ipset(
+            name="Dynamic Cascade",
+            ipset_id="dyn_cascade",
+            mode="dynamic",
+            domain_group_ids=["dg_paused"],
+            dynamic_ttl=3600,
+        )
+        self.store.update_dns({"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353})
+
+        # 1. Initial apply: skips manually disabled dg_off and static_off
+        with (
+            mock.patch.object(
+                dg_manager,
+                "ensure_all_groups",
+                wraps=dg_manager.ensure_all_groups,
+            ) as spy_ensure_groups,
+            mock.patch.object(
+                dg_manager,
+                "get_all_domains_map",
+                wraps=dg_manager.get_all_domains_map,
+            ) as spy_domains_map,
+            mock.patch.object(
+                self.ipset_manager,
+                "ensure_all_ipsets",
+                wraps=self.ipset_manager.ensure_all_ipsets,
+            ) as spy_ensure_ipsets,
+            mock.patch.object(
+                self.ipset_manager,
+                "cleanup_unused_ipsets",
+                wraps=self.ipset_manager.cleanup_unused_ipsets,
+            ) as spy_cleanup_ipsets,
+        ):
+            res1 = engine.apply()
+
+        self.assertTrue(res1.ok)
+        self.assertEqual(
+            [g["id"] for g in spy_ensure_groups.call_args.args[0]],
+            ["dg_active", "dg_paused"],
+        )
+        self.assertEqual(
+            [g["id"] for g in spy_domains_map.call_args.args[0]],
+            ["dg_active", "dg_paused"],
+        )
+        self.assertEqual(
+            [s["id"] for s in spy_ensure_ipsets.call_args.args[1]],
+            ["services", "dyn_active", "dyn_cascade"],
+        )
+        self.assertEqual(
+            spy_cleanup_ipsets.call_args.args[1],
+            ["services", "dyn_active", "dyn_cascade"],
+        )
+        self.assertNotIn("https://example.invalid/never.domains", fetched_dg_urls)
+        self.assertNotIn("https://example.test/static_off.zone", self.fetched_urls)
+        self.assertIn("mynet_services", self.fake_env.ipsets)
+        self.assertIn("mynet_dyn_active", self.fake_env.ipsets)
+        self.assertIn("mynet_dyn_cascade", self.fake_env.ipsets)
+        self.assertNotIn("mynet_static_off", self.fake_env.ipsets)
+        self.assertTrue((self.ipsets_dir / "services.zone").exists())
+        self.assertTrue((self.ipsets_dir / "services.urls.cache").exists())
+        self.assertTrue((dg_dir / "dg_paused.domains").exists())
+        self.assertTrue((dg_dir / "dg_paused.urls.cache").exists())
+
+        # 2. Disable static ipset 'services' and domain group 'dg_paused' (cascades to 'dyn_cascade')
+        self.store.toggle_ipset("services", False)
+        self.store.toggle_domain_group("dg_paused", False)
+
+        with (
+            mock.patch.object(
+                dg_manager,
+                "ensure_all_groups",
+                wraps=dg_manager.ensure_all_groups,
+            ) as spy_ensure_groups_2,
+            mock.patch.object(
+                dg_manager,
+                "get_all_domains_map",
+                wraps=dg_manager.get_all_domains_map,
+            ) as spy_domains_map_2,
+            mock.patch.object(
+                self.ipset_manager,
+                "ensure_all_ipsets",
+                wraps=self.ipset_manager.ensure_all_ipsets,
+            ) as spy_ensure_ipsets_2,
+            mock.patch.object(
+                self.ipset_manager,
+                "cleanup_unused_ipsets",
+                wraps=self.ipset_manager.cleanup_unused_ipsets,
+            ) as spy_cleanup_ipsets_2,
+        ):
+            res2 = engine.apply()
+
+        self.assertTrue(res2.ok)
+        self.assertEqual(
+            [g["id"] for g in spy_ensure_groups_2.call_args.args[0]],
+            ["dg_active"],
+        )
+        self.assertEqual(
+            [g["id"] for g in spy_domains_map_2.call_args.args[0]],
+            ["dg_active"],
+        )
+        self.assertEqual(
+            [s["id"] for s in spy_ensure_ipsets_2.call_args.args[1]],
+            ["dyn_active"],
+        )
+        self.assertEqual(
+            spy_cleanup_ipsets_2.call_args.args[1],
+            ["dyn_active"],
+        )
+
+        # Kernel unloads disabled/paused sets while keeping active & foreign sets
+        self.assertNotIn("mynet_services", self.fake_env.ipsets)
+        self.assertNotIn("mynet_dyn_cascade", self.fake_env.ipsets)
+        self.assertIn("mynet_dyn_active", self.fake_env.ipsets)
+        self.assertIn("foreign_set", self.fake_env.ipsets)
+
+        # Local disk caches and cached status for disabled sets remain untouched
+        self.assertTrue((self.ipsets_dir / "services.zone").exists())
+        self.assertTrue((self.ipsets_dir / "services.urls.cache").exists())
+        self.assertTrue((dg_dir / "dg_paused.domains").exists())
+        self.assertTrue((dg_dir / "dg_paused.urls.cache").exists())
+        self.assertIn("services", res2.ipset_statuses)
+        self.assertEqual(res2.ipset_statuses["services"]["entry_count"], 3)
+        self.assertIn("dyn_active", res2.ipset_statuses)
+
+        # dnsmasq config excludes disabled group and cascade-paused dynamic ipset
+        conf_after = self.fake_env.tmp_files.get(DNSMASQ_CONF_PATH, "")
+        self.assertIn("active.example", conf_after)
+        self.assertIn("mynet_dyn_active", conf_after)
+        self.assertNotIn("paused.example", conf_after)
+        self.assertNotIn("mynet_dyn_cascade", conf_after)
+
+        # 3. Re-enabling restores kernel sets from disk cache without re-fetching URLs
+        url_fetches_before = len(self.fetched_urls)
+        dg_fetches_before = len(fetched_dg_urls)
+        self.store.toggle_ipset("services", True)
+        self.store.toggle_domain_group("dg_paused", True)
+        res3 = engine.apply()
+        self.assertTrue(res3.ok)
+        self.assertIn("mynet_services", self.fake_env.ipsets)
+        self.assertIn("mynet_dyn_cascade", self.fake_env.ipsets)
+        self.assertEqual(len(self.fetched_urls), url_fetches_before)
+        self.assertEqual(len(fetched_dg_urls), dg_fetches_before)
+
 
 if __name__ == "__main__":
     unittest.main()

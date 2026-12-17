@@ -6,10 +6,12 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
+import logging
 import re
 import shlex
 from typing import Any
 
+from mynet.cascade import resolve_effective_states
 from mynet.constants import (
     BLACKHOLE_ROUTE_TABLE,
     CLIENT_OTHER_ID,
@@ -36,6 +38,7 @@ from mynet.constants import (
     IPTABLES_MANGLE_PREROUTING_CHAIN,
     IPTABLES_NAT_POSTROUTING_CHAIN,
     IPTABLES_NAT_PREROUTING_CHAIN,
+    IPTABLES_RECLASSIFY_CHAIN,
     IPTABLES_SNI_CHAIN,
     IPTABLES_STATS_CHAIN,
     IPTABLES_STATS_CLIENT_IN_PREFIX,
@@ -102,6 +105,8 @@ _IPTABLES_TABLES: tuple[str, ...] = ("mangle", "filter", "nat")
 _HIGH_MASK_HEX: str = f"0x{CONNMARK_HIGH_MASK:08x}"
 _LOW_MASK_HEX: str = f"0x{CONNMARK_LOW_MASK:08x}"
 _FULL_MASK_HEX: str = f"0x{CONNMARK_FULL_MASK:08x}"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -726,6 +731,14 @@ def _normalize_ipv4_source(raw: Any) -> str | None:
         return None
 
 
+def _is_client_enabled(client: Mapping[str, Any]) -> bool:
+    """Return True if client is enabled (missing/None defaults to True)."""
+    raw_enabled = client.get("enabled")
+    if raw_enabled is None:
+        return True
+    return bool(raw_enabled)
+
+
 def _resolve_interfaces(
     settings: Mapping[str, Any],
     *,
@@ -800,6 +813,7 @@ def build_network_plan(
 ) -> NetworkPlan:
     """Build a complete deterministic plan of Linux routing and iptables rules for MyNet."""
     warnings: list[str] = []
+    cascade = resolve_effective_states(settings)
 
     amnezia_cfg = settings.get("amnezia")
     amz = amnezia_cfg if isinstance(amnezia_cfg, Mapping) else {}
@@ -859,8 +873,10 @@ def build_network_plan(
     raw_clients = settings.get("clients")
     clients_by_id: dict[str, Mapping[str, Any]] = {}
     active_clients: list[tuple[str, str]] = []
+    disabled_live_client_ips: list[str] = []
     seen_active_cids: set[str] = set()
     seen_active_ips: set[str] = set()
+    seen_disabled_ips: set[str] = set()
     if isinstance(raw_clients, Sequence) and not isinstance(raw_clients, (str, bytes)):
         for client in raw_clients:
             if not isinstance(client, Mapping):
@@ -869,10 +885,15 @@ def build_network_plan(
             if not cid:
                 continue
             clients_by_id[cid] = client
-            if client.get("present_in_amnezia") is not True or cid in seen_active_cids:
+            if client.get("present_in_amnezia") is not True:
                 continue
             norm_ip = _normalize_ipv4_source(client.get("ip"))
-            if not norm_ip or norm_ip in seen_active_ips:
+            if not norm_ip:
+                continue
+            if not _is_client_enabled(client) and norm_ip not in seen_disabled_ips:
+                seen_disabled_ips.add(norm_ip)
+                disabled_live_client_ips.append(norm_ip)
+            if cid in seen_active_cids or norm_ip in seen_active_ips:
                 continue
             seen_active_cids.add(cid)
             seen_active_ips.add(norm_ip)
@@ -937,39 +958,9 @@ def build_network_plan(
         IPTABLES_MANGLE_OUTPUT_CHAIN,
     ]
     mangle_rules: list[list[str]] = []
+    classify_rules: list[list[str]] = []
 
-    # 4.1 MYNET_PREROUTING: classify NEW + restore low-16-bit fwmark ONLY on -i <amz_iface>
-    mangle_rules.extend(
-        [
-            [
-                "-A",
-                IPTABLES_MANGLE_PREROUTING_CHAIN,
-                "-i",
-                amz_iface,
-                "-m",
-                "conntrack",
-                "--ctstate",
-                "NEW",
-                "-j",
-                IPTABLES_CLASSIFY_CHAIN,
-            ],
-            [
-                "-A",
-                IPTABLES_MANGLE_PREROUTING_CHAIN,
-                "-i",
-                amz_iface,
-                "-j",
-                "CONNMARK",
-                "--restore-mark",
-                "--nfmask",
-                _LOW_MASK_HEX,
-                "--ctmask",
-                _LOW_MASK_HEX,
-            ],
-        ]
-    )
-
-    # 4.2 MYNET_CLASSIFY: unconditional local exceptions first
+    # 4.1 MYNET_CLASSIFY: unconditional local exceptions first
     local_mark_hex = f"0x{DIR_LOCAL_MARK:08x}"
     local_return_rule = [
         "-A",
@@ -987,7 +978,7 @@ def build_network_plan(
         local_destinations.append(f"{amz_dns}/32")
 
     for dest in local_destinations:
-        mangle_rules.append(
+        classify_rules.append(
             [
                 "-A",
                 IPTABLES_CLASSIFY_CHAIN,
@@ -999,13 +990,38 @@ def build_network_plan(
                 f"{local_mark_hex}/{_FULL_MASK_HEX}",
             ]
         )
-        mangle_rules.append(list(local_return_rule))
+        classify_rules.append(list(local_return_rule))
 
-    # 4.3 Enabled routes sorted by (float(priority), id)
-    enabled_routes: list[Mapping[str, Any]] = [
-        r for r in routes_seq if isinstance(r, Mapping) and bool(r.get("enabled", False))
+    # 4.2 MYNET_CLASSIFY: isolate external traffic of disabled live clients
+    for client_ip in disabled_live_client_ips:
+        classify_rules.append(
+            [
+                "-A",
+                IPTABLES_CLASSIFY_CHAIN,
+                "-s",
+                client_ip,
+                "-j",
+                "CONNMARK",
+                "--set-xmark",
+                f"0x{DROP_MARK:08x}/{_FULL_MASK_HEX}",
+            ]
+        )
+        classify_rules.append(
+            [
+                "-A",
+                IPTABLES_CLASSIFY_CHAIN,
+                "-s",
+                client_ip,
+                "-j",
+                "RETURN",
+            ]
+        )
+
+    # 4.3 Effective routes sorted by (float(priority), id) + inactive routes for conntrack reset
+    sorted_routes: list[Mapping[str, Any]] = [
+        r for r in routes_seq if isinstance(r, Mapping)
     ]
-    enabled_routes.sort(
+    sorted_routes.sort(
         key=lambda r: (float(r.get("priority", 0.0)), str(r.get("id") or ""))
     )
 
@@ -1015,19 +1031,43 @@ def build_network_plan(
     route_match_helper_rules: list[list[str]] = []
     # (dir_mark, route_client_ids, is_table_action, tunnel_fwmarks)
     active_route_entries: list[tuple[int, frozenset[str], bool, tuple[int, ...]]] = []
+    inactive_drop_marks: list[int] = []
+    inactive_non_drop_marks: list[int] = []
+    seen_inactive_drop_marks: set[int] = set()
+    seen_inactive_non_drop_marks: set[int] = set()
+    seen_route_ids: set[str] = set()
     route_chain_counter = 0
 
-    for route in enabled_routes:
+    def _record_inactive_route(dir_mark_val: int, route_action: str) -> None:
+        if route_action == "drop":
+            if dir_mark_val not in seen_inactive_drop_marks:
+                seen_inactive_drop_marks.add(dir_mark_val)
+                inactive_drop_marks.append(dir_mark_val)
+        elif route_action in ("table", "direct"):
+            if dir_mark_val not in seen_inactive_non_drop_marks:
+                seen_inactive_non_drop_marks.add(dir_mark_val)
+                inactive_non_drop_marks.append(dir_mark_val)
+
+    for route in sorted_routes:
         route_id = str(route.get("id") or "").strip()
-        if not route_id or route_id not in direction_marks:
+        if not route_id or route_id not in direction_marks or route_id in seen_route_ids:
             continue
+        seen_route_ids.add(route_id)
+
+        dir_mark = direction_marks[route_id]
         route_name = str(route.get("name") or route_id)
         action = str(route.get("action") or "direct").strip().lower()
+
+        route_state = cascade.routes.get(route_id)
+        if route_state is None or not route_state.effective_enabled:
+            _record_inactive_route(dir_mark, action)
+            continue
+
         if action not in ("table", "direct", "drop"):
             warnings.append(f"Маршрут '{route_name}' пропущен: неизвестное действие '{action}'")
             continue
 
-        # Resolve clients
+        # Resolve clients (skip absent or disabled clients; never turn non-empty into "All clients")
         raw_client_ids = route.get("client_ids")
         client_ids: list[str] = (
             [str(cid).strip() for cid in raw_client_ids if str(cid).strip()]
@@ -1040,7 +1080,11 @@ def build_network_plan(
             seen_ips: set[str] = set()
             for cid in client_ids:
                 client = clients_by_id.get(cid)
-                if client is None or client.get("present_in_amnezia") is not True:
+                if (
+                    client is None
+                    or client.get("present_in_amnezia") is not True
+                    or not _is_client_enabled(client)
+                ):
                     continue
                 norm_ip = _normalize_ipv4_source(client.get("ip"))
                 if norm_ip and norm_ip not in seen_ips:
@@ -1048,21 +1092,29 @@ def build_network_plan(
                     ips.append(norm_ip)
             if not ips:
                 warnings.append(
-                    f"Маршрут '{route_name}' ({route_id}) пропущен: нет активных клиентов в Amnezia"
+                    f"Маршрут '{route_name}' ({route_id}) пропущен: нет активных включённых клиентов в Amnezia"
                 )
+                _record_inactive_route(dir_mark, action)
                 continue
             live_client_ips = ips
 
-        # Resolve ipsets (OR semantics)
+        # Resolve ipsets (OR semantics) strictly from cascade active_ipset_ids_by_route
         raw_ipset_ids = route.get("ipset_ids")
-        ipset_ids: list[str] = []
+        configured_ipset_ids: list[str] = []
         if isinstance(raw_ipset_ids, Sequence) and not isinstance(raw_ipset_ids, (str, bytes)):
             seen_sets: set[str] = set()
             for sid_raw in raw_ipset_ids:
                 sid = str(sid_raw).strip()
                 if sid and sid not in seen_sets:
                     seen_sets.add(sid)
-                    ipset_ids.append(sid)
+                    configured_ipset_ids.append(sid)
+
+        effective_ipset_ids: list[str] = []
+        if configured_ipset_ids:
+            effective_ipset_ids = list(cascade.active_ipset_ids_by_route.get(route_id, ()))
+            if not effective_ipset_ids:
+                _record_inactive_route(dir_mark, action)
+                continue
 
         # Build route action chain MYNET_R_<idx>
         idx = route_chain_counter
@@ -1070,7 +1122,6 @@ def build_network_plan(
         route_chain = f"{IPTABLES_CHAIN_PREFIX}R_{idx}"
         mangle_chains.append(route_chain)
 
-        dir_mark = direction_marks[route_id]
         tunnel_fwmarks: tuple[int, ...] = ()
         route_action_rules.append(
             [
@@ -1214,12 +1265,12 @@ def build_network_plan(
         )
 
         # Wire route matching into MYNET_CLASSIFY (first match wins)
-        if live_client_ips is None and not ipset_ids:
-            mangle_rules.append(["-A", IPTABLES_CLASSIFY_CHAIN, "-j", route_chain])
-            mangle_rules.append(list(local_return_rule))
-        elif live_client_ips is None and ipset_ids:
-            for sid in ipset_ids:
-                mangle_rules.append(
+        if live_client_ips is None and not effective_ipset_ids:
+            classify_rules.append(["-A", IPTABLES_CLASSIFY_CHAIN, "-j", route_chain])
+            classify_rules.append(list(local_return_rule))
+        elif live_client_ips is None and effective_ipset_ids:
+            for sid in effective_ipset_ids:
+                classify_rules.append(
                     [
                         "-A",
                         IPTABLES_CLASSIFY_CHAIN,
@@ -1232,19 +1283,19 @@ def build_network_plan(
                         route_chain,
                     ]
                 )
-                mangle_rules.append(list(local_return_rule))
-        elif live_client_ips is not None and not ipset_ids:
+                classify_rules.append(list(local_return_rule))
+        elif live_client_ips is not None and not effective_ipset_ids:
             for client_ip in live_client_ips:
-                mangle_rules.append(
+                classify_rules.append(
                     ["-A", IPTABLES_CLASSIFY_CHAIN, "-s", client_ip, "-j", route_chain]
                 )
-            mangle_rules.append(list(local_return_rule))
+            classify_rules.append(list(local_return_rule))
         else:
             assert live_client_ips is not None
             if len(live_client_ips) == 1:
                 only_client = live_client_ips[0]
-                for sid in ipset_ids:
-                    mangle_rules.append(
+                for sid in effective_ipset_ids:
+                    classify_rules.append(
                         [
                             "-A",
                             IPTABLES_CLASSIFY_CHAIN,
@@ -1259,11 +1310,11 @@ def build_network_plan(
                             route_chain,
                         ]
                     )
-                    mangle_rules.append(list(local_return_rule))
-            elif len(ipset_ids) == 1:
-                only_set = f"{IPSET_PREFIX}{ipset_ids[0]}"
+                    classify_rules.append(list(local_return_rule))
+            elif len(effective_ipset_ids) == 1:
+                only_set = f"{IPSET_PREFIX}{effective_ipset_ids[0]}"
                 for client_ip in live_client_ips:
-                    mangle_rules.append(
+                    classify_rules.append(
                         [
                             "-A",
                             IPTABLES_CLASSIFY_CHAIN,
@@ -1278,12 +1329,12 @@ def build_network_plan(
                             route_chain,
                         ]
                     )
-                mangle_rules.append(list(local_return_rule))
+                classify_rules.append(list(local_return_rule))
             else:
                 # Use intermediate MYNET_RM_<idx> chain to avoid N*K rule explosion
                 rm_chain = f"{IPTABLES_CHAIN_PREFIX}RM_{idx}"
                 mangle_chains.append(rm_chain)
-                for sid in ipset_ids:
+                for sid in effective_ipset_ids:
                     route_match_helper_rules.append(
                         [
                             "-A",
@@ -1311,13 +1362,13 @@ def build_network_plan(
                         ]
                     )
                 for client_ip in live_client_ips:
-                    mangle_rules.append(
+                    classify_rules.append(
                         ["-A", IPTABLES_CLASSIFY_CHAIN, "-s", client_ip, "-j", rm_chain]
                     )
-                mangle_rules.append(list(local_return_rule))
+                classify_rules.append(list(local_return_rule))
 
     # 4.4 Default fallback in MYNET_CLASSIFY -> direct (0x00020000)
-    mangle_rules.append(
+    classify_rules.append(
         [
             "-A",
             IPTABLES_CLASSIFY_CHAIN,
@@ -1328,7 +1379,76 @@ def build_network_plan(
         ]
     )
 
-    # Append helper chains rules (balancing tables, route actions, route matchers)
+    # 4.4b MYNET_PREROUTING: classify NEW -> reclassify inactive drop routes -> restore low-16-bit fwmark ONLY on -i <amz_iface>
+    mangle_rules.append(
+        [
+            "-A",
+            IPTABLES_MANGLE_PREROUTING_CHAIN,
+            "-i",
+            amz_iface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "NEW",
+            "-j",
+            IPTABLES_CLASSIFY_CHAIN,
+        ]
+    )
+    reclassify_rules: list[list[str]] = []
+    if inactive_drop_marks:
+        mangle_chains.append(IPTABLES_RECLASSIFY_CHAIN)
+        for dir_mark in inactive_drop_marks:
+            mangle_rules.append(
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    amz_iface,
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{dir_mark:08x}/{_HIGH_MASK_HEX}",
+                    "-j",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                ]
+            )
+        reclassify_rules.extend(
+            [
+                [
+                    "-A",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                    "-j",
+                    "CONNMARK",
+                    "--set-xmark",
+                    f"0x0/{_FULL_MASK_HEX}",
+                ],
+                [
+                    "-A",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                    "-j",
+                    IPTABLES_CLASSIFY_CHAIN,
+                ],
+            ]
+        )
+    mangle_rules.append(
+        [
+            "-A",
+            IPTABLES_MANGLE_PREROUTING_CHAIN,
+            "-i",
+            amz_iface,
+            "-j",
+            "CONNMARK",
+            "--restore-mark",
+            "--nfmask",
+            _LOW_MASK_HEX,
+            "--ctmask",
+            _LOW_MASK_HEX,
+        ]
+    )
+
+    # Append MYNET_RECLASSIFY (if present), MYNET_CLASSIFY, and helper chains rules
+    mangle_rules.extend(reclassify_rules)
+    mangle_rules.extend(classify_rules)
     mangle_rules.extend(table_chain_rules)
     mangle_rules.extend(route_action_rules)
     mangle_rules.extend(route_match_helper_rules)
@@ -1645,7 +1765,7 @@ def build_network_plan(
             ]
         )
 
-    # Local traffic exemption + drop/Kill-Switch + established-conntrack Kill-Switch for non-routable tunnels
+    # Local traffic exemption
     filter_rules.append(
         [
             "-A",
@@ -1658,6 +1778,68 @@ def build_network_plan(
             "RETURN",
         ]
     )
+
+    # Block all external traffic (new & established conntrack) for disabled live clients
+    for client_ip in disabled_live_client_ips:
+        filter_rules.append(
+            [
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-i",
+                amz_iface,
+                "-s",
+                client_ip,
+                "-j",
+                "DROP",
+            ]
+        )
+        filter_rules.append(
+            [
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-o",
+                amz_iface,
+                "-d",
+                client_ip,
+                "-j",
+                "DROP",
+            ]
+        )
+
+    # Reset established conntrack sessions of inactive (disabled/paused) table/direct routes
+    for dir_mark in inactive_non_drop_marks:
+        filter_rules.append(
+            [
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-i",
+                amz_iface,
+                "-p",
+                "tcp",
+                "-m",
+                "connmark",
+                "--mark",
+                f"0x{dir_mark:08x}/{_HIGH_MASK_HEX}",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "tcp-reset",
+            ]
+        )
+        filter_rules.append(
+            [
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-m",
+                "connmark",
+                "--mark",
+                f"0x{dir_mark:08x}/{_HIGH_MASK_HEX}",
+                "-j",
+                "DROP",
+            ]
+        )
+
+    # Drop/Kill-Switch + established-conntrack Kill-Switch for non-routable tunnels
     filter_rules.append(
         [
             "-A",
@@ -1814,6 +1996,47 @@ def _find_jump_target(tokens: Sequence[str]) -> str | None:
         if tokens[idx] in ("-j", "--jump"):
             return tokens[idx + 1]
     return None
+
+
+def _is_tcp_reset_reject_rule(rule_args: Sequence[str]) -> bool:
+    """Return True if iptables rule arguments specify `-j REJECT --reject-with tcp-reset`."""
+    has_reject = False
+    has_tcp_reset = False
+    tokens = [str(arg) for arg in rule_args]
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("-j", "--jump") and idx + 1 < len(tokens):
+            if tokens[idx + 1] == "REJECT":
+                has_reject = True
+            idx += 2
+            continue
+        if tok == "--reject-with" and idx + 1 < len(tokens):
+            if tokens[idx + 1] == "tcp-reset":
+                has_tcp_reset = True
+            idx += 2
+            continue
+        idx += 1
+    return has_reject and has_tcp_reset
+
+
+def _convert_reject_to_drop_rule(rule_args: Sequence[str]) -> list[str]:
+    """Convert a `-j REJECT [--reject-with <val>]` iptables rule to `-j DROP`."""
+    result: list[str] = []
+    tokens = [str(arg) for arg in rule_args]
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("-j", "--jump") and idx + 1 < len(tokens) and tokens[idx + 1] == "REJECT":
+            result.extend([tok, "DROP"])
+            idx += 2
+            continue
+        if tok == "--reject-with":
+            idx += 2 if idx + 1 < len(tokens) else 1
+            continue
+        result.append(tok)
+        idx += 1
+    return result
 
 
 class NetRulesExecutor:
@@ -2036,6 +2259,7 @@ class NetRulesExecutor:
             "filter": plan.iptables_filter,
             "nat": plan.iptables_nat,
         }
+        reject_unavailable = False
         for table in _IPTABLES_TABLES:
             for chain in plan.custom_chains.get(table, ()):
                 self._docker.exec_in_container(
@@ -2044,6 +2268,37 @@ class NetRulesExecutor:
                     check=True,
                 )
             for rule_args in table_rules_map[table]:
+                if table == "filter" and _is_tcp_reset_reject_rule(rule_args):
+                    if reject_unavailable:
+                        fallback_args = _convert_reject_to_drop_rule(rule_args)
+                        self._docker.exec_in_container(
+                            container_name,
+                            self._iptables_cmd(table, fallback_args),
+                            check=True,
+                        )
+                        continue
+                    res = self._docker.exec_in_container(
+                        container_name,
+                        self._iptables_cmd(table, rule_args),
+                        check=False,
+                    )
+                    if res.returncode != 0:
+                        reject_unavailable = True
+                        logger.warning(
+                            "Цель iptables REJECT (--reject-with tcp-reset) недоступна в ядре "
+                            "(модуль xt_REJECT отсутствует или отключён, rc=%s, stderr=%r); "
+                            "выполняется автофоллбэк на DROP для сброса conntrack-сессий",
+                            res.returncode,
+                            (res.stderr or "").strip(),
+                        )
+                        fallback_args = _convert_reject_to_drop_rule(rule_args)
+                        self._docker.exec_in_container(
+                            container_name,
+                            self._iptables_cmd(table, fallback_args),
+                            check=True,
+                        )
+                    continue
+
                 self._docker.exec_in_container(
                     container_name,
                     self._iptables_cmd(table, rule_args),

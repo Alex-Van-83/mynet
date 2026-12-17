@@ -2781,6 +2781,201 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         self.assertEqual(rt_back["net_used_pct"], 20.0)
         self.assertEqual(monitor.get_system_snapshot()["net_capacity_source"], "env")
 
+    def test_tunnels_tree_snapshot_separates_manual_and_cascade_pause_from_kill_switch(self) -> None:
+        # Setup 3 tables:
+        # - tbl_main (enabled=True, [if_eu_1 enabled=True]): tests Kill-Switch when if_eu_1 is OFFLINE
+        # - tbl_manual_off (enabled=False, [if_eu_1 enabled=True]): manually disabled -> NEVER Kill-Switch
+        # - tbl_cascade_paused (enabled=True, [if_us_2 enabled=False]): all tunnels disabled -> cascade pause, NEVER Kill-Switch
+        tbl_manual_off = self.store.create_table(
+            name="Отключённая таблица",
+            interface_ids=["if_eu_1"],
+            enabled=False,
+        )
+        tbl_cascade_paused = self.store.create_table(
+            name="На паузе по туннелям",
+            interface_ids=["if_us_2"],
+            enabled=True,
+        )
+
+        # Populate runtime tunnel states and simulate if_eu_1 failing to OFFLINE while if_us_2 is DISABLED
+        self.monitor.run_once()
+        with self.monitor._state_lock:
+            self.monitor._tunnel_states["if_eu_1"].status = "OFFLINE"
+            self.monitor._tunnel_states["if_eu_1"].snapshot["status"] = "OFFLINE"
+            self.monitor._tunnel_states["if_us_2"].status = "DISABLED"
+            self.monitor._tunnel_states["if_us_2"].snapshot["status"] = "DISABLED"
+
+        tree_offline = self.monitor.get_tunnels_tree_snapshot(days=30)
+        by_id = {t["id"]: t for t in tree_offline["tables"]}
+
+        # 1. Manually disabled table -> kill_switch_active=False even with OFFLINE tunnel
+        t_manual = by_id[tbl_manual_off["id"]]
+        self.assertFalse(t_manual["enabled"])
+        self.assertFalse(t_manual["effective_enabled"])
+        self.assertFalse(t_manual["cascade_disabled"])
+        self.assertEqual(t_manual["disabled_reasons"], ["manual"])
+        self.assertFalse(t_manual["kill_switch_active"])
+
+        # 2. Cascade-paused table (all tunnels disabled) -> kill_switch_active=False
+        t_paused = by_id[tbl_cascade_paused["id"]]
+        self.assertTrue(t_paused["enabled"])
+        self.assertFalse(t_paused["effective_enabled"])
+        self.assertTrue(t_paused["cascade_disabled"])
+        self.assertEqual(t_paused["disabled_reasons"], ["no_enabled_interfaces"])
+        self.assertFalse(t_paused["kill_switch_active"])
+
+        # 3. Active table with enabled OFFLINE tunnel -> kill_switch_active=True
+        t_ks = by_id["tbl_main"]
+        self.assertTrue(t_ks["enabled"])
+        self.assertTrue(t_ks["effective_enabled"])
+        self.assertFalse(t_ks["cascade_disabled"])
+        self.assertEqual(t_ks["disabled_reasons"], [])
+        self.assertTrue(t_ks["kill_switch_active"])
+
+        # 4. When if_eu_1 recovers to ONLINE -> tbl_main kill_switch_active becomes False
+        with self.monitor._state_lock:
+            self.monitor._tunnel_states["if_eu_1"].status = "ONLINE"
+            self.monitor._tunnel_states["if_eu_1"].snapshot["status"] = "ONLINE"
+        tree_online = self.monitor.get_tunnels_tree_snapshot(days=30)
+        by_id_online = {t["id"]: t for t in tree_online["tables"]}
+        self.assertFalse(by_id_online["tbl_main"]["kill_switch_active"])
+        self.assertTrue(by_id_online["tbl_main"]["effective_enabled"])
+        self.assertFalse(by_id_online[tbl_manual_off["id"]]["kill_switch_active"])
+        self.assertFalse(by_id_online[tbl_manual_off["id"]]["effective_enabled"])
+
+    def test_get_clients_snapshot_returns_live_enabled_and_is_admin_and_signatures(self) -> None:
+        # 1. Fallback path (before first run_once): reads enabled and is_admin directly from store
+        self.store.set_client_admin("cli_phone", True)
+        self.store.toggle_client("cli_laptop", False)
+
+        fallback_snap = {c["id"]: c for c in self.monitor.get_clients_snapshot()}
+        self.assertTrue(fallback_snap["cli_phone"]["enabled"])
+        self.assertTrue(fallback_snap["cli_phone"]["is_admin"])
+        self.assertFalse(fallback_snap["cli_laptop"]["enabled"])
+        self.assertFalse(fallback_snap["cli_laptop"]["is_admin"])
+
+        # 2. After run_once (Step D): snapshot includes enabled and is_admin
+        res = self.monitor.run_once()
+        tick_snap = {c["id"]: c for c in res["clients"]}
+        self.assertTrue(tick_snap["cli_phone"]["enabled"])
+        self.assertTrue(tick_snap["cli_phone"]["is_admin"])
+        self.assertFalse(tick_snap["cli_laptop"]["enabled"])
+        self.assertFalse(tick_snap["cli_laptop"]["is_admin"])
+
+        # 3. Immediate reflection after toggle/admin mutation WITHOUT waiting for next tick
+        self.store.toggle_client("cli_laptop", True)
+        self.store.set_client_admin("cli_laptop", True)
+        self.store.toggle_client("cli_phone", False)
+
+        live_snap = {c["id"]: c for c in self.monitor.get_clients_snapshot()}
+        self.assertFalse(live_snap["cli_phone"]["enabled"])
+        self.assertFalse(live_snap["cli_phone"]["is_admin"])
+        self.assertTrue(live_snap["cli_laptop"]["enabled"])
+        self.assertTrue(live_snap["cli_laptop"]["is_admin"])
+
+        # 4. Client signatures: enabled affects topology+full; is_admin affects full only
+        base_clients = [
+            {
+                "id": "cli_1",
+                "public_key": "PK1",
+                "name": "Alice",
+                "ip": "10.8.1.2",
+                "present_in_amnezia": True,
+                "enabled": True,
+                "is_admin": False,
+            }
+        ]
+        admin_only_changed = [{**base_clients[0], "is_admin": True}]
+        enabled_changed = [{**base_clients[0], "enabled": False}]
+
+        self.assertEqual(
+            HealthMonitor._client_topology_signature(base_clients),
+            HealthMonitor._client_topology_signature(admin_only_changed),
+        )
+        self.assertNotEqual(
+            HealthMonitor._client_full_signature(base_clients),
+            HealthMonitor._client_full_signature(admin_only_changed),
+        )
+        self.assertNotEqual(
+            HealthMonitor._client_topology_signature(base_clients),
+            HealthMonitor._client_topology_signature(enabled_changed),
+        )
+        self.assertNotEqual(
+            HealthMonitor._client_full_signature(base_clients),
+            HealthMonitor._client_full_signature(enabled_changed),
+        )
+
+    def test_route_stats_exclude_cascade_paused_routes_while_preserving_history(self) -> None:
+        tbl_off = self.store.create_table(
+            name="Отключённая таблица",
+            interface_ids=["if_eu_1"],
+            enabled=False,
+        )
+        ipset_off = self.store.create_ipset(
+            name="Отключённый список",
+            ipset_id="disabled_set",
+            manual_entries=["1.1.1.1/32"],
+            enabled=False,
+        )
+        route_paused_tbl, _ = self.store.create_route(
+            name="Пауза по таблице",
+            priority=20.0,
+            enabled=True,
+            client_ids=[],
+            ipset_ids=[],
+            action="table",
+            table_id=tbl_off["id"],
+        )
+        route_paused_ipset, _ = self.store.create_route(
+            name="Пауза по списку",
+            priority=30.0,
+            enabled=True,
+            client_ids=[],
+            ipset_ids=[ipset_off["id"]],
+            action="table",
+            table_id="tbl_main",
+        )
+
+        self.direction_marks = allocate_direction_marks(
+            self.store.get_snapshot()["routes"],
+            existing_map=self.direction_marks,
+        )
+        self.apply_engine.direction_marks = dict(self.direction_marks)
+
+        res = self.monitor.run_once()
+        active_route_ids = [r["id"] for r in res["routes"]]
+        self.assertIn("route_main", active_route_ids)
+        self.assertIn("direct", active_route_ids)
+        self.assertIn("local", active_route_ids)
+        self.assertNotIn(route_paused_tbl["id"], active_route_ids)
+        self.assertNotIn(route_paused_ipset["id"], active_route_ids)
+
+        # Without historical DB traffic, cascade-paused routes are omitted from per-client breakdown
+        client_dirs_no_hist = [
+            item["direction_id"]
+            for item in self.monitor.get_client_routes_snapshot(client_id="cli_phone", days=30)
+        ]
+        self.assertIn("route_main", client_dirs_no_hist)
+        self.assertNotIn(route_paused_tbl["id"], client_dirs_no_hist)
+        self.assertNotIn(route_paused_ipset["id"], client_dirs_no_hist)
+
+        # Historical traffic for a paused route is still returned via extra_dirs
+        self.db.record_client_route_samples_batch(
+            [(int(self.clock.now), "cli_phone", route_paused_tbl["id"], 12_000, 3_000, 0.0, 0.0)],
+            write_point=True,
+        )
+        client_snap_with_hist = {
+            item["direction_id"]: item
+            for item in self.monitor.get_client_routes_snapshot(client_id="cli_phone", days=30)
+        }
+        self.assertIn(route_paused_tbl["id"], client_snap_with_hist)
+        self.assertEqual(client_snap_with_hist[route_paused_tbl["id"]]["rx_bytes"], 12_000)
+        self.assertEqual(client_snap_with_hist[route_paused_tbl["id"]]["tx_bytes"], 3_000)
+        self.assertEqual(
+            client_snap_with_hist[route_paused_tbl["id"]]["direction_name"],
+            "Пауза по таблице",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

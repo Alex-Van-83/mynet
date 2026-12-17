@@ -847,9 +847,11 @@ def validate_table_payload(
     interface_ids: Sequence[str],
     *,
     existing_interfaces: Sequence[Mapping[str, Any]],
+    enabled: bool = True,
 ) -> dict[str, Any]:
     """Validate and normalize a load-balancing table (``table``) payload."""
     normalized_name = _require_non_empty_str(name, "Название таблицы", "name")
+    normalized_enabled = _require_bool(enabled, "enabled")
     normalized_ids = _validate_unique_id_list(
         interface_ids,
         "interface_ids",
@@ -872,6 +874,7 @@ def validate_table_payload(
     return {
         "name": normalized_name,
         "interface_ids": normalized_ids,
+        "enabled": normalized_enabled,
     }
 
 
@@ -982,6 +985,11 @@ def validate_domain_group_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         "name",
     )
 
+    raw_enabled = payload.get("enabled", True)
+    if raw_enabled is None:
+        raw_enabled = True
+    normalized_enabled = _require_bool(raw_enabled, "enabled")
+
     raw_urls = payload.get("urls", ())
     if raw_urls is None:
         raw_urls = ()
@@ -1006,6 +1014,7 @@ def validate_domain_group_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     result: dict[str, Any] = {
         "name": normalized_name,
+        "enabled": normalized_enabled,
         "urls": normalized_urls,
         "manual_domains": normalized_domains,
     }
@@ -1234,6 +1243,7 @@ def validate_ipset_payload(
     mode: str | None = None,
     domain_group_ids: Sequence[str] | None = None,
     dynamic_ttl: int | None = None,
+    enabled: bool | None = None,
     domain_groups: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate and normalize an IP list (``ipset``) payload.
@@ -1270,8 +1280,18 @@ def validate_ipset_payload(
         raw_dg_ids = () if domain_group_ids is None else domain_group_ids
         raw_ttl = DEFAULT_DYNAMIC_IPSET_TTL if dynamic_ttl is None else dynamic_ttl
 
+    if enabled is not None:
+        raw_enabled: Any = enabled
+    elif isinstance(name_or_payload, Mapping) and "enabled" in name_or_payload:
+        raw_enabled = (
+            True if name_or_payload["enabled"] is None else name_or_payload["enabled"]
+        )
+    else:
+        raw_enabled = True
+
     validated_id = validate_ipset_id(raw_id) if raw_id is not None else None
     normalized_name = _require_non_empty_str(raw_name, "Название IP-списка", "name")
+    normalized_enabled = _require_bool(raw_enabled, "enabled")
 
     if raw_mode is None:
         normalized_mode = DEFAULT_IPSET_MODE
@@ -1312,6 +1332,7 @@ def validate_ipset_payload(
 
         payload: dict[str, Any] = {
             "name": normalized_name,
+            "enabled": normalized_enabled,
             "mode": "static",
             "urls": normalized_urls,
             "manual_entries": normalized_entries,
@@ -1357,6 +1378,7 @@ def validate_ipset_payload(
 
         payload = {
             "name": normalized_name,
+            "enabled": normalized_enabled,
             "mode": "dynamic",
             "urls": [],
             "manual_entries": [],

@@ -77,6 +77,7 @@ class _RecordingDockerRunner:
         single_list_t_outputs: dict[str, str] | None = None,
         fail_create_once_names: set[str] | None = None,
         fail_flush_names: set[str] | None = None,
+        fail_flush_errors: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.ipset_installed = ipset_installed
         self.existing_ipsets = list(existing_ipsets or [])
@@ -86,6 +87,7 @@ class _RecordingDockerRunner:
         self.single_list_t_outputs = dict(single_list_t_outputs or {})
         self.fail_create_once_names = set(fail_create_once_names or set())
         self.fail_flush_names = set(fail_flush_names or set())
+        self.fail_flush_errors = dict(fail_flush_errors or {})
         self.calls: list[tuple[list[str], float, str | None]] = []
 
     def __call__(
@@ -132,6 +134,9 @@ class _RecordingDockerRunner:
                 return CommandResult(0, "", "")
             if len(inner) == 3 and inner[:2] == ["ipset", "flush"]:
                 target = inner[2]
+                if target in self.fail_flush_errors:
+                    out_msg, err_msg = self.fail_flush_errors[target]
+                    return CommandResult(1, out_msg, err_msg)
                 if target in self.fail_flush_names:
                     return CommandResult(1, "", "ipset v7: The set with the given name does not exist")
                 return CommandResult(0, "", "")
@@ -991,6 +996,85 @@ class TestIPSetManager(unittest.TestCase):
 
         with self.assertRaises(BadRequestError):
             manager.flush_ipset("amnezia-awg2", "Bad-Id!")
+
+    def test_flush_ipset_ignore_missing_true_ignores_missing_set_and_resets_status(self) -> None:
+        missing_cases = [
+            ("", "ipset v7.19: The set with the given name does not exist"),
+            ("", "ipset v7.19: Set does not exist"),
+            ("", "ipset: Set cannot be found"),
+            ("no such set", ""),
+        ]
+        for idx, (stdout_msg, stderr_msg) in enumerate(missing_cases):
+            ipset_id = f"dyn_miss_{idx}"
+            target_name = f"mynet_{ipset_id}"
+            with self.subTest(ipset_id=ipset_id, stderr=stderr_msg, stdout=stdout_msg):
+                self.runner.single_list_t_outputs[target_name] = (
+                    f"Name: {target_name}\nNumber of entries: 19\n"
+                )
+                self.runner.fail_flush_errors[target_name] = (stdout_msg, stderr_msg)
+                manager = IPSetManager(self.docker, ipsets_dir=self.ipsets_dir, env=self.env)
+                initial = manager.sync_ipset(
+                    "amnezia-awg2",
+                    {"id": ipset_id, "name": "Missing", "mode": "dynamic", "dynamic_ttl": 600},
+                )
+                self.assertEqual(initial.entry_count, 19)
+
+                flushed = manager.flush_ipset(
+                    "amnezia-awg2",
+                    ipset_id,
+                    ignore_missing=True,
+                )
+                self.assertEqual(flushed.ipset_id, ipset_id)
+                self.assertEqual(flushed.entry_count, 0)
+                self.assertIsNone(flushed.last_error)
+                self.assertIsNotNone(flushed.last_update_at)
+
+                saved = json.loads((self.ipsets_dir / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved[ipset_id]["entry_count"], 0)
+                self.assertIsNone(saved[ipset_id]["last_error"])
+
+    def test_flush_ipset_ignore_missing_true_raises_on_other_errors(self) -> None:
+        self.runner.single_list_t_outputs["mynet_dyn_perm"] = (
+            "Name: mynet_dyn_perm\nNumber of entries: 14\n"
+        )
+        self.runner.fail_flush_errors["mynet_dyn_perm"] = (
+            "",
+            "ipset v7.19: Operation not permitted (permission denied)",
+        )
+        manager = IPSetManager(self.docker, ipsets_dir=self.ipsets_dir, env=self.env)
+        initial = manager.sync_ipset(
+            "amnezia-awg2",
+            {"id": "dyn_perm", "name": "Perm", "mode": "dynamic", "dynamic_ttl": 600},
+        )
+        self.assertEqual(initial.entry_count, 14)
+
+        with self.assertRaises(MyNetError) as ctx:
+            manager.flush_ipset("amnezia-awg2", "dyn_perm", ignore_missing=True)
+        self.assertEqual(ctx.exception.code, "DOCKER_EXEC_FAILED")
+        self.assertEqual(ctx.exception.http_status, 500)
+        self.assertIn("permission denied", ctx.exception.message)
+        self.assertEqual(ctx.exception.details.get("container"), "amnezia-awg2")
+        self.assertEqual(ctx.exception.details.get("returncode"), 1)
+        self.assertEqual(
+            ctx.exception.details.get("args"),
+            ["ipset", "flush", "mynet_dyn_perm"],
+        )
+        # Status must remain untouched on real exec failure
+        self.assertEqual(manager.get_status("dyn_perm").entry_count, 14)
+
+    def test_flush_ipset_ignore_missing_false_preserves_check_true_behavior(self) -> None:
+        self.runner.fail_flush_names.add("mynet_dyn_absent")
+        manager = IPSetManager(self.docker, ipsets_dir=self.ipsets_dir, env=self.env)
+
+        with self.assertRaises(MyNetError) as ctx_default:
+            manager.flush_ipset("amnezia-awg2", "dyn_absent")
+        self.assertEqual(ctx_default.exception.code, "DOCKER_EXEC_FAILED")
+        self.assertIn("does not exist", ctx_default.exception.message)
+
+        with self.assertRaises(MyNetError) as ctx_explicit:
+            manager.flush_ipset("amnezia-awg2", "dyn_absent", ignore_missing=False)
+        self.assertEqual(ctx_explicit.exception.code, "DOCKER_EXEC_FAILED")
+        self.assertIn("does not exist", ctx_explicit.exception.message)
 
     def test_ensure_all_ipsets_handles_mixed_static_and_dynamic(self) -> None:
         fetched_urls: list[str] = []

@@ -34,6 +34,9 @@ export const ICONS = {
   cpu: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
   globe: '<circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
   killSwitch: '<path d="M12 2.5L20 6v6c0 5.1-3.4 8.7-8 10-4.6-1.3-8-4.9-8-10V6l8-3.5z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  crown: '<path d="M3 18h18l-1.5-10-4.5 4-3-6-3 6-4.5-4L3 18z"/><line x1="3" y1="21" x2="21" y2="21"/>',
+  shieldOff: '<path d="M12 2.5L20 6v6c0 5.1-3.4 8.7-8 10-4.6-1.3-8-4.9-8-10V6l8-3.5z"/><line x1="4" y1="4" x2="20" y2="20"/>',
   info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><circle cx="12" cy="8.5" r="0.6" fill="currentColor"/>',
 };
 

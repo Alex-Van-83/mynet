@@ -836,6 +836,12 @@ button {
   border: 1px solid transparent;
 }
 
+.badge .icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
 .status-dot {
   width: 7px;
   height: 7px;
@@ -874,6 +880,25 @@ button {
   background: rgba(100, 116, 139, 0.16);
   color: var(--text-secondary);
   border-color: rgba(100, 116, 139, 0.25);
+}
+
+.badge-paused {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--warning);
+  border-color: rgba(245, 158, 11, 0.35);
+  border-style: dashed;
+}
+
+.badge-admin {
+  background: rgba(168, 85, 247, 0.14);
+  color: #C084FC;
+  border-color: rgba(168, 85, 247, 0.34);
+}
+
+.badge-vpn-only {
+  background: rgba(245, 158, 11, 0.12);
+  color: #FBBF24;
+  border-color: rgba(245, 158, 11, 0.32);
 }
 
 .badge-warning {
@@ -922,6 +947,20 @@ button {
   border-color: rgba(245, 158, 11, 0.35);
   background: var(--warning-soft);
   color: var(--warning);
+}
+
+.pill-disabled {
+  opacity: 0.58;
+  border-style: dashed;
+  border-color: rgba(100, 116, 139, 0.38);
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: rgba(148, 163, 184, 0.65);
+}
+
+.pill-disabled .status-dot,
+.pill-disabled .icon {
+  text-decoration: none;
 }
 
 /* ============================================================================
@@ -984,6 +1023,57 @@ button {
 
 .toggle-switch input:disabled + .toggle-slider {
   opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+ * Кнопка роли администратора клиента (.admin-toggle-btn, ADR-009)
+ * ============================================================================ */
+
+.admin-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color var(--transition), border-color var(--transition), color var(--transition), opacity var(--transition);
+}
+
+.admin-toggle-btn .icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.admin-toggle-btn:hover:not(:disabled) {
+  background: rgba(168, 85, 247, 0.12);
+  border-color: rgba(168, 85, 247, 0.42);
+  color: #C084FC;
+}
+
+.admin-toggle-btn.is-admin {
+  background: rgba(168, 85, 247, 0.18);
+  border-color: rgba(168, 85, 247, 0.5);
+  color: #D8B4FE;
+}
+
+.admin-toggle-btn.is-admin:hover:not(:disabled) {
+  background: rgba(168, 85, 247, 0.26);
+  border-color: rgba(168, 85, 247, 0.68);
+  color: #E9D5FF;
+}
+
+.admin-toggle-btn:disabled {
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
@@ -1167,6 +1257,19 @@ table.data-table tbody tr.row-disabled td {
 
 table.data-table tbody tr.row-disabled .toggle-switch,
 table.data-table tbody tr.row-disabled .row-actions {
+  opacity: 1;
+}
+
+table.data-table tbody tr.row-paused {
+  background: rgba(245, 158, 11, 0.03);
+}
+
+table.data-table tbody tr.row-paused td {
+  opacity: 0.74;
+}
+
+table.data-table tbody tr.row-paused .toggle-switch,
+table.data-table tbody tr.row-paused .row-actions {
   opacity: 1;
 }
 
@@ -1843,6 +1946,46 @@ table.data-table.tree-table tbody tr.tree-row-parent.is-kill-switch:hover,
 
 .tree-row-parent.is-kill-switch td:first-child {
   box-shadow: inset 3px 0 0 var(--danger);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-disabled,
+table.data-table.tree-table tbody tr.tree-row-parent.is-disabled,
+.tree-row-parent.is-disabled {
+  background: rgba(100, 116, 139, 0.04);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-disabled:hover,
+table.data-table.tree-table tbody tr.tree-row-parent.is-disabled:hover,
+.tree-row-parent.is-disabled:hover {
+  background: rgba(100, 116, 139, 0.09);
+}
+
+.tree-row-parent.is-disabled td {
+  opacity: 0.65;
+}
+
+.tree-row-parent.is-disabled td:first-child {
+  box-shadow: inset 3px 0 0 var(--text-muted);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-paused,
+table.data-table.tree-table tbody tr.tree-row-parent.is-paused,
+.tree-row-parent.is-paused {
+  background: rgba(245, 158, 11, 0.04);
+}
+
+table.data-table.tunnels-tree-table tbody tr.tree-row-parent.is-paused:hover,
+table.data-table.tree-table tbody tr.tree-row-parent.is-paused:hover,
+.tree-row-parent.is-paused:hover {
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.tree-row-parent.is-paused td {
+  opacity: 0.78;
+}
+
+.tree-row-parent.is-paused td:first-child {
+  box-shadow: inset 3px 0 0 rgba(245, 158, 11, 0.6);
 }
 
 .tree-parent-cell {

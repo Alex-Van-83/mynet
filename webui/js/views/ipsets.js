@@ -16,6 +16,7 @@ import {
   formatDuration,
   formatRelativeTime,
   openModal,
+  renderCascadeBadge,
   renderEmptyState,
   renderLoadingState,
   showToast,
@@ -31,6 +32,7 @@ const FILTERS = [
   { id: 'static', label: 'Статические' },
   { id: 'dynamic', label: 'Динамические' },
   { id: 'error', label: 'С ошибкой' },
+  { id: 'disabled', label: 'Отключены / Пауза' },
 ];
 
 /**
@@ -138,6 +140,8 @@ function matchesFilter(item, filterId) {
       return mode === 'dynamic';
     case 'error':
       return hasError;
+    case 'disabled':
+      return item.enabled === false || Boolean(item.cascade_disabled);
     default:
       return true;
   }
@@ -226,7 +230,10 @@ function renderSourcesCell(item, domainGroupsById) {
               const dg = domainGroupsById.get(idStr);
               const label = dg?.name ? String(dg.name) : idStr;
               const titleAttr = dg?.name ? `${dg.name} (${idStr})` : idStr;
-              return `<span class="pill" title="${escapeHtml(titleAttr)}">${icon('globe', 'icon-sm')}<span>${escapeHtml(label)}</span></span>`;
+              const dgDisabled = Boolean(dg && dg.enabled === false);
+              const pillClass = dgDisabled ? 'pill pill-disabled' : 'pill';
+              const pillTitle = dgDisabled ? `${titleAttr} (отключена)` : titleAttr;
+              return `<span class="${pillClass}" title="${escapeHtml(pillTitle)}">${icon('globe', 'icon-sm')}<span>${escapeHtml(label)}</span></span>`;
             })
             .join('')
         : '<span class="text-muted" style="font-size: 12.5px;">Группы не привязаны</span>';
@@ -267,6 +274,26 @@ function renderSourcesCell(item, domainGroupsById) {
  * @returns {string}
  */
 function renderStatusCell(item, dnsEnabled) {
+  if (item.enabled === false) {
+    return `
+      <div>
+        <span class="badge badge-disabled" title="IP-список отключён вручную (исключён из маршрутизации, кэш на диске сохранён)">
+          <span class="status-dot"></span>Отключён
+        </span>
+        <div class="cell-sub">Выключен вручную</div>
+      </div>
+    `;
+  }
+
+  if (item.cascade_disabled) {
+    return `
+      <div>
+        ${renderCascadeBadge(item)}
+        <div class="cell-sub">Все доменные группы отключены</div>
+      </div>
+    `;
+  }
+
   const errText = item.last_error ? String(item.last_error) : '';
   if (errText) {
     return `
@@ -335,6 +362,7 @@ export function mountIpsets(container, ctx = {}) {
   let loadSeq = 0;
   const refreshingIds = new Set();
   const flushingIds = new Set();
+  const togglingIds = new Set();
   let unbindDblClick = () => {};
 
   container.innerHTML = `
@@ -519,15 +547,42 @@ export function mountIpsets(container, ctx = {}) {
         const mode = getIpsetMode(item);
         const entryCount = Number(item.entry_count ?? 0);
         const maxelem = Number(item.maxelem ?? 65536);
+        const isEnabled = item.enabled !== false;
+        const isCascadePaused = isEnabled && Boolean(item.cascade_disabled);
         const isRefreshing = refreshingIds.has(id);
         const isFlushing = flushingIds.has(id);
-        const rowClass = item.last_error ? 'row-warning' : '';
+        const isToggling = togglingIds.has(id);
+        const rowClasses = [];
+        if (!isEnabled) {
+          rowClasses.push('row-disabled');
+        } else if (isCascadePaused) {
+          rowClasses.push('row-paused');
+        }
+        if (item.last_error) {
+          rowClasses.push('row-warning');
+        }
+        const rowClass = rowClasses.join(' ');
         const updatedAbs = formatDateTime(item.last_update_at);
         const updatedRel = item.last_update_at
           ? formatRelativeTime(item.last_update_at)
           : mode === 'dynamic'
             ? 'По DNS-запросам'
             : '—';
+
+        const isInactive = !isEnabled || isCascadePaused;
+        const flushDisabled = isFlushing || isInactive;
+        const flushTitle = !isEnabled
+          ? 'IP-список отключён — очистка недоступна'
+          : isCascadePaused
+            ? 'IP-список на каскадной паузе — очистка недоступна'
+            : 'Очистить накопленные IP в ядре (ipset flush)';
+
+        const refreshDisabled = isRefreshing || isInactive;
+        const refreshTitle = !isEnabled
+          ? 'IP-список отключён — обновление недоступно'
+          : isCascadePaused
+            ? 'IP-список на каскадной паузе — обновление недоступно'
+            : 'Обновить сейчас';
 
         const modeActionBtn =
           mode === 'dynamic'
@@ -537,9 +592,9 @@ export function mountIpsets(container, ctx = {}) {
                 class="btn btn-sm btn-ghost"
                 data-action="flush-ipset"
                 data-id="${escapeHtml(id)}"
-                title="Очистить накопленные IP в ядре (ipset flush)"
+                title="${escapeHtml(flushTitle)}"
                 aria-label="Очистить IP в динамическом списке"
-                ${isFlushing ? 'disabled' : ''}
+                ${flushDisabled ? 'disabled' : ''}
               >
                 ${isFlushing ? '<span class="spinner" aria-hidden="true"></span>' : ''}
                 <span>Очистить IP</span>
@@ -551,9 +606,9 @@ export function mountIpsets(container, ctx = {}) {
                 class="btn btn-icon btn-sm btn-ghost"
                 data-action="refresh-ipset"
                 data-id="${escapeHtml(id)}"
-                title="Обновить сейчас"
+                title="${escapeHtml(refreshTitle)}"
                 aria-label="Обновить IP-список сейчас"
-                ${isRefreshing ? 'disabled' : ''}
+                ${refreshDisabled ? 'disabled' : ''}
               >
                 ${isRefreshing ? '<span class="spinner" aria-hidden="true"></span>' : icon('refresh')}
               </button>
@@ -577,6 +632,19 @@ export function mountIpsets(container, ctx = {}) {
               <span title="${escapeHtml(updatedAbs)}">${escapeHtml(updatedRel)}</span>
             </td>
             <td>${renderStatusCell(item, dnsEnabled)}</td>
+            <td class="text-center">
+              <label class="toggle-switch" title="${isEnabled ? 'Выключить IP-список' : 'Включить IP-список'}">
+                <input
+                  type="checkbox"
+                  data-action="toggle-ipset"
+                  data-id="${escapeHtml(id)}"
+                  ${isEnabled ? 'checked' : ''}
+                  ${isToggling ? 'disabled' : ''}
+                  aria-label="Переключить IP-список ${escapeHtml(item.name || id)}"
+                >
+                <span class="toggle-slider"></span>
+              </label>
+            </td>
             <td class="text-right">
               <div class="row-actions">
                 ${modeActionBtn}
@@ -617,6 +685,7 @@ export function mountIpsets(container, ctx = {}) {
               <th>Записей / Лимит</th>
               <th>Обновлено</th>
               <th>Статус</th>
+              <th class="text-center">Вкл</th>
               <th class="text-right">Действия</th>
             </tr>
           </thead>
@@ -769,6 +838,50 @@ export function mountIpsets(container, ctx = {}) {
     }
   }
 
+  async function handleToggleIpset(id, checked, inputEl) {
+    if (!id || togglingIds.has(id)) {
+      return;
+    }
+    togglingIds.add(id);
+    if (inputEl) {
+      inputEl.disabled = true;
+    }
+
+    try {
+      await api.toggleIpset(id, checked);
+      if (unmounted) {
+        return;
+      }
+      showToast(
+        checked
+          ? 'IP-список включён и применён'
+          : 'IP-список отключён (зависимые маршруты пересчитаны)',
+        'success'
+      );
+      togglingIds.delete(id);
+      await loadData({ silent: true });
+      if (typeof ctx?.refreshGlobalStatus === 'function') {
+        ctx.refreshGlobalStatus();
+      }
+    } catch (err) {
+      togglingIds.delete(id);
+      if (inputEl) {
+        inputEl.checked = !checked;
+      }
+      if (!unmounted) {
+        if (inputEl) {
+          inputEl.disabled = false;
+        }
+        showToast(formatApiError(err), 'error', 6500);
+      }
+    } finally {
+      togglingIds.delete(id);
+      if (inputEl && !unmounted) {
+        inputEl.disabled = false;
+      }
+    }
+  }
+
   async function handleDeleteIpset(item) {
     const confirmed = await confirmModal({
       title: 'Удалить IP-список?',
@@ -808,6 +921,7 @@ export function mountIpsets(container, ctx = {}) {
   function openIpsetModal(item = null) {
     const isEdit = Boolean(item);
     const initialMode = isEdit ? getIpsetMode(item) : 'static';
+    const initialEnabled = isEdit ? item.enabled !== false : true;
     const urlsText = isEdit && Array.isArray(item.urls) ? item.urls.join('\n') : '';
     const manualText =
       isEdit && Array.isArray(item.manual_entries) ? item.manual_entries.join('\n') : '';
@@ -899,6 +1013,7 @@ export function mountIpsets(container, ctx = {}) {
                   const domainCount = Number(dg.domain_count ?? 0);
                   const checked = selectedGroupSet.has(dgId) ? 'checked' : '';
                   const searchText = `${dgName} ${dgId}`.toLowerCase();
+                  const dgDisabled = dg.enabled === false;
                   return `
                     <label class="checklist-item" data-dg-item-search="${escapeHtml(searchText)}">
                       <span class="checklist-item-left">
@@ -913,7 +1028,10 @@ export function mountIpsets(container, ctx = {}) {
                           <span class="text-muted mono" style="font-size: 12px; margin-left: 6px;">${escapeHtml(dgId)}</span>
                         </span>
                       </span>
-                      <span class="pill mono">${escapeHtml(domainCount.toLocaleString('ru-RU'))} дом.</span>
+                      <span class="flex items-center gap-2">
+                        ${dgDisabled ? '<span class="badge badge-disabled">Отключена</span>' : ''}
+                        <span class="pill mono">${escapeHtml(domainCount.toLocaleString('ru-RU'))} дом.</span>
+                      </span>
                     </label>
                   `;
                 })
@@ -1044,7 +1162,27 @@ export function mountIpsets(container, ctx = {}) {
           </div>
         </div>
 
-        <p class="form-error hidden" data-form-error role="alert"></p>
+        <div class="form-section">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <div class="form-label" style="margin: 0;">IP-список активен</div>
+              <p class="form-hint">
+                Отключённый список исключается из правил маршрутизации (при 0 активных списках маршрут ставится на каскадную паузу), кэш на диске сохраняется.
+              </p>
+            </div>
+            <label class="toggle-switch">
+              <input
+                type="checkbox"
+                id="ipset-enabled"
+                name="enabled"
+                ${initialEnabled ? 'checked' : ''}
+              >
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <p class="form-error hidden mt-3" data-form-error role="alert"></p>
       </form>
     `;
 
@@ -1080,6 +1218,9 @@ export function mountIpsets(container, ctx = {}) {
           el.querySelector('[data-dg-checklist-search]')
         );
         const gotoDgBtn = el.querySelector('[data-modal-goto-domain-groups]');
+        const enabledCb = /** @type {HTMLInputElement | null} */ (
+          el.querySelector('#ipset-enabled')
+        );
         const errorEl = el.querySelector('[data-form-error]');
         const submitBtn = /** @type {HTMLButtonElement | null} */ (
           el.querySelector('[data-submit-btn]')
@@ -1151,6 +1292,7 @@ export function mountIpsets(container, ctx = {}) {
           const name = (nameInput?.value || '').trim();
           const rawId = !isEdit && idInput ? idInput.value.trim() : '';
           const mode = getSelectedMode();
+          const enabled = enabledCb ? enabledCb.checked : true;
 
           if (!name) {
             setFormError('Укажите название IP-списка.');
@@ -1229,6 +1371,8 @@ export function mountIpsets(container, ctx = {}) {
               manual_entries: manualEntries,
             };
           }
+
+          payload.enabled = enabled;
 
           if (!isEdit && rawId) {
             payload.id = rawId;
@@ -1355,8 +1499,21 @@ export function mountIpsets(container, ctx = {}) {
     }
   };
 
+  const onContainerChange = (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement)) {
+      return;
+    }
+    if (target.getAttribute('data-action') !== 'toggle-ipset') {
+      return;
+    }
+    const id = target.getAttribute('data-id') || '';
+    handleToggleIpset(id, target.checked, target);
+  };
+
   searchInput?.addEventListener('input', onSearchInput);
   container.addEventListener('click', onContainerClick);
+  container.addEventListener('change', onContainerChange);
 
   loadData({ silent: false });
 
@@ -1367,6 +1524,7 @@ export function mountIpsets(container, ctx = {}) {
       unbindDblClick();
       searchInput?.removeEventListener('input', onSearchInput);
       container.removeEventListener('click', onContainerClick);
+      container.removeEventListener('change', onContainerChange);
     },
   };
 }

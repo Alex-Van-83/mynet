@@ -13,6 +13,7 @@ import tempfile
 import threading
 from typing import Any
 
+from mynet.cascade import get_active_admin_client_id
 from mynet.constants import (
     DEFAULT_AMNEZIA_CONFIG_DIR,
     DEFAULT_AMNEZIA_GATEWAY_IP,
@@ -244,6 +245,24 @@ def _normalize_clients_section(raw_clients: Any) -> list[dict[str, Any]]:
                 details={"field": f"clients[{idx}].present_in_amnezia"},
             )
 
+        raw_enabled = item.get("enabled", True)
+        if raw_enabled is None:
+            raw_enabled = True
+        if not isinstance(raw_enabled, bool):
+            raise BadRequestError(
+                f"Поле «clients[{idx}].enabled» должно быть булевым значением",
+                details={"field": f"clients[{idx}].enabled"},
+            )
+
+        raw_admin = item.get("is_admin", False)
+        if raw_admin is None:
+            raw_admin = False
+        if not isinstance(raw_admin, bool):
+            raise BadRequestError(
+                f"Поле «clients[{idx}].is_admin» должно быть булевым значением",
+                details={"field": f"clients[{idx}].is_admin"},
+            )
+
         normalized.append(
             {
                 "id": client_id,
@@ -251,8 +270,24 @@ def _normalize_clients_section(raw_clients: Any) -> list[dict[str, Any]]:
                 "name": raw_name.strip(),
                 "ip": normalized_ip,
                 "present_in_amnezia": raw_present,
+                "enabled": raw_enabled,
+                "is_admin": raw_admin,
             }
         )
+
+    admin_indices = [i for i, client in enumerate(normalized) if client["is_admin"]]
+    if len(admin_indices) > 1:
+        keeper_idx = next(
+            (
+                i
+                for i in admin_indices
+                if normalized[i]["present_in_amnezia"] and normalized[i]["enabled"]
+            ),
+            admin_indices[0],
+        )
+        for i in admin_indices:
+            if i != keeper_idx:
+                normalized[i]["is_admin"] = False
 
     return normalized
 
@@ -483,11 +518,15 @@ class SettingsStore:
             for item in raw_tables:
                 if not isinstance(item, Mapping) or not isinstance(item["interface_ids"], list):
                     raise TypeError("table item must be an object with interface_ids list")
+                raw_enabled = item.get("enabled", True)
+                if not isinstance(raw_enabled, bool):
+                    raise TypeError("table enabled must be a boolean")
                 tables.append(
                     {
                         "id": str(item["id"]),
                         "name": str(item["name"]),
                         "interface_ids": [str(iid) for iid in item["interface_ids"]],
+                        "enabled": raw_enabled,
                     }
                 )
 
@@ -504,10 +543,14 @@ class SettingsStore:
                 dg_manual = item.get("manual_domains", [])
                 if not isinstance(dg_urls, list) or not isinstance(dg_manual, list):
                     raise TypeError("domain_group urls and manual_domains must be lists")
+                raw_enabled = item.get("enabled", True)
+                if not isinstance(raw_enabled, bool):
+                    raise TypeError("domain_group enabled must be a boolean")
                 domain_groups.append(
                     {
                         "id": str(item["id"]),
                         "name": str(item["name"]),
+                        "enabled": raw_enabled,
                         "urls": [str(u) for u in dg_urls],
                         "manual_domains": [str(d) for d in dg_manual],
                     }
@@ -520,6 +563,9 @@ class SettingsStore:
             for item in raw_ipsets:
                 if not isinstance(item, Mapping):
                     raise TypeError("ipset item must be an object")
+                raw_enabled = item.get("enabled", True)
+                if not isinstance(raw_enabled, bool):
+                    raise TypeError("ipset enabled must be a boolean")
                 raw_mode = item.get("mode")
                 mode = DEFAULT_IPSET_MODE if raw_mode is None else str(raw_mode)
                 raw_dg_ids = item.get("domain_group_ids")
@@ -540,6 +586,7 @@ class SettingsStore:
                     {
                         "id": str(item["id"]),
                         "name": str(item["name"]),
+                        "enabled": raw_enabled,
                         "mode": mode,
                         "urls": [str(u) for u in item.get("urls", [])],
                         "manual_entries": [str(e) for e in item.get("manual_entries", [])],
@@ -698,6 +745,87 @@ class SettingsStore:
         with self.lock:
             return copy.deepcopy(self._data["clients"])
 
+    def get_client(self, client_id: str) -> dict[str, Any]:
+        """Return a single client by ``client_id`` or raise ``NotFoundError``."""
+        with self.lock:
+            idx = self._find_index_by_id(self._data["clients"], client_id, "Клиент")
+            return copy.deepcopy(self._data["clients"][idx])
+
+    def get_active_admin_client_id(self) -> str | None:
+        """Return the ID of the active (live and enabled) admin client, or ``None``."""
+        with self.lock:
+            return get_active_admin_client_id(self._data["clients"])
+
+    def toggle_client(
+        self,
+        client_id: str,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Enable, disable, or invert ``enabled`` for a client with admin-role safeguards."""
+        with self.lock:
+            idx = self._find_index_by_id(self._data["clients"], client_id, "Клиент")
+            current = self._data["clients"][idx]
+            new_enabled = self._resolve_toggle_flag(current.get("enabled", True), enabled)
+            if new_enabled is False:
+                admin_id = get_active_admin_client_id(self._data["clients"])
+                if admin_id is None:
+                    raise ConflictError(
+                        "Невозможно отключить клиента: сначала назначьте активного клиента-администратора.",
+                        code="ADMIN_NOT_ASSIGNED",
+                        details={"client_id": client_id},
+                    )
+                if client_id == admin_id or bool(current.get("is_admin", False)):
+                    raise ConflictError(
+                        "Невозможно отключить клиента-администратора. Сначала передайте роль администратора другому клиенту.",
+                        code="CANNOT_DISABLE_ADMIN",
+                        details={"client_id": client_id, "admin_client_id": admin_id},
+                    )
+            next_data = copy.deepcopy(self._data)
+            next_data["clients"][idx]["enabled"] = new_enabled
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["clients"][idx])
+
+    def set_client_admin(self, client_id: str, is_admin: bool) -> dict[str, Any]:
+        """Assign or revoke the administrator role (``is_admin``) for a client."""
+        if not isinstance(is_admin, bool):
+            raise BadRequestError(
+                "Поле «is_admin» должно быть булевым значением (true/false)",
+                details={"field": "is_admin"},
+            )
+        with self.lock:
+            idx = self._find_index_by_id(self._data["clients"], client_id, "Клиент")
+            current = self._data["clients"][idx]
+            next_data = copy.deepcopy(self._data)
+            if is_admin is True:
+                present = bool(current.get("present_in_amnezia", True))
+                enabled = bool(current.get("enabled", True))
+                if not present or not enabled:
+                    raise BadRequestError(
+                        "Назначить администратором можно только живого включённого клиента (присутствует в Amnezia и не отключён).",
+                        code="INVALID_ADMIN_CLIENT",
+                        details={
+                            "client_id": client_id,
+                            "present_in_amnezia": present,
+                            "enabled": enabled,
+                        },
+                    )
+                for item in next_data["clients"]:
+                    item["is_admin"] = item["id"] == client_id
+            else:
+                if bool(current.get("is_admin", False)) and any(
+                    not bool(c.get("enabled", True)) for c in self._data["clients"]
+                ):
+                    raise ConflictError(
+                        "Нельзя снять роль администратора, пока среди клиентов есть отключённые устройства.",
+                        code="ADMIN_REQUIRED_WHILE_CLIENTS_DISABLED",
+                        details={"client_id": client_id},
+                    )
+                next_data["clients"][idx]["is_admin"] = False
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["clients"][idx])
+
     def update_amnezia_and_clients(
         self,
         amnezia: Mapping[str, Any],
@@ -706,7 +834,40 @@ class SettingsStore:
         """Atomically update ``amnezia`` and ``clients`` sections."""
         with self.lock:
             normalized_amnezia = _normalize_amnezia_section(amnezia, self._data["amnezia"])
-            normalized_clients = _normalize_clients_section(clients)
+            existing_by_id: dict[str, Mapping[str, Any]] = {
+                c["id"]: c
+                for c in self._data["clients"]
+                if isinstance(c, Mapping) and isinstance(c.get("id"), str)
+            }
+            if isinstance(clients, Sequence) and not isinstance(
+                clients, (str, bytes, bytearray)
+            ):
+                explicit_admin_present = any(
+                    isinstance(item, Mapping) and item.get("is_admin") is True
+                    for item in clients
+                )
+                enriched_clients: list[Any] = []
+                for item in clients:
+                    if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                        prev = existing_by_id.get(item["id"].strip())
+                        if prev is not None and (
+                            "enabled" not in item or "is_admin" not in item
+                        ):
+                            merged_item = dict(item)
+                            if "enabled" not in merged_item:
+                                merged_item["enabled"] = bool(prev.get("enabled", True))
+                            if "is_admin" not in merged_item:
+                                merged_item["is_admin"] = (
+                                    False
+                                    if explicit_admin_present
+                                    else bool(prev.get("is_admin", False))
+                                )
+                            enriched_clients.append(merged_item)
+                            continue
+                    enriched_clients.append(item)
+                normalized_clients = _normalize_clients_section(enriched_clients)
+            else:
+                normalized_clients = _normalize_clients_section(clients)
             next_data = copy.deepcopy(self._data)
             next_data["amnezia"] = normalized_amnezia
             next_data["clients"] = normalized_clients
@@ -906,6 +1067,7 @@ class SettingsStore:
         *,
         name: str,
         interface_ids: Sequence[str],
+        enabled: bool = True,
     ) -> dict[str, Any]:
         """Validate and persist a new load-balancing table."""
         with self.lock:
@@ -913,12 +1075,14 @@ class SettingsStore:
                 name,
                 interface_ids,
                 existing_interfaces=self._data["interfaces"],
+                enabled=enabled,
             )
             table_id = self._generate_unique_id("tbl", self._data["tables"])
             record: dict[str, Any] = {
                 "id": table_id,
                 "name": normalized["name"],
                 "interface_ids": normalized["interface_ids"],
+                "enabled": normalized["enabled"],
             }
             next_data = copy.deepcopy(self._data)
             next_data["tables"].append(record)
@@ -932,6 +1096,7 @@ class SettingsStore:
         *,
         name: str,
         interface_ids: Sequence[str],
+        enabled: bool | None = None,
     ) -> dict[str, Any]:
         """Validate and update an existing load-balancing table."""
         with self.lock:
@@ -940,21 +1105,47 @@ class SettingsStore:
                 table_id,
                 "Таблица балансировки",
             )
+            current = self._data["tables"][idx]
+            effective_enabled = (
+                bool(current.get("enabled", True)) if enabled is None else enabled
+            )
             normalized = validate_table_payload(
                 name,
                 interface_ids,
                 existing_interfaces=self._data["interfaces"],
+                enabled=effective_enabled,
             )
             record: dict[str, Any] = {
                 "id": table_id,
                 "name": normalized["name"],
                 "interface_ids": normalized["interface_ids"],
+                "enabled": normalized["enabled"],
             }
             next_data = copy.deepcopy(self._data)
             next_data["tables"][idx] = record
             self._atomic_write(next_data)
             self._data = next_data
             return copy.deepcopy(record)
+
+    def toggle_table(
+        self,
+        table_id: str,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Enable, disable, or invert ``enabled`` for a load-balancing table."""
+        with self.lock:
+            idx = self._find_index_by_id(
+                self._data["tables"],
+                table_id,
+                "Таблица балансировки",
+            )
+            current = self._data["tables"][idx]
+            new_enabled = self._resolve_toggle_flag(current.get("enabled", True), enabled)
+            next_data = copy.deepcopy(self._data)
+            next_data["tables"][idx]["enabled"] = new_enabled
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["tables"][idx])
 
     def delete_table(self, table_id: str) -> None:
         """Delete a load-balancing table if it is not referenced by any route."""
@@ -1105,6 +1296,7 @@ class SettingsStore:
             record: dict[str, Any] = {
                 "id": resolved_id,
                 "name": normalized["name"],
+                "enabled": normalized["enabled"],
                 "urls": normalized["urls"],
                 "manual_domains": normalized["manual_domains"],
             }
@@ -1131,10 +1323,15 @@ class SettingsStore:
                 group_id,
                 "Доменная группа",
             )
-            normalized = validate_domain_group_payload({**payload, "id": group_id})
+            current = self._data["domain_groups"][idx]
+            merged_payload: dict[str, Any] = {**payload, "id": group_id}
+            if "enabled" not in payload or payload["enabled"] is None:
+                merged_payload["enabled"] = bool(current.get("enabled", True))
+            normalized = validate_domain_group_payload(merged_payload)
             record: dict[str, Any] = {
                 "id": group_id,
                 "name": normalized["name"],
+                "enabled": normalized["enabled"],
                 "urls": normalized["urls"],
                 "manual_domains": normalized["manual_domains"],
             }
@@ -1143,6 +1340,26 @@ class SettingsStore:
             self._atomic_write(next_data)
             self._data = next_data
             return copy.deepcopy(record)
+
+    def toggle_domain_group(
+        self,
+        group_id: str,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Enable, disable, or invert ``enabled`` for a domain group."""
+        with self.lock:
+            idx = self._find_index_by_id(
+                self._data["domain_groups"],
+                group_id,
+                "Доменная группа",
+            )
+            current = self._data["domain_groups"][idx]
+            new_enabled = self._resolve_toggle_flag(current.get("enabled", True), enabled)
+            next_data = copy.deepcopy(self._data)
+            next_data["domain_groups"][idx]["enabled"] = new_enabled
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["domain_groups"][idx])
 
     def delete_domain_group(self, group_id: str) -> dict[str, Any]:
         """Delete a domain group if it is not referenced by any ipset."""
@@ -1185,6 +1402,7 @@ class SettingsStore:
         mode: str = DEFAULT_IPSET_MODE,
         domain_group_ids: Sequence[str] = (),
         dynamic_ttl: int | None = None,
+        enabled: bool = True,
     ) -> dict[str, Any]:
         """Validate and persist a new IP list with auto-generated or explicit ``ipset_id``."""
         with self.lock:
@@ -1213,11 +1431,13 @@ class SettingsStore:
                         DEFAULT_DYNAMIC_IPSET_TTL if dynamic_ttl is None else dynamic_ttl
                     ),
                 },
+                enabled=enabled,
                 domain_groups=self._data["domain_groups"],
             )
             record: dict[str, Any] = {
                 "id": resolved_id,
                 "name": normalized["name"],
+                "enabled": normalized["enabled"],
                 "mode": normalized["mode"],
                 "urls": normalized["urls"],
                 "manual_entries": normalized["manual_entries"],
@@ -1240,6 +1460,7 @@ class SettingsStore:
         mode: str | None = None,
         domain_group_ids: Sequence[str] = (),
         dynamic_ttl: int | None = None,
+        enabled: bool | None = None,
     ) -> dict[str, Any]:
         """Validate and update an existing IP list."""
         with self.lock:
@@ -1253,6 +1474,9 @@ class SettingsStore:
                 if dynamic_ttl is None
                 else dynamic_ttl
             )
+            effective_enabled = (
+                bool(current.get("enabled", True)) if enabled is None else enabled
+            )
             normalized = validate_ipset_payload(
                 {
                     "name": name,
@@ -1262,11 +1486,13 @@ class SettingsStore:
                     "domain_group_ids": domain_group_ids,
                     "dynamic_ttl": effective_ttl,
                 },
+                enabled=effective_enabled,
                 domain_groups=self._data["domain_groups"],
             )
             record: dict[str, Any] = {
                 "id": ipset_id,
                 "name": normalized["name"],
+                "enabled": normalized["enabled"],
                 "mode": normalized["mode"],
                 "urls": normalized["urls"],
                 "manual_entries": normalized["manual_entries"],
@@ -1278,6 +1504,22 @@ class SettingsStore:
             self._atomic_write(next_data)
             self._data = next_data
             return copy.deepcopy(record)
+
+    def toggle_ipset(
+        self,
+        ipset_id: str,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Enable, disable, or invert ``enabled`` for an IP list."""
+        with self.lock:
+            idx = self._find_index_by_id(self._data["ipsets"], ipset_id, "IP-список")
+            current = self._data["ipsets"][idx]
+            new_enabled = self._resolve_toggle_flag(current.get("enabled", True), enabled)
+            next_data = copy.deepcopy(self._data)
+            next_data["ipsets"][idx]["enabled"] = new_enabled
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["ipsets"][idx])
 
     def delete_ipset(self, ipset_id: str) -> None:
         """Delete an IP list if it is not referenced by any route."""

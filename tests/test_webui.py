@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 
 from mynet.api import MyNetAPIService, MyNetHTTPServer, create_http_server
@@ -184,6 +185,9 @@ def _parse_import_clause(clause: str) -> tuple[bool, list[str]]:
 class _DummyDockerRunner:
     """Minimal fake runner so MyNetAPIService can run without a local Docker daemon."""
 
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+
     def __call__(
         self,
         cmd: Sequence[str],
@@ -191,6 +195,65 @@ class _DummyDockerRunner:
         *,
         input_text: str | None = None,
     ) -> CommandResult:
+        cmd_list = [str(part) for part in cmd]
+        self.commands.append(cmd_list)
+
+        if cmd_list[:2] == ["docker", "inspect"] and len(cmd_list) >= 3:
+            target = cmd_list[2]
+            if target == "amnezia-awg":
+                payload = [
+                    {
+                        "State": {"Running": True, "Status": "running"},
+                        "NetworkSettings": {
+                            "Networks": {
+                                "amnezia-dns-net": {
+                                    "IPAddress": "172.29.172.2",
+                                    "Gateway": "172.29.172.1",
+                                }
+                            }
+                        },
+                    }
+                ]
+                return CommandResult(0, json.dumps(payload), "")
+            if target == "mynet":
+                payload = [
+                    {
+                        "State": {"Running": True, "Status": "running"},
+                        "NetworkSettings": {
+                            "Networks": {
+                                "amnezia-dns-net": {
+                                    "IPAddress": "172.29.172.10",
+                                    "Gateway": "172.29.172.1",
+                                }
+                            }
+                        },
+                    }
+                ]
+                return CommandResult(0, json.dumps(payload), "")
+
+        if cmd_list[:2] == ["docker", "exec"]:
+            inner = (
+                cmd_list[4:]
+                if len(cmd_list) > 2 and cmd_list[2] == "-i"
+                else cmd_list[3:]
+            )
+            if inner[:3] == ["ip", "-4", "route"] and (
+                "default" in inner or "show" in inner
+            ):
+                return CommandResult(0, "default via 172.29.172.1 dev eth0\n", "")
+            if inner[:2] == ["ip", "-o"] and "link" in inner:
+                return CommandResult(
+                    0,
+                    "1: lo: <LOOPBACK,UP>\n2: eth0: <UP>\n3: awg0: <UP>\n",
+                    "",
+                )
+            if inner[:4] == ["ip", "-4", "-o", "addr"]:
+                return CommandResult(
+                    0,
+                    "3: awg0    inet 10.8.1.1/24 scope global awg0\n",
+                    "",
+                )
+
         return CommandResult(0, "", "")
 
 
@@ -2094,6 +2157,292 @@ loadHandle.destroy();
             f"Ошибка smoke-теста renderSystemMetricsChart:\n{res.stderr or res.stdout}",
         )
 
+    def test_cascade_and_client_admin_ui_contract(self) -> None:
+        # 1. API-клиент: 5 новых методов ADR-009 и их PATCH-эндпоинты
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        api_js_clean = _strip_js_comments(api_js)
+        for method_name in (
+            "toggleTable",
+            "toggleDomainGroup",
+            "toggleIpset",
+            "toggleClient",
+            "setClientAdmin",
+        ):
+            self.assertIn(
+                method_name,
+                api_js,
+                f"В webui/js/api.js отсутствует метод {method_name}",
+            )
+        for url_marker in (
+            "/api/tables/",
+            "/api/domain-groups/",
+            "/api/ipsets/",
+            "/api/clients/",
+            "/toggle",
+            "/admin",
+        ):
+            self.assertIn(
+                url_marker,
+                api_js,
+                f"В webui/js/api.js отсутствует URL-фрагмент '{url_marker}'",
+            )
+        for method_name, expected_pattern in (
+            (
+                "toggleTable",
+                r"""toggleTable\s*:\s*\([^)]*\)\s*=>\s*apiRequest\(\s*['"]PATCH['"]\s*,\s*`/api/tables/\$\{encodeURIComponent\(id\)\}/toggle`""",
+            ),
+            (
+                "toggleDomainGroup",
+                r"""toggleDomainGroup\s*:\s*\([^)]*\)\s*=>\s*apiRequest\(\s*['"]PATCH['"]\s*,\s*`/api/domain-groups/\$\{encodeURIComponent\(id\)\}/toggle`""",
+            ),
+            (
+                "toggleIpset",
+                r"""toggleIpset\s*:\s*\([^)]*\)\s*=>\s*apiRequest\(\s*['"]PATCH['"]\s*,\s*`/api/ipsets/\$\{encodeURIComponent\(id\)\}/toggle`""",
+            ),
+            (
+                "toggleClient",
+                r"""toggleClient\s*:\s*\([^)]*\)\s*=>\s*apiRequest\(\s*['"]PATCH['"]\s*,\s*`/api/clients/\$\{encodeURIComponent\(id\)\}/toggle`""",
+            ),
+            (
+                "setClientAdmin",
+                r"""setClientAdmin\s*:\s*\([^)]*\)\s*=>\s*apiRequest\(\s*['"]PATCH['"]\s*,\s*`/api/clients/\$\{encodeURIComponent\(id\)\}/admin`""",
+            ),
+        ):
+            self.assertRegex(
+                api_js_clean,
+                expected_pattern,
+                f"Метод {method_name} в webui/js/api.js должен отправлять PATCH на ожидаемый эндпоинт",
+            )
+
+        # 2. UI-хелперы (webui/js/ui.js): экспорты и бейджи статусов ADR-009
+        ui_js = (WEBUI_DIR / "js" / "ui.js").read_text(encoding="utf-8")
+        ui_js_clean = _strip_js_comments(ui_js)
+        ui_exports = _extract_js_exports(ui_js)
+        for export_name in ("formatDisabledReasons", "renderCascadeBadge"):
+            self.assertIn(
+                export_name,
+                ui_exports,
+                f"В webui/js/ui.js должен экспортироваться '{export_name}'",
+            )
+        badge_cfg_match = re.search(
+            r"const\s+STATUS_BADGE_CONFIG\s*=\s*\{(?P<body>[\s\S]*?)\n\};",
+            ui_js_clean,
+        )
+        self.assertIsNotNone(
+            badge_cfg_match,
+            "В webui/js/ui.js должна быть объявлена константа STATUS_BADGE_CONFIG",
+        )
+        assert badge_cfg_match is not None
+        badge_cfg_body = badge_cfg_match.group("body")
+        for status_key, css_cls in (
+            ("PAUSED", "badge-paused"),
+            ("ADMIN", "badge-admin"),
+            ("VPN_ONLY", "badge-vpn-only"),
+        ):
+            self.assertRegex(
+                badge_cfg_body,
+                rf"\b{status_key}\s*:\s*\{{[^}}]*['\"]{re.escape(css_cls)}['\"]",
+                f"В STATUS_BADGE_CONFIG (webui/js/ui.js) отсутствует статус {status_key} с классом {css_cls}",
+            )
+
+        # 3. Иконки (webui/js/icons.js) и CSS-стили (webui/css/styles.css)
+        icons_js = (WEBUI_DIR / "js" / "icons.js").read_text(encoding="utf-8")
+        icons_js_clean = _strip_js_comments(icons_js)
+        icons_match = re.search(
+            r"export\s+const\s+ICONS\s*=\s*\{(?P<body>[\s\S]*?)\n\};",
+            icons_js_clean,
+        )
+        self.assertIsNotNone(
+            icons_match,
+            "В webui/js/icons.js должна быть определена константа ICONS",
+        )
+        assert icons_match is not None
+        icons_body = icons_match.group("body")
+        for icon_name in ("pause", "crown", "shieldOff"):
+            self.assertRegex(
+                icons_body,
+                rf"\b{icon_name}\s*:",
+                f"В webui/js/icons.js отсутствует иконка '{icon_name}'",
+            )
+
+        styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+        for css_marker in (
+            ".badge-paused",
+            ".badge-admin",
+            ".badge-vpn-only",
+            ".pill-disabled",
+            ".row-paused",
+            ".admin-toggle-btn",
+            ".tree-row-parent.is-disabled",
+            ".tree-row-parent.is-paused",
+        ):
+            self.assertIn(
+                css_marker,
+                styles_css,
+                f"В webui/css/styles.css отсутствует стиль '{css_marker}'",
+            )
+
+        # 4. Контракты всех 7 обновлённых view-модулей ADR-009
+        view_contracts: tuple[tuple[str, tuple[str, ...]], ...] = (
+            (
+                "tables.js",
+                (
+                    "api.toggleTable",
+                    "renderCascadeBadge",
+                    "pill-disabled",
+                    "row-paused",
+                    "row-disabled",
+                    "Отключена",
+                ),
+            ),
+            (
+                "tunnels.js",
+                (
+                    "api.toggleInterface",
+                    "row-disabled",
+                    "таблицы и маршруты",
+                ),
+            ),
+            (
+                "domain_groups.js",
+                (
+                    "api.toggleDomainGroup",
+                    "'disabled'",
+                    "row-disabled",
+                    "Отключена",
+                    "flushed_ipset_ids",
+                ),
+            ),
+            (
+                "ipsets.js",
+                (
+                    "api.toggleIpset",
+                    "renderCascadeBadge",
+                    "pill-disabled",
+                    "row-paused",
+                    "row-disabled",
+                    "Отключён",
+                ),
+            ),
+            (
+                "routes.js",
+                (
+                    "renderCascadeBadge",
+                    "formatDisabledReasons",
+                    "pill-disabled",
+                    "row-paused",
+                    "VPN_ONLY",
+                ),
+            ),
+            (
+                "dashboard.js",
+                (
+                    "renderCascadeBadge",
+                    "is-disabled",
+                    "is-paused",
+                    "Отключена",
+                ),
+            ),
+            (
+                "clients.js",
+                (
+                    "api.toggleClient",
+                    "api.setClientAdmin",
+                    "confirmModal",
+                    "admin_client_id",
+                    "VPN_ONLY",
+                    "ADMIN",
+                    "admin-toggle-btn",
+                    "row-disabled",
+                ),
+            ),
+        )
+        for view_file, markers in view_contracts:
+            content = (WEBUI_DIR / "js" / "views" / view_file).read_text(encoding="utf-8")
+            with self.subTest(view=view_file):
+                for marker in markers:
+                    self.assertIn(
+                        marker,
+                        content,
+                        f"В webui/js/views/{view_file} отсутствует '{marker}'",
+                    )
+
+        domain_groups_clean = _strip_js_comments(
+            (WEBUI_DIR / "js" / "views" / "domain_groups.js").read_text(encoding="utf-8")
+        )
+        self.assertRegex(
+            domain_groups_clean,
+            r"""id\s*:\s*['"]disabled['"]""",
+            "В webui/js/views/domain_groups.js должен быть фильтр-чип id: 'disabled'",
+        )
+        self.assertRegex(
+            domain_groups_clean,
+            r"""case\s+['"]disabled['"]\s*:""",
+            "В webui/js/views/domain_groups.js должна обрабатываться ветка фильтра case 'disabled':",
+        )
+
+    def test_cascade_ui_helpers_with_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node не найден в PATH")
+
+        probe = subprocess.run(
+            [node_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("node недоступен для запуска в текущем окружении")
+
+        module_url = (WEBUI_DIR / "js" / "ui.js").resolve().as_uri()
+        js_script = f"""
+import assert from 'node:assert/strict';
+import {{
+  formatDisabledReasons,
+  renderCascadeBadge,
+  statusBadge,
+}} from {json.dumps(module_url)};
+
+assert.equal(formatDisabledReasons([]), '');
+assert.equal(formatDisabledReasons(null), '');
+assert.equal(
+  formatDisabledReasons(['no_enabled_interfaces']),
+  'Все туннели таблицы отключены'
+);
+assert.equal(
+  formatDisabledReasons(['no_enabled_ipsets', 'table_disabled']),
+  'Все IP-списки отключены; Таблица балансировки отключена'
+);
+
+assert.equal(renderCascadeBadge(null), '');
+assert.equal(renderCascadeBadge({{ cascade_disabled: false }}), '');
+const badgeHtml = renderCascadeBadge({{
+  cascade_disabled: true,
+  disabled_reasons: ['no_enabled_domain_groups'],
+}});
+assert.ok(badgeHtml.includes('badge-paused'));
+assert.ok(badgeHtml.includes('Все доменные группы отключены'));
+assert.ok(badgeHtml.includes('Пауза (каскад)'));
+
+assert.ok(statusBadge('PAUSED').includes('badge-paused'));
+assert.ok(statusBadge('ADMIN').includes('badge-admin'));
+assert.ok(statusBadge('VPN_ONLY').includes('badge-vpn-only'));
+"""
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"Ошибка unit-тестов хелперов ADR-009 в ui.js:\n{res.stderr or res.stdout}",
+        )
+
 
 class TestWebUIHTTPServing(unittest.TestCase):
     """Integration tests serving the real webui/ directory through MyNetHTTPServer."""
@@ -2117,7 +2466,8 @@ class TestWebUIHTTPServing(unittest.TestCase):
             encoding="utf-8",
         )
 
-        self.docker = AmneziaDockerClient(runner=_DummyDockerRunner())
+        self.docker_runner = _DummyDockerRunner()
+        self.docker = AmneziaDockerClient(runner=self.docker_runner)
         self.store = SettingsStore(self.tmp_dir / "configs" / "settings.json")
         self.ipset_manager = IPSetManager(
             self.docker,
@@ -2210,6 +2560,41 @@ class TestWebUIHTTPServing(unittest.TestCase):
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         return self._raw_request("GET", path, headers=headers)
+
+    def _authenticate_session(self) -> dict[str, str]:
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        cookie_pair = setup_headers.get("set-cookie", "").split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair, "POST /api/auth/setup должен вернуть Set-Cookie")
+        return {"Cookie": cookie_pair}
+
+    def _json_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], dict[str, Any]]:
+        req_headers = dict(headers or {})
+        body: bytes | None = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        status, resp_headers, resp_body = self._raw_request(
+            method,
+            path,
+            body=body,
+            headers=req_headers,
+        )
+        parsed = json.loads(resp_body.decode("utf-8")) if resp_body else {}
+        return status, resp_headers, parsed
 
     def test_serve_root_and_static_assets_content_types(self) -> None:
         # GET /
@@ -3750,6 +4135,580 @@ class TestWebUIHTTPServing(unittest.TestCase):
         bad_payload = json.loads(bad_body.decode("utf-8"))
         self.assertIn("error", bad_payload)
         self.assertIn("code", bad_payload)
+
+    def test_api_cascade_right_branch_and_dashboard_smoke(self) -> None:
+        # 1. Без авторизации toggle-эндпоинты возвращают 401
+        for path in ("/api/interfaces/if_unauth/toggle", "/api/tables/tbl_unauth/toggle"):
+            with self.subTest(unauth=path):
+                unauth_status, _, _ = self._raw_request("PATCH", path)
+                self.assertEqual(unauth_status, 401)
+
+        auth_headers = self._authenticate_session()
+        self.store.update_amnezia_and_clients(
+            {
+                "container_name": "amnezia-awg",
+                "vpn_subnet": "10.8.1.0/24",
+                "wg_iface": "awg0",
+            },
+            [],
+        )
+
+        # 2. Создаём туннель, таблицу из этого туннеля и маршрут action="table"
+        sample_awg_params = {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        }
+        status, _, iface_resp = self._json_request(
+            "POST",
+            "/api/interfaces",
+            payload={
+                "name": "NL Cascade",
+                "protocol": "awg1",
+                "config": {
+                    "private_key": "A" * 43 + "=",
+                    "public_key": "B" * 43 + "=",
+                    "preshared_key": "",
+                    "address": "10.9.30.2/32",
+                    "endpoint_host": "198.51.100.40",
+                    "endpoint_port": 51820,
+                    "allowed_ips": "0.0.0.0/0",
+                    "persistent_keepalive": 25,
+                    "mtu": 1280,
+                    "awg_params": dict(sample_awg_params),
+                },
+                "enabled": True,
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 201, f"Ошибка POST /api/interfaces: {iface_resp}")
+        iface_id = str(iface_resp["interface"]["id"])
+        self.assertTrue(iface_resp["interface"]["enabled"])
+        self.assertTrue(iface_resp["interface"]["effective_enabled"])
+        self.assertFalse(iface_resp["interface"]["cascade_disabled"])
+
+        status, _, tbl_resp = self._json_request(
+            "POST",
+            "/api/tables",
+            payload={
+                "name": "Cascade EU",
+                "interface_ids": [iface_id],
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 201, f"Ошибка POST /api/tables: {tbl_resp}")
+        table_id = str(tbl_resp["table"]["id"])
+
+        status, _, route_resp = self._json_request(
+            "POST",
+            "/api/routes",
+            payload={
+                "name": "Cascade Table Route",
+                "priority": 110.0,
+                "action": "table",
+                "table_id": table_id,
+                "enabled": True,
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 201, f"Ошибка POST /api/routes: {route_resp}")
+        route_id = str(route_resp["route"]["id"])
+
+        # 3. Проверяем исходное активное состояние в /api/tables, /api/routes и /api/metrics/tunnels-tree
+        status, _, tables_list = self._json_request("GET", "/api/tables", headers=auth_headers)
+        self.assertEqual(status, 200)
+        tbl_item = next(t for t in tables_list["tables"] if t["id"] == table_id)
+        self.assertTrue(tbl_item["enabled"])
+        self.assertTrue(tbl_item["effective_enabled"])
+        self.assertFalse(tbl_item["cascade_disabled"])
+        self.assertEqual(tbl_item["disabled_reasons"], [])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["enabled"])
+        self.assertTrue(route_item["effective_enabled"])
+        self.assertFalse(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], [])
+
+        status, _, tree_payload = self._json_request(
+            "GET",
+            "/api/metrics/tunnels-tree",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        tree_tbl = next(t for t in tree_payload["tables"] if t["id"] == table_id)
+        self.assertTrue(tree_tbl["effective_enabled"])
+        self.assertFalse(tree_tbl["cascade_disabled"])
+
+        # 4. Отключаем туннель -> таблица и маршрут уходят в каскадную паузу, kill_switch_active=False
+        status, _, iface_off_resp = self._json_request(
+            "PATCH",
+            f"/api/interfaces/{iface_id}/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(iface_off_resp["interface"]["enabled"])
+        self.assertFalse(iface_off_resp["interface"]["effective_enabled"])
+        self.assertFalse(iface_off_resp["interface"]["cascade_disabled"])
+        self.assertEqual(iface_off_resp["interface"]["disabled_reasons"], ["manual"])
+
+        status, _, tables_list = self._json_request("GET", "/api/tables", headers=auth_headers)
+        self.assertEqual(status, 200)
+        tbl_item = next(t for t in tables_list["tables"] if t["id"] == table_id)
+        self.assertTrue(tbl_item["enabled"])
+        self.assertFalse(tbl_item["effective_enabled"])
+        self.assertTrue(tbl_item["cascade_disabled"])
+        self.assertEqual(tbl_item["disabled_reasons"], ["no_enabled_interfaces"])
+        self.assertFalse(tbl_item["kill_switch_active"])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["enabled"])
+        self.assertFalse(route_item["effective_enabled"])
+        self.assertTrue(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], ["table_disabled"])
+
+        status, _, tree_payload = self._json_request(
+            "GET",
+            "/api/metrics/tunnels-tree",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        tree_tbl = next(t for t in tree_payload["tables"] if t["id"] == table_id)
+        self.assertFalse(tree_tbl["kill_switch_active"])
+        self.assertTrue(tree_tbl["cascade_disabled"])
+        self.assertFalse(tree_tbl["effective_enabled"])
+        self.assertEqual(tree_tbl["disabled_reasons"], ["no_enabled_interfaces"])
+
+        # 5. Включаем туннель обратно -> таблица и маршрут автоматически восстанавливаются
+        status, _, iface_on_resp = self._json_request(
+            "PATCH",
+            f"/api/interfaces/{iface_id}/toggle",
+            payload={"enabled": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(iface_on_resp["interface"]["enabled"])
+        self.assertTrue(iface_on_resp["interface"]["effective_enabled"])
+
+        status, _, tables_list = self._json_request("GET", "/api/tables", headers=auth_headers)
+        self.assertEqual(status, 200)
+        tbl_item = next(t for t in tables_list["tables"] if t["id"] == table_id)
+        self.assertTrue(tbl_item["effective_enabled"])
+        self.assertFalse(tbl_item["cascade_disabled"])
+        self.assertEqual(tbl_item["disabled_reasons"], [])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["effective_enabled"])
+        self.assertFalse(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], [])
+
+        status, _, tree_payload = self._json_request(
+            "GET",
+            "/api/metrics/tunnels-tree",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        tree_tbl = next(t for t in tree_payload["tables"] if t["id"] == table_id)
+        self.assertTrue(tree_tbl["effective_enabled"])
+        self.assertFalse(tree_tbl["cascade_disabled"])
+
+        # 6. Отключаем саму таблицу -> туннель остаётся enabled=True, таблица manual off, маршрут в каскадной паузе
+        status, _, tbl_off_resp = self._json_request(
+            "PATCH",
+            f"/api/tables/{table_id}/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(tbl_off_resp["table"]["enabled"])
+        self.assertFalse(tbl_off_resp["table"]["effective_enabled"])
+        self.assertFalse(tbl_off_resp["table"]["cascade_disabled"])
+        self.assertEqual(tbl_off_resp["table"]["disabled_reasons"], ["manual"])
+
+        status, _, ifaces_list = self._json_request("GET", "/api/interfaces", headers=auth_headers)
+        self.assertEqual(status, 200)
+        iface_item = next(i for i in ifaces_list["interfaces"] if i["id"] == iface_id)
+        self.assertTrue(iface_item["enabled"])
+        self.assertTrue(iface_item["effective_enabled"])
+
+        status, _, tables_list = self._json_request("GET", "/api/tables", headers=auth_headers)
+        self.assertEqual(status, 200)
+        tbl_item = next(t for t in tables_list["tables"] if t["id"] == table_id)
+        self.assertFalse(tbl_item["enabled"])
+        self.assertFalse(tbl_item["effective_enabled"])
+        self.assertFalse(tbl_item["cascade_disabled"])
+        self.assertFalse(tbl_item["kill_switch_active"])
+        self.assertEqual(tbl_item["disabled_reasons"], ["manual"])
+
+        status, _, tree_payload = self._json_request(
+            "GET",
+            "/api/metrics/tunnels-tree",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        tree_tbl = next(t for t in tree_payload["tables"] if t["id"] == table_id)
+        self.assertFalse(tree_tbl["enabled"])
+        self.assertFalse(tree_tbl["effective_enabled"])
+        self.assertFalse(tree_tbl["cascade_disabled"])
+        self.assertFalse(tree_tbl["kill_switch_active"])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["enabled"])
+        self.assertFalse(route_item["effective_enabled"])
+        self.assertTrue(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], ["table_disabled"])
+
+    def test_api_cascade_left_branch_and_auto_flush_smoke(self) -> None:
+        # 1. Без авторизации toggle-эндпоинты возвращают 401
+        for path in ("/api/domain-groups/dg_unauth/toggle", "/api/ipsets/ip_unauth/toggle"):
+            with self.subTest(unauth=path):
+                unauth_status, _, _ = self._raw_request("PATCH", path)
+                self.assertEqual(unauth_status, 401)
+
+        auth_headers = self._authenticate_session()
+        self.store.update_amnezia_and_clients(
+            {
+                "container_name": "amnezia-awg",
+                "vpn_subnet": "10.8.1.0/24",
+                "wg_iface": "awg0",
+            },
+            [],
+        )
+
+        # 2. Создаём доменную группу, динамический ipset с этой группой и маршрут с этим ipset
+        status, _, dg_resp = self._json_request(
+            "POST",
+            "/api/domain-groups",
+            payload={
+                "id": "dg_cascade",
+                "name": "Cascade Domains",
+                "urls": [],
+                "manual_domains": ["example.com", "video.example.org"],
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 201, f"Ошибка POST /api/domain-groups: {dg_resp}")
+        dg_id = str(dg_resp["domain_group"]["id"])
+
+        status, _, ipset_resp = self._json_request(
+            "POST",
+            "/api/ipsets",
+            payload={
+                "id": "dyn_cascade",
+                "name": "Dynamic Cascade",
+                "mode": "dynamic",
+                "domain_group_ids": [dg_id],
+                "dynamic_ttl": 3600,
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 201, f"Ошибка POST /api/ipsets: {ipset_resp}")
+        ipset_id = str(ipset_resp["ipset"]["id"])
+
+        status, _, route_resp = self._json_request(
+            "POST",
+            "/api/routes",
+            payload={
+                "name": "Cascade Dynamic Route",
+                "priority": 110.0,
+                "action": "direct",
+                "ipset_ids": [ipset_id],
+                "enabled": True,
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 201, f"Ошибка POST /api/routes: {route_resp}")
+        route_id = str(route_resp["route"]["id"])
+
+        # 3. Исходно все сущности левой ветки effective_enabled=True
+        status, _, dg_list = self._json_request("GET", "/api/domain-groups", headers=auth_headers)
+        self.assertEqual(status, 200)
+        dg_item = next(g for g in dg_list["domain_groups"] if g["id"] == dg_id)
+        self.assertTrue(dg_item["enabled"])
+        self.assertTrue(dg_item["effective_enabled"])
+        self.assertFalse(dg_item["cascade_disabled"])
+
+        status, _, ipsets_list = self._json_request("GET", "/api/ipsets", headers=auth_headers)
+        self.assertEqual(status, 200)
+        ipset_item = next(s for s in ipsets_list["ipsets"] if s["id"] == ipset_id)
+        self.assertTrue(ipset_item["enabled"])
+        self.assertTrue(ipset_item["effective_enabled"])
+        self.assertFalse(ipset_item["cascade_disabled"])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["enabled"])
+        self.assertTrue(route_item["effective_enabled"])
+        self.assertFalse(route_item["cascade_disabled"])
+
+        # 4. Отключаем доменную группу -> авто-flush динамического ipset и каскадная пауза ipset и маршрута
+        cmds_before_off = len(self.docker_runner.commands)
+        status, _, dg_off_resp = self._json_request(
+            "PATCH",
+            f"/api/domain-groups/{dg_id}/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(dg_off_resp["domain_group"]["enabled"])
+        self.assertFalse(dg_off_resp["domain_group"]["effective_enabled"])
+        self.assertFalse(dg_off_resp["domain_group"]["cascade_disabled"])
+        self.assertEqual(dg_off_resp["domain_group"]["disabled_reasons"], ["manual"])
+        self.assertIn(ipset_id, dg_off_resp.get("flushed_ipset_ids", []))
+        flush_cmds = [
+            cmd
+            for cmd in self.docker_runner.commands[cmds_before_off:]
+            if "ipset" in cmd and "flush" in cmd and f"mynet_{ipset_id}" in cmd
+        ]
+        self.assertTrue(
+            flush_cmds,
+            f"Ожидалась команда ipset flush mynet_{ipset_id} при выключении доменной группы",
+        )
+
+        status, _, ipsets_list = self._json_request("GET", "/api/ipsets", headers=auth_headers)
+        self.assertEqual(status, 200)
+        ipset_item = next(s for s in ipsets_list["ipsets"] if s["id"] == ipset_id)
+        self.assertTrue(ipset_item["enabled"])
+        self.assertFalse(ipset_item["effective_enabled"])
+        self.assertTrue(ipset_item["cascade_disabled"])
+        self.assertEqual(ipset_item["disabled_reasons"], ["no_enabled_domain_groups"])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["enabled"])
+        self.assertFalse(route_item["effective_enabled"])
+        self.assertTrue(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], ["no_enabled_ipsets"])
+
+        # 5. Включаем доменную группу обратно -> динамический ipset и маршрут восстанавливаются
+        status, _, dg_on_resp = self._json_request(
+            "PATCH",
+            f"/api/domain-groups/{dg_id}/toggle",
+            payload={"enabled": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(dg_on_resp["domain_group"]["enabled"])
+        self.assertTrue(dg_on_resp["domain_group"]["effective_enabled"])
+        self.assertEqual(dg_on_resp.get("flushed_ipset_ids"), [])
+
+        status, _, ipsets_list = self._json_request("GET", "/api/ipsets", headers=auth_headers)
+        self.assertEqual(status, 200)
+        ipset_item = next(s for s in ipsets_list["ipsets"] if s["id"] == ipset_id)
+        self.assertTrue(ipset_item["effective_enabled"])
+        self.assertFalse(ipset_item["cascade_disabled"])
+        self.assertEqual(ipset_item["disabled_reasons"], [])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["effective_enabled"])
+        self.assertFalse(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], [])
+
+        # 6. Отключаем сам ipset -> доменная группа остаётся включённой, маршрут переходит в каскадную паузу
+        status, _, ipset_off_resp = self._json_request(
+            "PATCH",
+            f"/api/ipsets/{ipset_id}/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(ipset_off_resp["ipset"]["enabled"])
+        self.assertFalse(ipset_off_resp["ipset"]["effective_enabled"])
+        self.assertFalse(ipset_off_resp["ipset"]["cascade_disabled"])
+        self.assertEqual(ipset_off_resp["ipset"]["disabled_reasons"], ["manual"])
+
+        status, _, dg_list = self._json_request("GET", "/api/domain-groups", headers=auth_headers)
+        self.assertEqual(status, 200)
+        dg_item = next(g for g in dg_list["domain_groups"] if g["id"] == dg_id)
+        self.assertTrue(dg_item["enabled"])
+        self.assertTrue(dg_item["effective_enabled"])
+
+        status, _, routes_list = self._json_request("GET", "/api/routes", headers=auth_headers)
+        self.assertEqual(status, 200)
+        route_item = next(r for r in routes_list["routes"] if r["id"] == route_id)
+        self.assertTrue(route_item["enabled"])
+        self.assertFalse(route_item["effective_enabled"])
+        self.assertTrue(route_item["cascade_disabled"])
+        self.assertEqual(route_item["disabled_reasons"], ["no_enabled_ipsets"])
+
+    def test_api_client_admin_and_toggle_smoke(self) -> None:
+        # 1. Без авторизации эндпоинты управления клиентами возвращают 401
+        for path in ("/api/clients/cli_1/toggle", "/api/clients/cli_1/admin"):
+            with self.subTest(unauth=path):
+                unauth_status, _, _ = self._raw_request("PATCH", path)
+                self.assertEqual(unauth_status, 401)
+
+        auth_headers = self._authenticate_session()
+
+        # 2. Подготавливаем 2 живых клиентов и 1 удалённого
+        self.store.update_amnezia_and_clients(
+            {
+                "container_name": "amnezia-awg",
+                "vpn_subnet": "10.8.1.0/24",
+                "wg_iface": "awg0",
+            },
+            [
+                {
+                    "id": "cli_1",
+                    "name": "Admin Laptop",
+                    "ip": "10.8.1.2",
+                    "public_key": "A" * 43 + "=",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "cli_2",
+                    "name": "Guest Phone",
+                    "ip": "10.8.1.3",
+                    "public_key": "B" * 43 + "=",
+                    "present_in_amnezia": True,
+                },
+                {
+                    "id": "cli_removed",
+                    "name": "Removed Tablet",
+                    "ip": "10.8.1.4",
+                    "public_key": "C" * 43 + "=",
+                    "present_in_amnezia": False,
+                },
+            ],
+        )
+
+        # 3. GET /api/clients -> admin_client_id: null
+        status, _, clients_payload = self._json_request("GET", "/api/clients", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertIsNone(clients_payload.get("admin_client_id"))
+
+        # 4. Отключение cli_2 без назначенного админа -> 409 ADMIN_NOT_ASSIGNED
+        status, _, err_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_2/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err_payload.get("code"), "ADMIN_NOT_ASSIGNED")
+
+        # 5. Назначение удалённого клиента админом -> 400 INVALID_ADMIN_CLIENT
+        status, _, err_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_removed/admin",
+            payload={"is_admin": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(err_payload.get("code"), "INVALID_ADMIN_CLIENT")
+
+        # 6. Назначение cli_1 админом -> 200, admin_client_id == "cli_1"
+        status, _, admin_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_1/admin",
+            payload={"is_admin": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(admin_payload.get("admin_client_id"), "cli_1")
+        self.assertTrue(admin_payload["client"]["is_admin"])
+
+        status, _, clients_payload = self._json_request("GET", "/api/clients", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(clients_payload.get("admin_client_id"), "cli_1")
+
+        # 7. Попытка отключить админа cli_1 -> 409 CANNOT_DISABLE_ADMIN
+        status, _, err_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_1/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err_payload.get("code"), "CANNOT_DISABLE_ADMIN")
+
+        # 8. Отключение обычного клиента cli_2 -> 200, client.enabled == False
+        status, _, toggle_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_2/toggle",
+            payload={"enabled": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(toggle_payload["client"]["enabled"])
+        self.assertEqual(toggle_payload.get("admin_client_id"), "cli_1")
+
+        status, _, dash_payload = self._json_request("GET", "/api/dashboard", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(dash_payload["clients"]["disabled"], 1)
+
+        # 9. Попытка назначить отключённого cli_2 админом -> 400 INVALID_ADMIN_CLIENT
+        status, _, err_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_2/admin",
+            payload={"is_admin": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(err_payload.get("code"), "INVALID_ADMIN_CLIENT")
+
+        # 10. Попытка снять роль админа с cli_1 при наличии отключённого cli_2 -> 409 ADMIN_REQUIRED_WHILE_CLIENTS_DISABLED
+        status, _, err_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_1/admin",
+            payload={"is_admin": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err_payload.get("code"), "ADMIN_REQUIRED_WHILE_CLIENTS_DISABLED")
+
+        # 11. Включаем cli_2 обратно -> 200, затем снимаем роль админа с cli_1 -> 200, admin_client_id is None
+        status, _, enable_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_2/toggle",
+            payload={"enabled": True},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(enable_payload["client"]["enabled"])
+
+        status, _, unset_payload = self._json_request(
+            "PATCH",
+            "/api/clients/cli_1/admin",
+            payload={"is_admin": False},
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNone(unset_payload.get("admin_client_id"))
+        self.assertFalse(unset_payload["client"]["is_admin"])
+
+        status, _, clients_payload = self._json_request("GET", "/api/clients", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertIsNone(clients_payload.get("admin_client_id"))
+
+        status, _, dash_payload = self._json_request("GET", "/api/dashboard", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(dash_payload["clients"]["disabled"], 0)
 
 
 if __name__ == "__main__":

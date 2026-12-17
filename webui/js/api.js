@@ -203,6 +203,14 @@ export const api = {
   // Клиенты
   listClients: (params) => apiRequest('GET', '/api/clients', { query: params }),
   syncClients: () => apiRequest('POST', '/api/clients/sync'),
+  toggleClient: (id, enabled) =>
+    apiRequest('PATCH', `/api/clients/${encodeURIComponent(id)}/toggle`, {
+      body: enabled === undefined ? {} : { enabled },
+    }),
+  setClientAdmin: (id, isAdmin) =>
+    apiRequest('PATCH', `/api/clients/${encodeURIComponent(id)}/admin`, {
+      body: { is_admin: Boolean(isAdmin) },
+    }),
 
   // Upstream-туннели (interfaces)
   listInterfaces: () => apiRequest('GET', '/api/interfaces'),
@@ -227,6 +235,10 @@ export const api = {
     apiRequest('PUT', `/api/tables/${encodeURIComponent(id)}`, {
       body: payload,
     }),
+  toggleTable: (id, enabled) =>
+    apiRequest('PATCH', `/api/tables/${encodeURIComponent(id)}/toggle`, {
+      body: enabled === undefined ? {} : { enabled },
+    }),
   deleteTable: (id) =>
     apiRequest('DELETE', `/api/tables/${encodeURIComponent(id)}`),
 
@@ -237,6 +249,10 @@ export const api = {
   updateDomainGroup: (id, payload) =>
     apiRequest('PUT', `/api/domain-groups/${encodeURIComponent(id)}`, {
       body: payload,
+    }),
+  toggleDomainGroup: (id, enabled) =>
+    apiRequest('PATCH', `/api/domain-groups/${encodeURIComponent(id)}/toggle`, {
+      body: enabled === undefined ? {} : { enabled },
     }),
   refreshDomainGroup: (id) =>
     apiRequest('POST', `/api/domain-groups/${encodeURIComponent(id)}/refresh`),
@@ -250,6 +266,10 @@ export const api = {
   updateIpset: (id, payload) =>
     apiRequest('PUT', `/api/ipsets/${encodeURIComponent(id)}`, {
       body: payload,
+    }),
+  toggleIpset: (id, enabled) =>
+    apiRequest('PATCH', `/api/ipsets/${encodeURIComponent(id)}/toggle`, {
+      body: enabled === undefined ? {} : { enabled },
     }),
   refreshIpset: (id) =>
     apiRequest('POST', `/api/ipsets/${encodeURIComponent(id)}/refresh`),

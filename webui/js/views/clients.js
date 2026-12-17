@@ -1,11 +1,13 @@
 /**
  * Вкладка «Клиенты» — список устройств AmneziaWG из clientsTable,
- * синхронизация с Amnezia и read-only модальное окно деталей клиента.
+ * управление ролью клиента-администратора, отключением внешнего трафика,
+ * синхронизация с Amnezia и модальное окно деталей клиента.
  */
 
 import { api } from '../api.js';
 import {
   bindTableRowDoubleClick,
+  confirmModal,
   copyToClipboard,
   debounce,
   escapeHtml,
@@ -30,6 +32,7 @@ const FILTER_OPTIONS = [
   { id: 'all', label: 'Все' },
   { id: 'online', label: 'Онлайн' },
   { id: 'offline', label: 'Офлайн' },
+  { id: 'disabled', label: 'Только VPN (откл.)' },
   { id: 'removed', label: 'Удалён в Amnezia' },
 ];
 
@@ -193,12 +196,16 @@ function getModalRangeByHours(hours) {
  */
 function matchesClientFilters(client, filterId, queryLower) {
   const isOnline = Boolean(client.online);
+  const isDisabled = client.enabled === false;
   const isRemoved = client.present_in_amnezia === false;
 
   if (filterId === 'online' && !isOnline) {
     return false;
   }
   if (filterId === 'offline' && isOnline) {
+    return false;
+  }
+  if (filterId === 'disabled' && !isDisabled) {
     return false;
   }
   if (filterId === 'removed' && !isRemoved) {
@@ -221,6 +228,26 @@ function matchesClientFilters(client, filterId, queryLower) {
     .join(' ');
 
   return haystack.includes(queryLower);
+}
+
+/**
+ * Вычисляет ID активного клиента-администратора из ответа API или списка клиентов.
+ * @param {any} rawAdminClientId
+ * @param {Array<Record<string, any>>} clientsList
+ * @returns {string | null}
+ */
+function resolveAdminClientId(rawAdminClientId, clientsList) {
+  if (typeof rawAdminClientId === 'string' && rawAdminClientId.trim()) {
+    return rawAdminClientId.trim();
+  }
+  const activeAdmin = clientsList.find(
+    (client) =>
+      client &&
+      client.present_in_amnezia !== false &&
+      client.enabled !== false &&
+      client.is_admin === true
+  );
+  return activeAdmin && activeAdmin.id ? String(activeAdmin.id) : null;
 }
 
 /**
@@ -263,6 +290,11 @@ export function mountClients(container, ctx = {}) {
   let clients = [];
   /** @type {Array<Record<string, any>>} */
   let routes = [];
+  /** @type {string | null} */
+  let adminClientId = null;
+
+  const togglingIds = new Set();
+  const adminBusyIds = new Set();
 
   let activeFilter = 'all';
   let activeDays = 30;
@@ -284,6 +316,8 @@ export function mountClients(container, ctx = {}) {
           </button>
         </div>
       </div>
+
+      <div id="clients-admin-banner" class="hidden"></div>
 
       <div class="table-toolbar">
         <div class="table-toolbar-left">
@@ -334,10 +368,31 @@ export function mountClients(container, ctx = {}) {
   `;
 
   const syncBtn = /** @type {HTMLButtonElement} */ (container.querySelector('#btn-sync-clients'));
+  const adminBannerEl = /** @type {HTMLElement} */ (container.querySelector('#clients-admin-banner'));
   const searchInput = /** @type {HTMLInputElement} */ (container.querySelector('#clients-search'));
   const chipsContainer = /** @type {HTMLElement} */ (container.querySelector('#clients-filter-chips'));
   const periodTabs = /** @type {HTMLElement} */ (container.querySelector('#clients-period-tabs'));
   const tableCard = /** @type {HTMLElement} */ (container.querySelector('#clients-table-card'));
+
+  function renderAdminBanner() {
+    if (!adminBannerEl) {
+      return;
+    }
+    if (!loading && !loadError && clients.length > 0 && !adminClientId) {
+      adminBannerEl.classList.remove('hidden');
+      adminBannerEl.innerHTML = `
+        <div class="alert-banner alert-banner-info mb-4" role="status">
+          ${icon('crown')}
+          <div>
+            Клиент-администратор не назначен. Отметьте своё устройство в колонке «Админ», чтобы разблокировать отключение внешнего трафика у других клиентов (защита от случайной самоблокировки).
+          </div>
+        </div>
+      `;
+    } else {
+      adminBannerEl.classList.add('hidden');
+      adminBannerEl.innerHTML = '';
+    }
+  }
 
   function syncPeriodTabs() {
     periodTabs.querySelectorAll('button[data-days]').forEach((btn) => {
@@ -353,6 +408,7 @@ export function mountClients(container, ctx = {}) {
   function updateChipCounts() {
     let onlineCount = 0;
     let offlineCount = 0;
+    let disabledCount = 0;
     let removedCount = 0;
 
     for (const client of clients) {
@@ -360,6 +416,9 @@ export function mountClients(container, ctx = {}) {
         onlineCount += 1;
       } else {
         offlineCount += 1;
+      }
+      if (client.enabled === false) {
+        disabledCount += 1;
       }
       if (client.present_in_amnezia === false) {
         removedCount += 1;
@@ -370,6 +429,7 @@ export function mountClients(container, ctx = {}) {
       all: clients.length,
       online: onlineCount,
       offline: offlineCount,
+      disabled: disabledCount,
       removed: removedCount,
     };
 
@@ -401,6 +461,7 @@ export function mountClients(container, ctx = {}) {
 
     const isOnline = Boolean(client.online);
     const isPresent = client.present_in_amnezia !== false;
+    const isEnabled = client.enabled !== false;
     const applicableRoutes = getClientApplicableRoutes(client, routes);
     const initialRange = getModalRangeForDays(activeDays);
 
@@ -481,6 +542,19 @@ export function mountClients(container, ctx = {}) {
 
     const bodyHtml = `
       ${
+        !isEnabled
+          ? `
+            <div class="alert-banner alert-banner-warning mb-4">
+              ${icon('shieldOff')}
+              <div>
+                <strong>Внешний трафик отключён (только VPN)</strong>
+                <div style="margin-top: 2px;">Клиенту заблокирован весь внешний трафик (как через туннели, так и напрямую). Доступен только обмен внутри VPN и доступ к панели MyNet.</div>
+              </div>
+            </div>
+          `
+          : ''
+      }
+      ${
         !isPresent
           ? `
             <div class="alert-banner alert-banner-warning mb-4">
@@ -514,6 +588,14 @@ export function mountClients(container, ctx = {}) {
         <div class="kv-item">
           <div class="kv-key">Наличие в clientsTable</div>
           <div class="kv-val">${isPresent ? statusBadge('OK') : statusBadge('REMOVED')}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Роль</div>
+          <div class="kv-val">${client.is_admin ? statusBadge('ADMIN') : '<span class="badge badge-neutral">Обычный клиент</span>'}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">Внешний трафик</div>
+          <div class="kv-val">${isEnabled ? '<span class="badge badge-online"><span class="status-dot"></span>Разрешён</span>' : statusBadge('VPN_ONLY')}</div>
         </div>
         <div class="kv-item">
           <div class="kv-key">Текущий Endpoint</div>
@@ -1040,6 +1122,7 @@ export function mountClients(container, ctx = {}) {
     }
 
     updateChipCounts();
+    renderAdminBanner();
 
     if (loading) {
       tableCard.innerHTML = renderLoadingState('Загрузка списка клиентов…');
@@ -1109,26 +1192,97 @@ export function mountClients(container, ctx = {}) {
               <th>Handshake</th>
               <th title="↓ Скачано клиентом / ↑ Отдано клиентом">Скорость (↓ / ↑)</th>
               <th title="↓ Скачано клиентом / ↑ Отдано клиентом">Трафик (${escapeHtml(formatPeriodShort(activeDays))})</th>
+              <th class="text-center">Админ</th>
+              <th class="text-center">Внеш. трафик</th>
               <th class="text-right">Действия</th>
             </tr>
           </thead>
           <tbody id="clients-tbody">
             ${filtered
               .map((client) => {
+                const clientIdStr = String(client.id ?? '');
                 const isOnline = Boolean(client.online);
-                const isRemoved = client.present_in_amnezia === false;
-                const rowClass = isRemoved ? ' class="row-warning"' : '';
+                const isPresent = client.present_in_amnezia !== false;
+                const isEnabled = client.enabled !== false;
+                const hasAdminFlag = Boolean(client.is_admin);
+                const isAdmin = hasAdminFlag && isPresent && isEnabled;
+                const isStaleAdmin = hasAdminFlag && !isAdmin;
+                const hasActiveAdmin = Boolean(adminClientId);
+                const isAdminBusy = adminBusyIds.has(clientIdStr);
+                const isToggling = togglingIds.has(clientIdStr);
+
+                const rowClasses = [];
+                if (!isEnabled) {
+                  rowClasses.push('row-disabled');
+                }
+                if (!isPresent) {
+                  rowClasses.push('row-warning');
+                }
+                const rowClassAttr = rowClasses.length > 0 ? ` class="${rowClasses.join(' ')}"` : '';
+
+                const adminNameBadgeHtml = isAdmin
+                  ? `<span class="badge badge-admin" title="Клиент-администратор (защищён от отключения)">${icon('crown', 'icon-sm')}<span>Админ</span></span>`
+                  : isStaleAdmin && !isPresent
+                    ? `<span class="badge badge-warning" title="Прежний администратор удалён в Amnezia — роль неактивна, назначьте новое устройство администратором">${icon('warning', 'icon-sm')}<span>Админ (удалён)</span></span>`
+                    : '';
+
                 const badgesHtml = `
                   <div class="flex flex-wrap items-center gap-1">
                     ${isOnline ? statusBadge('ONLINE') : statusBadge('OFFLINE')}
-                    ${isRemoved ? statusBadge('REMOVED') : ''}
+                    ${!isEnabled ? statusBadge('VPN_ONLY') : ''}
+                    ${!isPresent ? statusBadge('REMOVED') : ''}
                   </div>
                 `;
+
+                let adminBtnDisabled = isAdminBusy;
+                let adminBtnClass = 'admin-toggle-btn';
+                let adminBtnLabel = 'Назначить';
+                let adminBtnTitle = 'Назначить этого клиента администратором';
+
+                if (isAdmin) {
+                  adminBtnClass = 'admin-toggle-btn is-admin';
+                  adminBtnLabel = 'Админ';
+                  adminBtnTitle = 'Снять роль администратора';
+                } else if (isStaleAdmin) {
+                  adminBtnLabel = 'Снять';
+                  adminBtnTitle = !isPresent
+                    ? 'Прежний администратор удалён в Amnezia (роль неактивна). Нажмите, чтобы снять флаг'
+                    : 'Роль администратора неактивна (внешний трафик отключён). Нажмите, чтобы снять флаг';
+                } else if (!isPresent) {
+                  adminBtnDisabled = true;
+                  adminBtnTitle = 'Нельзя назначить администратором клиента, удалённого в Amnezia';
+                } else if (!isEnabled) {
+                  adminBtnDisabled = true;
+                  adminBtnTitle =
+                    'Сначала включите внешний трафик клиента, чтобы назначить его администратором';
+                }
+
+                let toggleDisabled = false;
+                let toggleTitle = '';
+                if (isEnabled && !hasActiveAdmin) {
+                  toggleDisabled = true;
+                  toggleTitle = 'Сначала назначьте клиента-администратора в колонке «Админ»';
+                } else if (isEnabled && isAdmin) {
+                  toggleDisabled = true;
+                  toggleTitle =
+                    'Нельзя отключить клиента-администратора. Сначала передайте роль другому клиенту';
+                } else if (isEnabled) {
+                  toggleTitle = 'Отключить внешний трафик (оставить доступ только внутри VPN)';
+                } else {
+                  toggleTitle = 'Включить внешний трафик клиента';
+                }
+                if (isToggling) {
+                  toggleDisabled = true;
+                }
+
                 return `
-                  <tr data-row-id="${escapeHtml(client.id)}"${rowClass}>
+                  <tr data-row-id="${escapeHtml(clientIdStr)}"${rowClassAttr}>
                     <td>
-                      <div class="cell-primary">${escapeHtml(client.name || 'Без имени')}</div>
-                      <div class="cell-sub mono">${escapeHtml(client.id)}</div>
+                      <div class="cell-primary">
+                        <span>${escapeHtml(client.name || 'Без имени')}</span>
+                        ${adminNameBadgeHtml}
+                      </div>
+                      <div class="cell-sub mono">${escapeHtml(clientIdStr)}</div>
                     </td>
                     <td class="mono">${escapeHtml(client.ip || '—')}</td>
                     <td>${badgesHtml}</td>
@@ -1140,13 +1294,40 @@ export function mountClients(container, ctx = {}) {
                       <div class="cell-primary mono">${escapeHtml(formatBytes(client.total_bytes))}</div>
                       <div class="cell-sub mono" title="↓ Скачано / ↑ Отдано">↓ ${escapeHtml(formatBytes(client.total_tx_bytes))} / ↑ ${escapeHtml(formatBytes(client.total_rx_bytes))}</div>
                     </td>
+                    <td class="text-center">
+                      <button
+                        type="button"
+                        class="${adminBtnClass}"
+                        data-action="toggle-admin"
+                        data-client-id="${escapeHtml(clientIdStr)}"
+                        aria-pressed="${isAdmin ? 'true' : 'false'}"
+                        title="${escapeHtml(adminBtnTitle)}"
+                        ${adminBtnDisabled ? 'disabled' : ''}
+                      >
+                        ${icon('crown', 'icon-sm')}
+                        <span>${escapeHtml(adminBtnLabel)}</span>
+                      </button>
+                    </td>
+                    <td class="text-center">
+                      <label class="toggle-switch" title="${escapeHtml(toggleTitle)}">
+                        <input
+                          type="checkbox"
+                          data-action="toggle-client"
+                          data-client-id="${escapeHtml(clientIdStr)}"
+                          ${isEnabled ? 'checked' : ''}
+                          ${toggleDisabled ? 'disabled' : ''}
+                          aria-label="Переключить внешний трафик клиента ${escapeHtml(client.name || clientIdStr)}"
+                        >
+                        <span class="toggle-slider"></span>
+                      </label>
+                    </td>
                     <td class="text-right">
                       <div class="row-actions">
                         <button
                           type="button"
                           class="btn btn-icon btn-sm btn-ghost"
                           data-action="details"
-                          data-client-id="${escapeHtml(client.id)}"
+                          data-client-id="${escapeHtml(clientIdStr)}"
                           title="Подробности клиента"
                           aria-label="Подробности клиента"
                         >
@@ -1191,6 +1372,7 @@ export function mountClients(container, ctx = {}) {
       }
 
       clients = Array.isArray(clientsRes?.clients) ? clientsRes.clients : [];
+      adminClientId = resolveAdminClientId(clientsRes?.admin_client_id, clients);
       routes = Array.isArray(routesRes?.routes) ? routesRes.routes : [];
       loading = false;
       loadError = null;
@@ -1201,10 +1383,118 @@ export function mountClients(container, ctx = {}) {
       }
       const message = formatApiError(err);
       loading = false;
-      loadError = message;
       if (silent && clients.length > 0) {
         showToast(message, 'error');
       } else {
+        loadError = message;
+        renderTable();
+      }
+    }
+  }
+
+  async function handleToggleAdmin(client, btnEl) {
+    if (!client || !client.id || unmounted) {
+      return;
+    }
+    const clientId = String(client.id);
+    if (adminBusyIds.has(clientId)) {
+      return;
+    }
+
+    const targetNext = !Boolean(client.is_admin);
+    if (targetNext && (client.present_in_amnezia === false || client.enabled === false)) {
+      return;
+    }
+
+    if (targetNext && adminClientId && String(adminClientId) !== clientId) {
+      const prevAdmin = findClientById(adminClientId);
+      const confirmed = await confirmModal({
+        title: 'Передать роль администратора?',
+        message: `Клиент «${client.name || clientId}» станет новым администратором. С клиента «${prevAdmin?.name || adminClientId}» роль администратора будет снята автоматически.`,
+        confirmText: 'Назначить админом',
+        cancelText: 'Отмена',
+        danger: false,
+      });
+      if (!confirmed || unmounted || adminBusyIds.has(clientId)) {
+        return;
+      }
+    }
+
+    adminBusyIds.add(clientId);
+    if (btnEl instanceof HTMLButtonElement) {
+      btnEl.disabled = true;
+    }
+
+    try {
+      await api.setClientAdmin(clientId, targetNext);
+      if (unmounted) {
+        return;
+      }
+      adminBusyIds.delete(clientId);
+      const clientLabel = client.name || clientId;
+      showToast(
+        targetNext
+          ? `Клиент «${clientLabel}» назначен администратором`
+          : 'Роль администратора снята',
+        'success'
+      );
+      await loadData({ silent: true });
+    } catch (err) {
+      if (!unmounted) {
+        showToast(formatApiError(err), 'error', 7000);
+      }
+    } finally {
+      const wasBusy = adminBusyIds.delete(clientId);
+      if (!unmounted && (wasBusy || (btnEl instanceof Element && btnEl.isConnected))) {
+        renderTable();
+      }
+    }
+  }
+
+  async function handleToggleClient(client, checked, inputEl) {
+    if (!client || !client.id || unmounted) {
+      return;
+    }
+    const clientId = String(client.id);
+    if (togglingIds.has(clientId)) {
+      if (inputEl) {
+        inputEl.checked = !checked;
+      }
+      return;
+    }
+
+    togglingIds.add(clientId);
+    if (inputEl) {
+      inputEl.disabled = true;
+    }
+
+    try {
+      await api.toggleClient(clientId, checked);
+      if (unmounted) {
+        return;
+      }
+      togglingIds.delete(clientId);
+      const clientLabel = client.name || clientId;
+      showToast(
+        checked
+          ? `Внешний трафик клиента «${clientLabel}» включён`
+          : `Внешний трафик клиента «${clientLabel}» отключён (доступ только внутри VPN)`,
+        'success'
+      );
+      await loadData({ silent: true });
+      if (typeof ctx.refreshStatus === 'function') {
+        Promise.resolve(ctx.refreshStatus()).catch(() => {});
+      }
+    } catch (err) {
+      if (inputEl) {
+        inputEl.checked = !checked;
+      }
+      if (!unmounted) {
+        showToast(formatApiError(err), 'error', 7000);
+      }
+    } finally {
+      const wasBusy = togglingIds.delete(clientId);
+      if (!unmounted && (wasBusy || (inputEl instanceof Element && inputEl.isConnected))) {
         renderTable();
       }
     }
@@ -1290,6 +1580,16 @@ export function mountClients(container, ctx = {}) {
       return;
     }
 
+    const toggleAdminBtn = target.closest('[data-action="toggle-admin"]');
+    if (toggleAdminBtn) {
+      const clientId = toggleAdminBtn.getAttribute('data-client-id');
+      const client = findClientById(clientId);
+      if (client) {
+        handleToggleAdmin(client, toggleAdminBtn);
+      }
+      return;
+    }
+
     const detailsBtn = target.closest('[data-action="details"]');
     if (detailsBtn) {
       const clientId = detailsBtn.getAttribute('data-client-id');
@@ -1318,11 +1618,28 @@ export function mountClients(container, ctx = {}) {
     }
   };
 
+  const onTableCardChange = (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement)) {
+      return;
+    }
+    if (target.getAttribute('data-action') !== 'toggle-client') {
+      return;
+    }
+    const clientId = target.getAttribute('data-client-id');
+    const client = findClientById(clientId);
+    if (!client) {
+      return;
+    }
+    handleToggleClient(client, target.checked, target);
+  };
+
   syncBtn.addEventListener('click', handleSync);
   searchInput.addEventListener('input', onSearchInput);
   chipsContainer.addEventListener('click', onChipsClick);
   periodTabs.addEventListener('click', onPeriodClick);
   tableCard.addEventListener('click', onTableCardClick);
+  tableCard.addEventListener('change', onTableCardChange);
 
   loadData({ silent: false });
 
@@ -1343,6 +1660,7 @@ export function mountClients(container, ctx = {}) {
       chipsContainer.removeEventListener('click', onChipsClick);
       periodTabs.removeEventListener('click', onPeriodClick);
       tableCard.removeEventListener('click', onTableCardClick);
+      tableCard.removeEventListener('change', onTableCardChange);
     },
   };
 }

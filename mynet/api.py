@@ -21,7 +21,13 @@ import urllib.parse
 from mynet.apply_engine import ApplyEngine, ApplyResult
 from mynet.auth import AuthManager
 from mynet.awg_config import parse_awg_config, uses_awg2_features
+from mynet.cascade import (
+    EntityEffectiveState,
+    get_active_admin_client_id,
+    resolve_effective_states,
+)
 from mynet.constants import (
+    CASCADE_REASON_MANUAL,
     CLIENT_OTHER_ID,
     DEFAULT_DNS_LISTEN_PORT,
     DEFAULT_IPSET_MODE,
@@ -294,6 +300,16 @@ class MyNetAPIService:
         # Clients endpoints
         self._register_route("GET", "/api/clients", self._handle_clients_list)
         self._register_route("POST", "/api/clients/sync", self._handle_clients_sync)
+        self._register_route(
+            "PATCH",
+            "/api/clients/{id}/toggle",
+            self._handle_clients_toggle,
+        )
+        self._register_route(
+            "PATCH",
+            "/api/clients/{id}/admin",
+            self._handle_clients_admin,
+        )
 
         # Interfaces (upstream tunnels) CRUD endpoints
         self._register_route("GET", "/api/interfaces", self._handle_interfaces_list)
@@ -310,6 +326,7 @@ class MyNetAPIService:
         self._register_route("GET", "/api/tables", self._handle_tables_list)
         self._register_route("POST", "/api/tables", self._handle_tables_create)
         self._register_route("PUT", "/api/tables/{id}", self._handle_tables_update)
+        self._register_route("PATCH", "/api/tables/{id}/toggle", self._handle_tables_toggle)
         self._register_route("DELETE", "/api/tables/{id}", self._handle_tables_delete)
 
         # Domain groups CRUD & manual refresh endpoints
@@ -319,6 +336,11 @@ class MyNetAPIService:
             "PUT",
             "/api/domain-groups/{id}",
             self._handle_domain_groups_update,
+        )
+        self._register_route(
+            "PATCH",
+            "/api/domain-groups/{id}/toggle",
+            self._handle_domain_groups_toggle,
         )
         self._register_route(
             "POST",
@@ -362,6 +384,7 @@ class MyNetAPIService:
         self._register_route("GET", "/api/ipsets", self._handle_ipsets_list)
         self._register_route("POST", "/api/ipsets", self._handle_ipsets_create)
         self._register_route("PUT", "/api/ipsets/{id}", self._handle_ipsets_update)
+        self._register_route("PATCH", "/api/ipsets/{id}/toggle", self._handle_ipsets_toggle)
         self._register_route("POST", "/api/ipsets/{id}/refresh", self._handle_ipsets_refresh)
         self._register_route("POST", "/api/ipsets/{id}/flush", self._handle_ipsets_flush)
         self._register_route("DELETE", "/api/ipsets/{id}", self._handle_ipsets_delete)
@@ -752,6 +775,9 @@ class MyNetAPIService:
         online_clients = sum(
             1 for item in store_clients if online_clients_by_id.get(str(item.get("id")), False)
         )
+        disabled_clients = sum(
+            1 for item in store_clients if item.get("enabled") is False
+        )
 
         return APIResponse(
             status=200,
@@ -769,6 +795,7 @@ class MyNetAPIService:
                     "online": online_clients,
                     "present_in_amnezia": present_clients,
                     "removed_in_amnezia": removed_clients,
+                    "disabled": disabled_clients,
                 },
                 "system": system_snapshot,
                 "outages_24h": outages_24h,
@@ -1309,13 +1336,14 @@ class MyNetAPIService:
     @staticmethod
     def _client_topology_signature(
         clients: Sequence[Mapping[str, Any]],
-    ) -> list[tuple[str, str, str, bool]]:
+    ) -> list[tuple[str, str, str, bool, bool]]:
         return [
             (
                 str(c.get("id") or "").strip(),
                 str(c.get("public_key") or "").strip(),
                 str(c.get("ip") or "").strip(),
                 bool(c.get("present_in_amnezia", True)),
+                True if c.get("enabled") is None else bool(c.get("enabled")),
             )
             for c in clients
             if isinstance(c, Mapping)
@@ -1339,6 +1367,7 @@ class MyNetAPIService:
                 max_value=DETAIL_RETENTION_HOURS,
             )
         store_clients = self.store.list_clients()
+        admin_client_id = get_active_admin_client_id(store_clients)
         metrics_by_id: dict[str, dict[str, Any]] = {
             str(item["id"]): item
             for item in self.health_monitor.get_clients_snapshot(days=days, hours=hours_opt)
@@ -1374,7 +1403,13 @@ class MyNetAPIService:
                 }
             )
 
-        return APIResponse(status=200, body={"clients": enriched})
+        return APIResponse(
+            status=200,
+            body={
+                "clients": enriched,
+                "admin_client_id": admin_client_id,
+            },
+        )
 
     def _handle_clients_sync(self, ctx: RequestContext) -> APIResponse:
         apply_warning: str | None = None
@@ -1402,6 +1437,7 @@ class MyNetAPIService:
             "ok": True,
             "amnezia": updated["amnezia"],
             "clients": updated["clients"],
+            "admin_client_id": get_active_admin_client_id(updated["clients"]),
         }
         if apply_warning is not None:
             response_body["apply_warning"] = apply_warning
@@ -1409,6 +1445,43 @@ class MyNetAPIService:
         return APIResponse(
             status=200,
             body=response_body,
+        )
+
+    def _handle_clients_toggle(self, ctx: RequestContext) -> APIResponse:
+        client_id = ctx.path_params["id"]
+        enabled = ctx.body.get("enabled") if "enabled" in ctx.body else None
+
+        with self.apply_engine.lock:
+            record = self.store.toggle_client(client_id, enabled=enabled)
+            apply_result = self._run_apply_locked(routing_only=True)
+            admin_client_id = self.store.get_active_admin_client_id()
+
+        return APIResponse(
+            status=200,
+            body={
+                "client": record,
+                "admin_client_id": admin_client_id,
+                "apply": apply_result.to_dict(),
+            },
+        )
+
+    def _handle_clients_admin(self, ctx: RequestContext) -> APIResponse:
+        client_id = ctx.path_params["id"]
+        if "is_admin" not in ctx.body or not isinstance(ctx.body["is_admin"], bool):
+            raise BadRequestError(
+                "Поле «is_admin» обязательно и должно быть булевым значением (true/false).",
+                code="VALIDATION_ERROR",
+                details={"field": "is_admin"},
+            )
+
+        record = self.store.set_client_admin(client_id, ctx.body["is_admin"])
+        admin_client_id = self.store.get_active_admin_client_id()
+        return APIResponse(
+            status=200,
+            body={
+                "client": record,
+                "admin_client_id": admin_client_id,
+            },
         )
 
     # ------------------------------------------------------------------
@@ -1496,6 +1569,84 @@ class MyNetAPIService:
         return self.docker.find_amnezia_container()
 
     @staticmethod
+    def _attach_cascade_fields(
+        item: Mapping[str, Any],
+        state: EntityEffectiveState | None,
+        *,
+        default_enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Attach ADR-009 computed cascade fields onto a shallow copy of ``item``."""
+        enriched = dict(item)
+        if state is not None:
+            enriched.update(state.to_api_fields())
+            return enriched
+        raw_enabled = item.get("enabled")
+        enabled = default_enabled if raw_enabled is None else bool(raw_enabled)
+        enriched["enabled"] = enabled
+        enriched["effective_enabled"] = enabled
+        enriched["cascade_disabled"] = False
+        enriched["disabled_reasons"] = [] if enabled else [CASCADE_REASON_MANUAL]
+        return enriched
+
+    def _flush_dynamic_ipsets_locked(self, ipset_ids: Sequence[str]) -> list[str]:
+        """Best-effort kernel flush for affected dynamic ipsets (caller holds apply lock)."""
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in ipset_ids:
+            sid = str(raw_id or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                unique_ids.append(sid)
+        if not unique_ids:
+            return []
+
+        try:
+            container_name = self._resolve_amnezia_container_name()
+        except Exception as exc:
+            logger.warning(
+                "Не удалось определить контейнер Amnezia для авто-очистки динамических ipset %s: %s",
+                unique_ids,
+                exc,
+            )
+            return []
+
+        flushed: list[str] = []
+        for sid in unique_ids:
+            try:
+                self.ipset_manager.flush_ipset(
+                    container_name,
+                    sid,
+                    ignore_missing=True,
+                )
+                flushed.append(sid)
+            except Exception as exc:
+                logger.warning(
+                    "Не удалось выполнить авто-очистку динамического ipset %s в контейнере %s: %s",
+                    sid,
+                    container_name,
+                    exc,
+                )
+        return flushed
+
+    def _find_dynamic_ipsets_referencing_domain_group(self, group_id: str) -> list[str]:
+        """Return IDs of all dynamic ipsets referencing ``group_id``."""
+        result: list[str] = []
+        for item in self.store.list_ipsets():
+            mode = str(item.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+            if mode != "dynamic":
+                continue
+            dg_ids = item.get("domain_group_ids") or ()
+            if (
+                isinstance(dg_ids, Sequence)
+                and not isinstance(dg_ids, (str, bytes, bytearray))
+                and group_id in dg_ids
+            ):
+                sid = str(item.get("id") or "").strip()
+                if sid:
+                    result.append(sid)
+        return result
+
+    @staticmethod
     def _resolve_interface_status(
         iface: Mapping[str, Any],
         metric: Mapping[str, Any] | None,
@@ -1577,7 +1728,9 @@ class MyNetAPIService:
     # ------------------------------------------------------------------
 
     def _handle_interfaces_list(self, ctx: RequestContext) -> APIResponse:
-        interfaces = self.store.list_interfaces()
+        snapshot = self.store.get_snapshot()
+        interfaces = snapshot.get("interfaces") or []
+        cascade = resolve_effective_states(snapshot)
         metrics_by_id: dict[str, dict[str, Any]] = {
             str(item["id"]): item
             for item in self.health_monitor.get_tunnels_snapshot()
@@ -1642,7 +1795,13 @@ class MyNetAPIService:
                     "warnings": self.store.get_interface_warnings(iface_id),
                 }
             )
-            enriched.append(sanitized)
+            enriched.append(
+                self._attach_cascade_fields(
+                    sanitized,
+                    cascade.interfaces.get(iface_id),
+                    default_enabled=False,
+                )
+            )
 
         return APIResponse(status=200, body={"interfaces": enriched})
 
@@ -1688,11 +1847,16 @@ class MyNetAPIService:
             if record.get("enabled"):
                 self.health_monitor.notify_tunnels_started([record["id"]])
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=201,
             body={
-                "interface": sanitize_interface_for_api(record),
+                "interface": self._attach_cascade_fields(
+                    sanitize_interface_for_api(record),
+                    cascade.interfaces.get(str(record["id"])),
+                    default_enabled=False,
+                ),
                 "warnings": warnings,
                 "apply": apply_result.to_dict(),
             },
@@ -1760,11 +1924,16 @@ class MyNetAPIService:
             if bool(record.get("enabled")) and (config_changed or became_enabled):
                 self.health_monitor.notify_tunnels_started([interface_id])
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=200,
             body={
-                "interface": sanitize_interface_for_api(record),
+                "interface": self._attach_cascade_fields(
+                    sanitize_interface_for_api(record),
+                    cascade.interfaces.get(interface_id),
+                    default_enabled=False,
+                ),
                 "warnings": warnings,
                 "apply": apply_result.to_dict(),
             },
@@ -1779,11 +1948,16 @@ class MyNetAPIService:
             if record.get("enabled"):
                 self.health_monitor.notify_tunnels_started([interface_id])
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=200,
             body={
-                "interface": sanitize_interface_for_api(record),
+                "interface": self._attach_cascade_fields(
+                    sanitize_interface_for_api(record),
+                    cascade.interfaces.get(interface_id),
+                    default_enabled=False,
+                ),
                 "apply": apply_result.to_dict(),
             },
         )
@@ -1809,9 +1983,11 @@ class MyNetAPIService:
     # ------------------------------------------------------------------
 
     def _handle_tables_list(self, ctx: RequestContext) -> APIResponse:
-        tables = self.store.list_tables()
+        snapshot = self.store.get_snapshot()
+        cascade = resolve_effective_states(snapshot)
+        tables = snapshot.get("tables") or []
         interfaces_by_id: dict[str, dict[str, Any]] = {
-            str(item["id"]): item for item in self.store.list_interfaces()
+            str(item["id"]): item for item in (snapshot.get("interfaces") or [])
         }
         metrics_by_id: dict[str, dict[str, Any]] = {
             str(item["id"]): item
@@ -1821,6 +1997,8 @@ class MyNetAPIService:
 
         enriched_tables: list[dict[str, Any]] = []
         for table in tables:
+            table_id = str(table["id"])
+            tbl_state = cascade.tables.get(table_id)
             table_ifaces: list[dict[str, Any]] = []
             online_count = 0
             for iid in table.get("interface_ids", ()):
@@ -1851,13 +2029,22 @@ class MyNetAPIService:
                     }
                 )
 
+            effective_enabled = (
+                tbl_state.effective_enabled
+                if tbl_state is not None
+                else bool(table.get("enabled", True))
+            )
             enriched_tables.append(
-                {
-                    **table,
-                    "interfaces": table_ifaces,
-                    "online_count": online_count,
-                    "kill_switch_active": online_count == 0,
-                }
+                self._attach_cascade_fields(
+                    {
+                        **table,
+                        "interfaces": table_ifaces,
+                        "online_count": online_count,
+                        "kill_switch_active": bool(effective_enabled and online_count == 0),
+                    },
+                    tbl_state,
+                    default_enabled=True,
+                )
             )
 
         return APIResponse(status=200, body={"tables": enriched_tables})
@@ -1865,18 +2052,25 @@ class MyNetAPIService:
     def _handle_tables_create(self, ctx: RequestContext) -> APIResponse:
         name = ctx.body.get("name")
         interface_ids = ctx.body.get("interface_ids")
+        raw_enabled = ctx.body.get("enabled", True)
+        enabled = True if raw_enabled is None else raw_enabled
 
         with self.apply_engine.lock:
             record = self.store.create_table(
                 name=name,  # type: ignore[arg-type]
                 interface_ids=interface_ids,  # type: ignore[arg-type]
+                enabled=enabled,  # type: ignore[arg-type]
             )
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=201,
             body={
-                "table": record,
+                "table": self._attach_cascade_fields(
+                    record,
+                    cascade.tables.get(str(record["id"])),
+                ),
                 "apply": apply_result.to_dict(),
             },
         )
@@ -1892,17 +2086,43 @@ class MyNetAPIService:
                 if "interface_ids" in ctx.body
                 else current["interface_ids"]
             )
+            enabled = ctx.body["enabled"] if "enabled" in ctx.body else None
             record = self.store.update_table(
                 table_id,
                 name=name,
                 interface_ids=interface_ids,
+                enabled=enabled,
             )
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=200,
             body={
-                "table": record,
+                "table": self._attach_cascade_fields(
+                    record,
+                    cascade.tables.get(table_id),
+                ),
+                "apply": apply_result.to_dict(),
+            },
+        )
+
+    def _handle_tables_toggle(self, ctx: RequestContext) -> APIResponse:
+        table_id = ctx.path_params["id"]
+        enabled = ctx.body.get("enabled") if "enabled" in ctx.body else None
+
+        with self.apply_engine.lock:
+            record = self.store.toggle_table(table_id, enabled=enabled)
+            apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
+
+        return APIResponse(
+            status=200,
+            body={
+                "table": self._attach_cascade_fields(
+                    record,
+                    cascade.tables.get(table_id),
+                ),
                 "apply": apply_result.to_dict(),
             },
         )
@@ -1966,6 +2186,7 @@ class MyNetAPIService:
                 listen_ips=("127.0.0.1",),
                 ipsets=snapshot.get("ipsets") or (),
                 domains_by_group=domains_map,
+                domain_groups=snapshot.get("domain_groups") or (),
             )
             raw_port = dns_cfg.get("listen_port", DEFAULT_DNS_LISTEN_PORT)
             listen_port = (
@@ -1984,9 +2205,17 @@ class MyNetAPIService:
             )
 
     def _handle_domain_groups_list(self, ctx: RequestContext) -> APIResponse:
-        groups = self.store.list_domain_groups()
-        enriched = self.domain_group_manager.enrich_groups_with_status(groups)
-        dns_cfg = self.store.get_dns()
+        snapshot = self.store.get_snapshot()
+        groups = snapshot.get("domain_groups") or []
+        cascade = resolve_effective_states(snapshot)
+        enriched = [
+            self._attach_cascade_fields(
+                item,
+                cascade.domain_groups.get(str(item.get("id") or "")),
+            )
+            for item in self.domain_group_manager.enrich_groups_with_status(groups)
+        ]
+        dns_cfg = snapshot.get("dns") or self.store.get_dns()
         return APIResponse(
             status=200,
             body={
@@ -1998,14 +2227,22 @@ class MyNetAPIService:
     def _handle_domain_groups_create(self, ctx: RequestContext) -> APIResponse:
         with self.apply_engine.lock:
             record = self.store.create_domain_group(ctx.body)
-            status = self.domain_group_manager.sync_group(record, fetch_urls=True)
-            self._reapply_dns_if_enabled()
+            group_id = str(record["id"])
+            if bool(record.get("enabled", True)):
+                status = self.domain_group_manager.sync_group(record, fetch_urls=True)
+                self._reapply_dns_if_enabled()
+            else:
+                status = self.domain_group_manager.get_status(group_id)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=201,
             body={
-                "domain_group": {**record, **status_dict},
+                "domain_group": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.domain_groups.get(group_id),
+                ),
                 "status": status_dict,
             },
         )
@@ -2032,16 +2269,74 @@ class MyNetAPIService:
                     else current["manual_domains"]
                 ),
             }
+            if "enabled" in ctx.body:
+                payload["enabled"] = ctx.body["enabled"]
+
+            was_enabled = bool(current.get("enabled", True))
             record = self.store.update_domain_group(group_id, payload)
-            status = self.domain_group_manager.sync_group(record, fetch_urls=True)
-            self._reapply_dns_if_enabled()
+            is_enabled = bool(record.get("enabled", True))
+
+            flushed_ids: list[str] = []
+            apply_result: ApplyResult | None = None
+            if was_enabled and not is_enabled:
+                affected = self._find_dynamic_ipsets_referencing_domain_group(group_id)
+                flushed_ids = self._flush_dynamic_ipsets_locked(affected)
+                apply_result = self._run_apply_locked(routing_only=False)
+                status = self.domain_group_manager.get_status(group_id)
+            elif not was_enabled and is_enabled:
+                status = self.domain_group_manager.sync_group(record, fetch_urls=True)
+                apply_result = self._run_apply_locked(routing_only=False)
+            elif is_enabled:
+                status = self.domain_group_manager.sync_group(record, fetch_urls=True)
+                self._reapply_dns_if_enabled()
+            else:
+                status = self.domain_group_manager.get_status(group_id)
+
+            cascade = resolve_effective_states(self.store.get_snapshot())
+
+        status_dict = status.to_dict()
+        response_body: dict[str, Any] = {
+            "domain_group": self._attach_cascade_fields(
+                {**record, **status_dict},
+                cascade.domain_groups.get(group_id),
+            ),
+            "status": status_dict,
+        }
+        if is_enabled != was_enabled:
+            response_body["flushed_ipset_ids"] = flushed_ids
+        if apply_result is not None:
+            response_body["apply"] = apply_result.to_dict()
+
+        return APIResponse(status=200, body=response_body)
+
+    def _handle_domain_groups_toggle(self, ctx: RequestContext) -> APIResponse:
+        group_id = ctx.path_params["id"]
+        enabled = ctx.body.get("enabled") if "enabled" in ctx.body else None
+
+        with self.apply_engine.lock:
+            current = self.store.get_domain_group(group_id)
+            was_enabled = bool(current.get("enabled", True))
+            record = self.store.toggle_domain_group(group_id, enabled=enabled)
+            is_enabled = bool(record.get("enabled", True))
+            flushed_ids: list[str] = []
+            if was_enabled and not is_enabled:
+                affected = self._find_dynamic_ipsets_referencing_domain_group(group_id)
+                flushed_ids = self._flush_dynamic_ipsets_locked(affected)
+            apply_result = self._run_apply_locked(routing_only=False)
+            status = self.domain_group_manager.get_status(group_id)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=200,
             body={
-                "domain_group": {**record, **status_dict},
+                "domain_group": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.domain_groups.get(group_id),
+                ),
                 "status": status_dict,
+                "flushed_ipset_ids": flushed_ids,
+                "apply": apply_result.to_dict(),
             },
         )
 
@@ -2052,12 +2347,16 @@ class MyNetAPIService:
             record = self.store.get_domain_group(group_id)
             status = self.domain_group_manager.sync_group(record, fetch_urls=True)
             self._reapply_dns_if_enabled()
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=200,
             body={
-                "domain_group": {**record, **status_dict},
+                "domain_group": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.domain_groups.get(group_id),
+                ),
                 "status": status_dict,
             },
         )
@@ -2489,7 +2788,9 @@ class MyNetAPIService:
     # ------------------------------------------------------------------
 
     def _handle_ipsets_list(self, ctx: RequestContext) -> APIResponse:
-        ipsets = self.store.list_ipsets()
+        snapshot = self.store.get_snapshot()
+        ipsets = snapshot.get("ipsets") or []
+        cascade = resolve_effective_states(snapshot)
         live_counts: dict[str, int] | None = None
         has_dynamic = any(
             str(item.get("mode") or DEFAULT_IPSET_MODE).strip().lower() == "dynamic"
@@ -2506,11 +2807,18 @@ class MyNetAPIService:
             ipsets,
             live_counts=live_counts,
         )
+        result: list[dict[str, Any]] = []
         for item in enriched:
+            ipset_id = str(item.get("id") or "")
             if "maxelem" not in item:
-                ipset_id = str(item.get("id") or "")
                 item["maxelem"] = self.ipset_manager.get_status(ipset_id).maxelem
-        return APIResponse(status=200, body={"ipsets": enriched})
+            result.append(
+                self._attach_cascade_fields(
+                    item,
+                    cascade.ipsets.get(ipset_id),
+                )
+            )
+        return APIResponse(status=200, body={"ipsets": result})
 
     def _handle_ipsets_create(self, ctx: RequestContext) -> APIResponse:
         name = ctx.body.get("name")
@@ -2524,6 +2832,8 @@ class MyNetAPIService:
         domain_group_ids = [] if raw_dg is None else raw_dg
         dynamic_ttl = ctx.body.get("dynamic_ttl")
         ipset_id = ctx.body.get("id")
+        raw_enabled = ctx.body.get("enabled", True)
+        enabled = True if raw_enabled is None else raw_enabled
 
         with self.apply_engine.lock:
             record = self.store.create_ipset(
@@ -2534,15 +2844,36 @@ class MyNetAPIService:
                 mode=mode,  # type: ignore[arg-type]
                 domain_group_ids=domain_group_ids,
                 dynamic_ttl=dynamic_ttl,
+                enabled=enabled,  # type: ignore[arg-type]
             )
-            if record.get("mode") == "dynamic":
-                apply_result = self._run_apply_locked(routing_only=False)
-                status = self.ipset_manager.get_status(str(record["id"]))
+            created_id = str(record["id"])
+            if record.get("enabled", True) is False:
+                status = self.ipset_manager.get_status(created_id)
+                cascade = resolve_effective_states(self.store.get_snapshot())
                 status_dict = status.to_dict()
                 return APIResponse(
                     status=201,
                     body={
-                        "ipset": {**record, **status_dict},
+                        "ipset": self._attach_cascade_fields(
+                            {**record, **status_dict},
+                            cascade.ipsets.get(created_id),
+                        ),
+                        "status": status_dict,
+                    },
+                )
+
+            if record.get("mode") == "dynamic":
+                apply_result = self._run_apply_locked(routing_only=False)
+                status = self.ipset_manager.get_status(created_id)
+                cascade = resolve_effective_states(self.store.get_snapshot())
+                status_dict = status.to_dict()
+                return APIResponse(
+                    status=201,
+                    body={
+                        "ipset": self._attach_cascade_fields(
+                            {**record, **status_dict},
+                            cascade.ipsets.get(created_id),
+                        ),
                         "status": status_dict,
                         "apply": apply_result.to_dict(),
                     },
@@ -2554,12 +2885,16 @@ class MyNetAPIService:
                 record,
                 fetch_urls=True,
             )
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=201,
             body={
-                "ipset": {**record, **status_dict},
+                "ipset": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.ipsets.get(created_id),
+                ),
                 "status": status_dict,
             },
         )
@@ -2569,6 +2904,7 @@ class MyNetAPIService:
 
         with self.apply_engine.lock:
             current = self.store.get_ipset(ipset_id)
+            was_enabled = bool(current.get("enabled", True))
             name = ctx.body["name"] if "name" in ctx.body else current["name"]
             mode = (
                 ctx.body["mode"]
@@ -2600,6 +2936,7 @@ class MyNetAPIService:
                 if "dynamic_ttl" in ctx.body
                 else current.get("dynamic_ttl")
             )
+            enabled = ctx.body["enabled"] if "enabled" in ctx.body else None
 
             record = self.store.update_ipset(
                 ipset_id,
@@ -2609,33 +2946,81 @@ class MyNetAPIService:
                 mode=mode,
                 domain_group_ids=domain_group_ids,
                 dynamic_ttl=dynamic_ttl,
+                enabled=enabled,
             )
-            if record.get("mode") == "dynamic" or current.get("mode") == "dynamic":
+            is_enabled = bool(record.get("enabled", True))
+            record_mode = str(record.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+            current_mode = str(current.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+
+            if was_enabled and not is_enabled and record_mode == "dynamic":
+                self._flush_dynamic_ipsets_locked([ipset_id])
+
+            if is_enabled != was_enabled or record_mode == "dynamic" or current_mode == "dynamic":
                 apply_result = self._run_apply_locked(routing_only=False)
                 status = self.ipset_manager.get_status(ipset_id)
+                cascade = resolve_effective_states(self.store.get_snapshot())
                 status_dict = status.to_dict()
                 return APIResponse(
                     status=200,
                     body={
-                        "ipset": {**record, **status_dict},
+                        "ipset": self._attach_cascade_fields(
+                            {**record, **status_dict},
+                            cascade.ipsets.get(ipset_id),
+                        ),
                         "status": status_dict,
                         "apply": apply_result.to_dict(),
                     },
                 )
 
-            container_name = self._resolve_amnezia_container_name()
-            status = self.ipset_manager.sync_ipset(
-                container_name,
-                record,
-                fetch_urls=True,
-            )
+            if is_enabled:
+                container_name = self._resolve_amnezia_container_name()
+                status = self.ipset_manager.sync_ipset(
+                    container_name,
+                    record,
+                    fetch_urls=True,
+                )
+            else:
+                status = self.ipset_manager.get_status(ipset_id)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=200,
             body={
-                "ipset": {**record, **status_dict},
+                "ipset": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.ipsets.get(ipset_id),
+                ),
                 "status": status_dict,
+            },
+        )
+
+    def _handle_ipsets_toggle(self, ctx: RequestContext) -> APIResponse:
+        ipset_id = ctx.path_params["id"]
+        enabled = ctx.body.get("enabled") if "enabled" in ctx.body else None
+
+        with self.apply_engine.lock:
+            current = self.store.get_ipset(ipset_id)
+            was_enabled = bool(current.get("enabled", True))
+            record = self.store.toggle_ipset(ipset_id, enabled=enabled)
+            is_enabled = bool(record.get("enabled", True))
+            mode = str(record.get("mode") or DEFAULT_IPSET_MODE).strip().lower()
+            if was_enabled and not is_enabled and mode == "dynamic":
+                self._flush_dynamic_ipsets_locked([ipset_id])
+            apply_result = self._run_apply_locked(routing_only=False)
+            status = self.ipset_manager.get_status(ipset_id)
+            cascade = resolve_effective_states(self.store.get_snapshot())
+
+        status_dict = status.to_dict()
+        return APIResponse(
+            status=200,
+            body={
+                "ipset": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.ipsets.get(ipset_id),
+                ),
+                "status": status_dict,
+                "apply": apply_result.to_dict(),
             },
         )
 
@@ -2656,12 +3041,16 @@ class MyNetAPIService:
                 record,
                 fetch_urls=True,
             )
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=200,
             body={
-                "ipset": {**record, **status_dict},
+                "ipset": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.ipsets.get(ipset_id),
+                ),
                 "status": status_dict,
             },
         )
@@ -2680,12 +3069,16 @@ class MyNetAPIService:
                 )
             container_name = self._resolve_amnezia_container_name()
             status = self.ipset_manager.flush_ipset(container_name, ipset_id)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         status_dict = status.to_dict()
         return APIResponse(
             status=200,
             body={
-                "ipset": {**record, **status_dict},
+                "ipset": self._attach_cascade_fields(
+                    {**record, **status_dict},
+                    cascade.ipsets.get(ipset_id),
+                ),
                 "status": status_dict,
             },
         )
@@ -2712,12 +3105,19 @@ class MyNetAPIService:
     # ------------------------------------------------------------------
 
     def _handle_routes_list(self, ctx: RequestContext) -> APIResponse:
-        routes = self.store.list_routes()
+        with self.store.lock:
+            snapshot = self.store.get_snapshot()
+            routes = self.store.list_routes()
+        cascade = resolve_effective_states(snapshot)
         enriched = [
-            {
-                **route,
-                "warnings": self.store.get_route_warnings(str(route["id"])),
-            }
+            self._attach_cascade_fields(
+                {
+                    **route,
+                    "warnings": self.store.get_route_warnings(str(route["id"])),
+                },
+                cascade.routes.get(str(route["id"])),
+                default_enabled=False,
+            )
             for route in routes
         ]
         return APIResponse(status=200, body={"routes": enriched})
@@ -2745,11 +3145,16 @@ class MyNetAPIService:
                 enabled=enabled,
             )
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=201,
             body={
-                "route": {**record, "warnings": warnings},
+                "route": self._attach_cascade_fields(
+                    {**record, "warnings": warnings},
+                    cascade.routes.get(str(record["id"])),
+                    default_enabled=False,
+                ),
                 "warnings": warnings,
                 "apply": apply_result.to_dict(),
             },
@@ -2794,11 +3199,16 @@ class MyNetAPIService:
                 enabled=enabled,
             )
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=200,
             body={
-                "route": {**record, "warnings": warnings},
+                "route": self._attach_cascade_fields(
+                    {**record, "warnings": warnings},
+                    cascade.routes.get(route_id),
+                    default_enabled=False,
+                ),
                 "warnings": warnings,
                 "apply": apply_result.to_dict(),
             },
@@ -2812,11 +3222,16 @@ class MyNetAPIService:
             record = self.store.toggle_route(route_id, enabled=enabled)
             warnings = self.store.get_route_warnings(route_id)
             apply_result = self._run_apply_locked(routing_only=False)
+            cascade = resolve_effective_states(self.store.get_snapshot())
 
         return APIResponse(
             status=200,
             body={
-                "route": {**record, "warnings": warnings},
+                "route": self._attach_cascade_fields(
+                    {**record, "warnings": warnings},
+                    cascade.routes.get(route_id),
+                    default_enabled=False,
+                ),
                 "apply": apply_result.to_dict(),
             },
         )

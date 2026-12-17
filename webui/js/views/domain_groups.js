@@ -26,6 +26,7 @@ const FILTERS = [
   { id: 'with_url', label: 'С URL' },
   { id: 'manual_only', label: 'Только ручные' },
   { id: 'error', label: 'С ошибкой' },
+  { id: 'disabled', label: 'Отключены' },
 ];
 
 /**
@@ -154,6 +155,8 @@ function matchesFilter(item, filterId) {
       return urlsCount === 0;
     case 'error':
       return hasError;
+    case 'disabled':
+      return item.enabled === false;
     default:
       return true;
   }
@@ -232,6 +235,18 @@ function renderStatusCell(item) {
     ? `<div class="cell-sub" title="${escapeHtml(updatedAbs)}">Обновлено: ${escapeHtml(updatedRel)}</div>`
     : '<div class="cell-sub">Ещё не обновлялось</div>';
 
+  if (item.enabled === false) {
+    return `
+      <div>
+        <span class="badge badge-disabled" title="Доменная группа отключена вручную (исключена из dnsmasq, кэш сохранён)">
+          <span class="status-dot"></span>Отключена
+        </span>
+        <div class="cell-sub">Не в dnsmasq (кэш сохранён)</div>
+        ${timeHtml}
+      </div>
+    `;
+  }
+
   if (errText) {
     return `
       <div>
@@ -272,6 +287,7 @@ export function mountDomainGroups(container, ctx = {}) {
   let unmounted = false;
   let loadSeq = 0;
   const refreshingIds = new Set();
+  const togglingIds = new Set();
   let unbindDblClick = () => {};
 
   container.innerHTML = `
@@ -453,8 +469,17 @@ export function mountDomainGroups(container, ctx = {}) {
         const urls = Array.isArray(item.urls) ? item.urls : [];
         const hasUrls = urls.length > 0;
         const domainCount = Number(item.domain_count ?? 0);
+        const isEnabled = item.enabled !== false;
         const isRefreshing = refreshingIds.has(id);
-        const rowClass = item.last_error ? 'row-warning' : '';
+        const isToggling = togglingIds.has(id);
+        const rowClasses = [];
+        if (!isEnabled) {
+          rowClasses.push('row-disabled');
+        }
+        if (item.last_error) {
+          rowClasses.push('row-warning');
+        }
+        const rowClass = rowClasses.join(' ');
 
         const refreshBtnHtml = hasUrls
           ? `
@@ -483,6 +508,19 @@ export function mountDomainGroups(container, ctx = {}) {
               <span class="mono">${escapeHtml(domainCount.toLocaleString('ru-RU'))}</span>
             </td>
             <td>${renderStatusCell(item)}</td>
+            <td class="text-center">
+              <label class="toggle-switch" title="${isEnabled ? 'Выключить доменную группу' : 'Включить доменную группу'}">
+                <input
+                  type="checkbox"
+                  data-action="toggle-domain-group"
+                  data-id="${escapeHtml(id)}"
+                  ${isEnabled ? 'checked' : ''}
+                  ${isToggling ? 'disabled' : ''}
+                  aria-label="Переключить доменную группу ${escapeHtml(item.name || id)}"
+                >
+                <span class="toggle-slider"></span>
+              </label>
+            </td>
             <td class="text-right">
               <div class="row-actions">
                 ${refreshBtnHtml}
@@ -522,6 +560,7 @@ export function mountDomainGroups(container, ctx = {}) {
               <th>Источники</th>
               <th>Всего доменов</th>
               <th>Статус загрузки</th>
+              <th class="text-center">Вкл</th>
               <th class="text-right">Действия</th>
             </tr>
           </thead>
@@ -629,6 +668,56 @@ export function mountDomainGroups(container, ctx = {}) {
     }
   }
 
+  async function handleToggleDomainGroup(id, checked, inputEl) {
+    if (!id || togglingIds.has(id)) {
+      return;
+    }
+    togglingIds.add(id);
+    if (inputEl) {
+      inputEl.disabled = true;
+    }
+
+    try {
+      const res = await api.toggleDomainGroup(id, checked);
+      if (unmounted) {
+        return;
+      }
+      const flushedIds = Array.isArray(res?.flushed_ipset_ids) ? res.flushed_ipset_ids : [];
+      if (checked) {
+        showToast('Доменная группа включена и применена', 'success');
+      } else if (flushedIds.length > 0) {
+        showToast(
+          `Доменная группа отключена; затронутые динамические IP-списки (${flushedIds.length}) очищены, правила переприменены`,
+          'success',
+          5500
+        );
+      } else {
+        showToast('Доменная группа отключена и правила переприменены', 'success');
+      }
+      togglingIds.delete(id);
+      await loadData({ silent: true });
+      if (typeof ctx?.refreshGlobalStatus === 'function') {
+        ctx.refreshGlobalStatus();
+      }
+    } catch (err) {
+      togglingIds.delete(id);
+      if (inputEl) {
+        inputEl.checked = !checked;
+      }
+      if (!unmounted) {
+        if (inputEl) {
+          inputEl.disabled = false;
+        }
+        showToast(formatApiError(err), 'error', 6500);
+      }
+    } finally {
+      togglingIds.delete(id);
+      if (inputEl && !unmounted) {
+        inputEl.disabled = false;
+      }
+    }
+  }
+
   async function handleDeleteDomainGroup(item) {
     const confirmed = await confirmModal({
       title: 'Удалить доменную группу?',
@@ -667,6 +756,7 @@ export function mountDomainGroups(container, ctx = {}) {
    */
   function openDomainGroupModal(item = null) {
     const isEdit = Boolean(item);
+    const initialEnabled = isEdit ? item.enabled !== false : true;
     const urlsText = isEdit && Array.isArray(item.urls) ? item.urls.join('\n') : '';
     const manualText =
       isEdit && Array.isArray(item.manual_domains) ? item.manual_domains.join('\n') : '';
@@ -769,7 +859,27 @@ export function mountDomainGroups(container, ctx = {}) {
           </p>
         </div>
 
-        <p class="form-error hidden" data-form-error role="alert"></p>
+        <div class="form-section">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <div class="form-label" style="margin: 0;">Доменная группа активна</div>
+              <p class="form-hint">
+                При отключении группа исключается из dnsmasq, а затронутые динамические IP-списки очищаются; локальный кэш доменов сохраняется.
+              </p>
+            </div>
+            <label class="toggle-switch">
+              <input
+                type="checkbox"
+                id="dg-enabled"
+                name="enabled"
+                ${initialEnabled ? 'checked' : ''}
+              >
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <p class="form-error hidden mt-3" data-form-error role="alert"></p>
       </form>
     `;
 
@@ -795,6 +905,9 @@ export function mountDomainGroups(container, ctx = {}) {
         const urlsInput = /** @type {HTMLTextAreaElement | null} */ (el.querySelector('#dg-urls'));
         const manualInput = /** @type {HTMLTextAreaElement | null} */ (
           el.querySelector('#dg-manual')
+        );
+        const enabledCb = /** @type {HTMLInputElement | null} */ (
+          el.querySelector('#dg-enabled')
         );
         const errorEl = el.querySelector('[data-form-error]');
         const submitBtn = /** @type {HTMLButtonElement | null} */ (
@@ -831,6 +944,7 @@ export function mountDomainGroups(container, ctx = {}) {
           const rawId = !isEdit && idInput ? idInput.value.trim() : '';
           const urls = parseUrlLines(urlsInput?.value || '');
           const manualDomains = parseManualDomains(manualInput?.value || '');
+          const enabled = enabledCb ? enabledCb.checked : true;
 
           if (!name) {
             setFormError('Укажите название доменной группы.');
@@ -873,6 +987,7 @@ export function mountDomainGroups(container, ctx = {}) {
                 name,
                 urls,
                 manual_domains: manualDomains,
+                enabled,
               });
             } else {
               res = await api.createDomainGroup({
@@ -880,6 +995,7 @@ export function mountDomainGroups(container, ctx = {}) {
                 ...(rawId ? { id: rawId } : {}),
                 urls,
                 manual_domains: manualDomains,
+                enabled,
               });
             }
 
@@ -980,8 +1096,21 @@ export function mountDomainGroups(container, ctx = {}) {
     }
   };
 
+  const onContainerChange = (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement)) {
+      return;
+    }
+    if (target.getAttribute('data-action') !== 'toggle-domain-group') {
+      return;
+    }
+    const id = target.getAttribute('data-id') || '';
+    handleToggleDomainGroup(id, target.checked, target);
+  };
+
   searchInput?.addEventListener('input', onSearchInput);
   container.addEventListener('click', onContainerClick);
+  container.addEventListener('change', onContainerChange);
 
   loadData({ silent: false });
 
@@ -992,6 +1121,7 @@ export function mountDomainGroups(container, ctx = {}) {
       unbindDblClick();
       searchInput?.removeEventListener('input', onSearchInput);
       container.removeEventListener('click', onContainerClick);
+      container.removeEventListener('change', onContainerChange);
     },
   };
 }

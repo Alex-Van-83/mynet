@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from mynet.apply_engine import ApplyEngine
+from mynet.cascade import EntityEffectiveState, resolve_effective_states
 from mynet.constants import (
     CLIENT_OTHER_ID,
     DEFAULT_AMNEZIA_INTERFACE,
@@ -1297,22 +1298,26 @@ class HealthMonitor:
         routes_seq: Sequence[Mapping[str, Any]] = (
             raw_routes if isinstance(raw_routes, Sequence) else ()
         )
+        cascade = resolve_effective_states(settings)
 
-        # Build ordered list of active directions: enabled routes (sorted by priority, id) + direct + local
-        enabled_routes = [
+        # Build ordered list of active directions: effective routes (sorted by priority, id) + direct + local
+        effective_routes = [
             r
             for r in routes_seq
             if isinstance(r, Mapping)
-            and bool(r.get("enabled", False))
-            and str(r.get("id") or "").strip()
+            and (rid := str(r.get("id") or "").strip())
+            and (
+                (route_state := cascade.routes.get(rid)) is not None
+                and route_state.effective_enabled
+            )
         ]
-        enabled_routes.sort(
+        effective_routes.sort(
             key=lambda r: (float(r.get("priority", 0.0)), str(r.get("id") or ""))
         )
 
         directions_meta: list[dict[str, Any]] = []
         active_direction_ids: set[str] = set()
-        for route in enabled_routes:
+        for route in effective_routes:
             route_id = str(route["id"]).strip()
             if route_id in ("direct", "local") or route_id in active_direction_ids:
                 continue
@@ -1751,13 +1756,14 @@ class HealthMonitor:
     @staticmethod
     def _client_topology_signature(
         clients: Sequence[Mapping[str, Any]],
-    ) -> list[tuple[str, str, str, bool]]:
+    ) -> list[tuple[str, str, str, bool, bool]]:
         return [
             (
                 str(c.get("id") or "").strip(),
                 str(c.get("public_key") or "").strip(),
                 str(c.get("ip") or "").strip(),
                 bool(c.get("present_in_amnezia", True)),
+                True if c.get("enabled") is None else bool(c.get("enabled")),
             )
             for c in clients
             if isinstance(c, Mapping)
@@ -1766,7 +1772,7 @@ class HealthMonitor:
     @staticmethod
     def _client_full_signature(
         clients: Sequence[Mapping[str, Any]],
-    ) -> list[tuple[str, str, str, str, bool]]:
+    ) -> list[tuple[str, str, str, str, bool, bool, bool]]:
         return [
             (
                 str(c.get("id") or "").strip(),
@@ -1774,6 +1780,8 @@ class HealthMonitor:
                 str(c.get("name") or "").strip(),
                 str(c.get("ip") or "").strip(),
                 bool(c.get("present_in_amnezia", True)),
+                True if c.get("enabled") is None else bool(c.get("enabled")),
+                bool(c.get("is_admin", False)),
             )
             for c in clients
             if isinstance(c, Mapping)
@@ -2224,6 +2232,10 @@ class HealthMonitor:
                         client_name = str(client.get("name") or client_id)
                         client_ip = str(client.get("ip") or "")
                         present_in_amnezia = bool(client.get("present_in_amnezia", True))
+                        client_enabled = (
+                            True if client.get("enabled") is None else bool(client.get("enabled"))
+                        )
+                        client_is_admin = bool(client.get("is_admin", False))
                         peer = peer_by_pubkey.get(pub_key)
 
                         if peer is not None:
@@ -2285,6 +2297,8 @@ class HealthMonitor:
                                 "ip": client_ip,
                                 "public_key": pub_key,
                                 "present_in_amnezia": present_in_amnezia,
+                                "enabled": client_enabled,
+                                "is_admin": client_is_admin,
                                 "online": online,
                                 "handshake_age_sec": handshake_age_sec,
                                 "latest_handshake": latest_handshake,
@@ -2442,6 +2456,7 @@ class HealthMonitor:
     ) -> dict[str, Any]:
         """Return hierarchical Table -> Tunnels (+ Unassigned) snapshot with 3D traffic filtering."""
         settings = self._store.get_snapshot()
+        cascade = resolve_effective_states(settings)
         now_ts = int(self._time_fn())
         clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
         effective_hours: int | None = (
@@ -2601,6 +2616,8 @@ class HealthMonitor:
             child_tunnels: list[dict[str, Any]],
             *,
             compute_kill_switch: bool,
+            table_state: EntityEffectiveState | None = None,
+            enabled: bool = True,
         ) -> dict[str, Any]:
             online_count = sum(1 for t in child_tunnels if t["status"] == "ONLINE")
             offline_count = sum(1 for t in child_tunnels if t["status"] == "OFFLINE")
@@ -2632,18 +2649,33 @@ class HealthMonitor:
             sum_rx_bytes = sum(int(t["rx_bytes"]) for t in child_tunnels)
             sum_tx_bytes = sum(int(t["tx_bytes"]) for t in child_tunnels)
             sum_total_bytes = sum(int(t["total_bytes"]) for t in child_tunnels)
+            if table_state is not None:
+                group_enabled = bool(table_state.enabled)
+                group_effective_enabled = bool(table_state.effective_enabled)
+                group_cascade_disabled = bool(table_state.cascade_disabled)
+                group_disabled_reasons = list(table_state.disabled_reasons)
+            else:
+                group_enabled = bool(enabled)
+                group_effective_enabled = True
+                group_cascade_disabled = False
+                group_disabled_reasons = []
+            kill_switch_active = (
+                bool(group_effective_enabled and total_count > 0 and online_count == 0)
+                if compute_kill_switch
+                else False
+            )
             return {
                 "id": group_id,
                 "name": group_name,
+                "enabled": group_enabled,
+                "effective_enabled": group_effective_enabled,
+                "cascade_disabled": group_cascade_disabled,
+                "disabled_reasons": group_disabled_reasons,
                 "online_count": online_count,
                 "offline_count": offline_count,
                 "disabled_count": disabled_count,
                 "total_count": total_count,
-                "kill_switch_active": (
-                    (total_count > 0 and online_count == 0)
-                    if compute_kill_switch
-                    else False
-                ),
+                "kill_switch_active": kill_switch_active,
                 "avg_rtt_ms": avg_rtt_ms,
                 "packet_loss_pct": packet_loss_pct,
                 "outages_24h": outages_sum,
@@ -2712,12 +2744,18 @@ class HealthMonitor:
                     )
                 )
 
+            tbl_state = cascade.tables.get(tbl_id)
+            tbl_fallback_enabled = (
+                True if tbl.get("enabled") is None else bool(tbl.get("enabled"))
+            )
             table_nodes.append(
                 _aggregate_group(
                     tbl_id,
                     tbl_name,
                     child_tunnels,
                     compute_kill_switch=True,
+                    table_state=tbl_state,
+                    enabled=tbl_fallback_enabled,
                 )
             )
 
@@ -2792,8 +2830,9 @@ class HealthMonitor:
         with self._state_lock:
             result = copy.deepcopy(self._clients_snapshot)
 
+        store_clients = self._store.list_clients()
         if not result:
-            for client in self._store.list_clients():
+            for client in store_clients:
                 cid = str(client.get("id") or "").strip()
                 if not cid:
                     continue
@@ -2804,6 +2843,10 @@ class HealthMonitor:
                         "ip": str(client.get("ip") or ""),
                         "public_key": str(client.get("public_key") or ""),
                         "present_in_amnezia": bool(client.get("present_in_amnezia", True)),
+                        "enabled": (
+                            True if client.get("enabled") is None else bool(client.get("enabled"))
+                        ),
+                        "is_admin": bool(client.get("is_admin", False)),
                         "online": False,
                         "handshake_age_sec": None,
                         "latest_handshake": 0,
@@ -2815,6 +2858,23 @@ class HealthMonitor:
                         "updated_at": None,
                     }
                 )
+        else:
+            clients_by_id: dict[str, Mapping[str, Any]] = {
+                str(c.get("id") or "").strip(): c
+                for c in store_clients
+                if isinstance(c, Mapping) and str(c.get("id") or "").strip()
+            }
+            for item in result:
+                cid = str(item.get("id") or "").strip()
+                stored = clients_by_id.get(cid)
+                if stored is not None:
+                    item["enabled"] = (
+                        True if stored.get("enabled") is None else bool(stored.get("enabled"))
+                    )
+                    item["is_admin"] = bool(stored.get("is_admin", False))
+                else:
+                    item.setdefault("enabled", True)
+                    item.setdefault("is_admin", False)
 
         for item in result:
             cid = str(item.get("id") or "")
@@ -2855,9 +2915,10 @@ class HealthMonitor:
             runtime_cr = copy.deepcopy(self._client_routes_snapshot)
 
         settings = self._store.get_snapshot()
+        cascade = resolve_effective_states(settings)
         raw_routes = settings.get("routes") or ()
         all_routes_by_id: dict[str, Mapping[str, Any]] = {}
-        enabled_routes: list[Mapping[str, Any]] = []
+        effective_routes: list[Mapping[str, Any]] = []
         for route in raw_routes:
             if not isinstance(route, Mapping):
                 continue
@@ -2865,9 +2926,10 @@ class HealthMonitor:
             if not rid or rid in ("direct", "local"):
                 continue
             all_routes_by_id[rid] = route
-            if bool(route.get("enabled", False)):
-                enabled_routes.append(route)
-        enabled_routes.sort(
+            route_state = cascade.routes.get(rid)
+            if route_state is not None and route_state.effective_enabled:
+                effective_routes.append(route)
+        effective_routes.sort(
             key=lambda r: (float(r.get("priority", 0.0)), str(r.get("id") or ""))
         )
 
@@ -2958,7 +3020,7 @@ class HealthMonitor:
         if clean_client_id is not None:
             ordered_dirs: list[str] = []
             seen_dirs: set[str] = set()
-            for route in enabled_routes:
+            for route in effective_routes:
                 rid = str(route["id"]).strip()
                 if rid not in seen_dirs and _route_applies_to_client(route, clean_client_id):
                     seen_dirs.add(rid)
@@ -2986,10 +3048,10 @@ class HealthMonitor:
             return []
 
         dir_rank: dict[str, int] = {
-            str(route["id"]).strip(): idx for idx, route in enumerate(enabled_routes)
+            str(route["id"]).strip(): idx for idx, route in enumerate(effective_routes)
         }
-        dir_rank["direct"] = len(enabled_routes)
-        dir_rank["local"] = len(enabled_routes) + 1
+        dir_rank["direct"] = len(effective_routes)
+        dir_rank["local"] = len(effective_routes) + 1
         client_rank: dict[str, int] = {cid: idx for idx, cid in enumerate(client_order)}
         client_rank[CLIENT_OTHER_ID] = len(client_order)
 
@@ -2998,7 +3060,7 @@ class HealthMonitor:
             key=lambda pair: (
                 client_rank.get(pair[0], len(client_order) + 1),
                 pair[0],
-                dir_rank.get(pair[1], len(enabled_routes) + 2),
+                dir_rank.get(pair[1], len(effective_routes) + 2),
                 pair[1],
             ),
         )

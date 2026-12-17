@@ -319,7 +319,7 @@ export function mountTunnels(container, ctx = {}) {
           <div class="cell-sub">${outagesHtml}</div>
         </td>
         <td class="text-center">
-          <label class="toggle-switch" title="${item.enabled ? 'Выключить туннель' : 'Включить туннель'}">
+          <label class="toggle-switch" title="${item.enabled ? 'Выключить туннель (таблицы и маршруты пересчитаются)' : 'Включить туннель'}">
             <input
               type="checkbox"
               data-toggle-id="${escapeHtml(item.id)}"
@@ -491,17 +491,21 @@ export function mountTunnels(container, ctx = {}) {
 
     try {
       await api.toggleInterface(id, enabled);
+      togglingIds.delete(id);
       if (unmounted) {
         return;
       }
+      const displayName = item.name || item.id;
       showToast(
         enabled
-          ? `Туннель «${item.name}» включён и применён`
-          : `Туннель «${item.name}» отключён`,
+          ? `Туннель «${displayName}» включён и применён`
+          : `Туннель «${displayName}» отключён (таблицы и маршруты пересчитаны)`,
         'success'
       );
-      togglingIds.delete(id);
       await loadData({ silent: true });
+      if (!unmounted) {
+        inputEl.disabled = false;
+      }
       notifyGlobalStatus();
     } catch (err) {
       togglingIds.delete(id);
@@ -647,7 +651,11 @@ export function mountTunnels(container, ctx = {}) {
               <span class="toggle-slider"></span>
             </label>
             <span class="text-secondary" data-enabled-label>
-              ${currentEnabled ? 'Включён — интерфейс будет поднят и активен' : 'Отключён — сохранён в конфигурации без поднятия'}
+              ${
+                currentEnabled
+                  ? 'Включён — интерфейс будет поднят и активен в таблицах'
+                  : 'Отключён — интерфейс остановлен, связи в таблицах сохраняются (при 0 включённых туннелях таблица встанет на паузу)'
+              }
             </span>
           </div>
         </div>
@@ -774,8 +782,8 @@ export function mountTunnels(container, ctx = {}) {
         if (enabledInput && enabledLabel) {
           enabledInput.addEventListener('change', () => {
             enabledLabel.textContent = enabledInput.checked
-              ? 'Включён — интерфейс будет поднят и активен'
-              : 'Отключён — сохранён в конфигурации без поднятия';
+              ? 'Включён — интерфейс будет поднят и активен в таблицах'
+              : 'Отключён — интерфейс остановлен, связи в таблицах сохраняются (при 0 включённых туннелях таблица встанет на паузу)';
           });
         }
 

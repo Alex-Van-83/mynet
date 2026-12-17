@@ -229,6 +229,145 @@ class TestRenderDnsmasqConfig(unittest.TestCase):
         self.assertIn("log-queries", lines_no_path)
         self.assertFalse(any(line.startswith("log-facility=") for line in lines_no_path))
 
+    def test_disabled_domain_group_excluded_while_shared_domain_kept(self) -> None:
+        dns_cfg = {
+            "enabled": True,
+            "upstream_servers": ["1.1.1.1"],
+            "listen_port": 5353,
+        }
+        domain_groups = [
+            {"id": "dg1", "enabled": False},
+            {"id": "dg2", "enabled": True},
+        ]
+        ipsets = [
+            {
+                "id": "dyn_mixed",
+                "mode": "dynamic",
+                "enabled": True,
+                "domain_group_ids": ["dg1", "dg2"],
+            }
+        ]
+        domains_by_group = {
+            "dg1": ["only-disabled.example", "shared.example"],
+            "dg2": ["shared.example", "active.example"],
+        }
+
+        config_text, bound_count, dyn_count = render_dnsmasq_config(
+            dns_cfg,
+            ipsets=ipsets,
+            domains_by_group=domains_by_group,
+            domain_groups=domain_groups,
+        )
+
+        self.assertEqual(bound_count, 2)
+        self.assertEqual(dyn_count, 1)
+        lines = config_text.splitlines()
+        self.assertIn("server=1.1.1.1", lines)
+        self.assertIn("ipset=/active.example/shared.example/mynet_dyn_mixed", lines)
+        self.assertNotIn("only-disabled.example", config_text)
+
+    def test_disabled_dynamic_ipset_excluded_from_config_and_counter(self) -> None:
+        dns_cfg = {
+            "enabled": True,
+            "upstream_servers": ["1.1.1.1"],
+            "listen_port": 5353,
+        }
+        domain_groups = [{"id": "dg_on", "enabled": True}]
+        ipsets = [
+            {
+                "id": "set_off",
+                "mode": "dynamic",
+                "enabled": False,
+                "domain_group_ids": ["dg_on"],
+            },
+            {
+                "id": "set_on",
+                "mode": "dynamic",
+                "enabled": True,
+                "domain_group_ids": ["dg_on"],
+            },
+        ]
+        domains_by_group = {"dg_on": ["youtube.com"]}
+
+        # With domain_groups (cascade mode)
+        cfg_cascade, bound_cascade, dyn_cascade = render_dnsmasq_config(
+            dns_cfg,
+            ipsets=ipsets,
+            domains_by_group=domains_by_group,
+            domain_groups=domain_groups,
+        )
+        self.assertEqual(bound_cascade, 1)
+        self.assertEqual(dyn_cascade, 1)
+        self.assertIn("ipset=/youtube.com/mynet_set_on", cfg_cascade.splitlines())
+        self.assertNotIn("mynet_set_off", cfg_cascade)
+
+        # Without domain_groups (backward-compatible mode)
+        cfg_compat, bound_compat, dyn_compat = render_dnsmasq_config(
+            dns_cfg,
+            ipsets=ipsets,
+            domains_by_group=domains_by_group,
+        )
+        self.assertEqual(bound_compat, 1)
+        self.assertEqual(dyn_compat, 1)
+        self.assertIn("ipset=/youtube.com/mynet_set_on", cfg_compat.splitlines())
+        self.assertNotIn("mynet_set_off", cfg_compat)
+
+    def test_cascade_paused_dynamic_ipset_excluded_when_all_groups_disabled(self) -> None:
+        dns_cfg = {
+            "enabled": True,
+            "upstream_servers": ["1.1.1.1"],
+            "listen_port": 5353,
+        }
+        domain_groups = [
+            {"id": "dg_off_1", "enabled": False},
+            {"id": "dg_off_2", "enabled": False},
+            {"id": "dg_on", "enabled": True},
+        ]
+        ipsets = [
+            {
+                "id": "set_paused",
+                "mode": "dynamic",
+                "enabled": True,
+                "domain_group_ids": ["dg_off_1", "dg_off_2"],
+            },
+            {
+                "id": "set_active",
+                "mode": "dynamic",
+                "enabled": True,
+                "domain_group_ids": ["dg_on"],
+            },
+        ]
+        domains_by_group = {
+            "dg_off_1": ["paused1.example"],
+            "dg_off_2": ["paused2.example"],
+            "dg_on": ["active.example"],
+        }
+
+        config_text, bound_count, dyn_count = render_dnsmasq_config(
+            dns_cfg,
+            ipsets=ipsets,
+            domains_by_group=domains_by_group,
+            domain_groups=domain_groups,
+        )
+        self.assertEqual(bound_count, 1)
+        self.assertEqual(dyn_count, 1)
+        self.assertIn("ipset=/active.example/mynet_set_active", config_text.splitlines())
+        self.assertNotIn("mynet_set_paused", config_text)
+        self.assertNotIn("paused1.example", config_text)
+        self.assertNotIn("paused2.example", config_text)
+
+        # When only the cascade-paused ipset exists, no ipset directives are emitted
+        cfg_only_paused, bound_zero, dyn_zero = render_dnsmasq_config(
+            dns_cfg,
+            ipsets=[ipsets[0]],
+            domains_by_group=domains_by_group,
+            domain_groups=domain_groups,
+        )
+        self.assertEqual(bound_zero, 0)
+        self.assertEqual(dyn_zero, 0)
+        self.assertIn("server=1.1.1.1", cfg_only_paused.splitlines())
+        self.assertNotIn("ipset=/", cfg_only_paused)
+
 
 class TestDnsManager(unittest.TestCase):
     """Tests for `DnsManager.apply_dns`, `stop_dns`, and `get_status`."""
@@ -246,6 +385,12 @@ class TestDnsManager(unittest.TestCase):
                 "listen_port": 5353,
                 "block_doh_canaries": True,
             },
+            "domain_groups": [
+                {
+                    "id": "dg_yt",
+                    "enabled": True,
+                }
+            ],
             "ipsets": [
                 {
                     "id": "yt_dyn",
@@ -507,6 +652,93 @@ class TestDnsManager(unittest.TestCase):
                 "last_error": None,
             },
         )
+
+    def test_apply_dns_and_get_status_pass_domain_groups_and_filter_inactive(self) -> None:
+        written_configs: list[str] = []
+
+        def handler(cmd: tuple[str, ...], input_text: str | None) -> CommandResult:
+            if cmd == ("docker", "exec", "amnezia-awg2", "sh", "-c", "command -v dnsmasq >/dev/null 2>&1"):
+                return CommandResult(0, "", "")
+            if cmd[:4] == ("docker", "exec", "-i", "amnezia-awg2") and f"cat > {DNSMASQ_CONF_PATH}" in cmd[-1]:
+                assert input_text is not None
+                written_configs.append(input_text)
+                return CommandResult(0, "", "")
+            if len(cmd) >= 4 and cmd[3] == "dnsmasq":
+                return CommandResult(0, "", "")
+            if 'echo "$pid"' in cmd[-1]:
+                return CommandResult(0, "6543\n", "")
+            return CommandResult(0, "", "")
+
+        runner = RecordingRunner(handler)
+        mgr = DnsManager(AmneziaDockerClient(runner=runner))
+        settings = {
+            "amnezia": {
+                "container_name": "amnezia-awg2",
+                "gateway_ip": "10.8.1.1",
+                "interface": "awg0",
+            },
+            "dns": {
+                "enabled": True,
+                "upstream_servers": ["1.1.1.1"],
+                "listen_port": 5353,
+                "block_doh_canaries": True,
+            },
+            "domain_groups": [
+                {"id": "dg_on", "enabled": True},
+                {"id": "dg_off", "enabled": False},
+                {"id": "dg_paused", "enabled": False},
+            ],
+            "ipsets": [
+                {
+                    "id": "set_active",
+                    "mode": "dynamic",
+                    "enabled": True,
+                    "domain_group_ids": ["dg_on", "dg_off"],
+                },
+                {
+                    "id": "set_manual_off",
+                    "mode": "dynamic",
+                    "enabled": False,
+                    "domain_group_ids": ["dg_on"],
+                },
+                {
+                    "id": "set_cascade_paused",
+                    "mode": "dynamic",
+                    "enabled": True,
+                    "domain_group_ids": ["dg_paused"],
+                },
+                {
+                    "id": "set_static",
+                    "mode": "static",
+                    "enabled": True,
+                },
+            ],
+        }
+        domains_by_group = {
+            "dg_on": ["youtube.com", "shared.example"],
+            "dg_off": ["shared.example", "disabled-only.example"],
+            "dg_paused": ["paused.example"],
+        }
+
+        apply_status = mgr.apply_dns("amnezia-awg2", settings, domains_by_group)
+        self.assertTrue(apply_status.running)
+        self.assertEqual(apply_status.pid, 6543)
+        self.assertEqual(apply_status.bound_domains_count, 2)
+        self.assertEqual(apply_status.dynamic_ipsets_count, 1)
+
+        self.assertEqual(len(written_configs), 1)
+        written = written_configs[0]
+        self.assertIn("ipset=/shared.example/youtube.com/mynet_set_active", written.splitlines())
+        self.assertNotIn("disabled-only.example", written)
+        self.assertNotIn("paused.example", written)
+        self.assertNotIn("mynet_set_manual_off", written)
+        self.assertNotIn("mynet_set_cascade_paused", written)
+        self.assertNotIn("mynet_set_static", written)
+
+        live_status = mgr.get_status("amnezia-awg2", settings, domains_by_group)
+        self.assertTrue(live_status.running)
+        self.assertEqual(live_status.bound_domains_count, 2)
+        self.assertEqual(live_status.dynamic_ipsets_count, 1)
 
 
 if __name__ == "__main__":

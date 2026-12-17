@@ -506,6 +506,11 @@ def merge_clients(
         else:
             client_id = _allocate_unique_id(pub_key)
 
+        raw_enabled = existing.get("enabled")
+        enabled_val = raw_enabled if isinstance(raw_enabled, bool) else True
+        raw_admin = existing.get("is_admin")
+        is_admin_val = raw_admin if isinstance(raw_admin, bool) else False
+
         if pub_key in active_by_key:
             peer_data = active_by_key[pub_key]
             ip_val = peer_data["ip"] or str(existing.get("ip") or "").strip()
@@ -521,6 +526,8 @@ def merge_clients(
                     "name": name_val,
                     "ip": ip_val,
                     "present_in_amnezia": True,
+                    "enabled": enabled_val,
+                    "is_admin": is_admin_val,
                 }
             )
         else:
@@ -531,6 +538,8 @@ def merge_clients(
                     "name": str(existing.get("name") or "").strip(),
                     "ip": str(existing.get("ip") or "").strip(),
                     "present_in_amnezia": False,
+                    "enabled": enabled_val,
+                    "is_admin": is_admin_val,
                 }
             )
 
@@ -548,6 +557,8 @@ def merge_clients(
                 "name": name_val,
                 "ip": ip_val,
                 "present_in_amnezia": True,
+                "enabled": True,
+                "is_admin": False,
             }
         )
 

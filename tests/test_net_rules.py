@@ -30,6 +30,7 @@ from mynet.constants import (
     IPTABLES_MANGLE_PREROUTING_CHAIN,
     IPTABLES_NAT_POSTROUTING_CHAIN,
     IPTABLES_NAT_PREROUTING_CHAIN,
+    IPTABLES_RECLASSIFY_CHAIN,
     IPTABLES_SNI_CHAIN,
     IPTABLES_STATS_CHAIN,
     IPTABLES_STATS_CLIENT_IN_PREFIX,
@@ -69,6 +70,8 @@ def _sample_settings(
     tables: list[dict[str, Any]] | None = None,
     routes: list[dict[str, Any]] | None = None,
     clients: list[dict[str, Any]] | None = None,
+    ipsets: list[dict[str, Any]] | None = None,
+    domain_groups: list[dict[str, Any]] | None = None,
     amnezia: dict[str, Any] | None = None,
     dns: dict[str, Any] | None = None,
     traffic_log: dict[str, Any] | None = None,
@@ -123,12 +126,16 @@ def _sample_settings(
             {"id": "tbl_2", "name": "Pair", "interface_ids": ["if_0", "if_1"]},
             {"id": "tbl_3", "name": "Triple", "interface_ids": ["if_0", "if_1", "if_2"]},
         ],
-        "ipsets": [
+        "ipsets": ipsets
+        if ipsets is not None
+        else [
             {"id": "set_a", "name": "Set A", "urls": [], "manual_entries": ["1.1.1.1"]},
             {"id": "set_b", "name": "Set B", "urls": [], "manual_entries": ["8.8.8.8"]},
         ],
         "routes": routes if routes is not None else [],
     }
+    if domain_groups is not None:
+        cfg["domain_groups"] = domain_groups
     if dns is not None:
         cfg["dns"] = dns
     if traffic_log is not None:
@@ -483,6 +490,67 @@ class BuildNetworkPlanTests(unittest.TestCase):
             [
                 "0x00020000/0xffff0000",
                 "0x00010000/0xffff0000",
+            ],
+        )
+
+        # Both r_disabled (enabled=False, action=drop) and r_dead_only (0 live clients, action=drop)
+        # trigger MYNET_RECLASSIFY in MYNET_PREROUTING
+        self.assertIn(IPTABLES_RECLASSIFY_CHAIN, plan.custom_chains["mangle"])
+        prerouting_rules = [
+            r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_MANGLE_PREROUTING_CHAIN]
+        ]
+        self.assertEqual(
+            prerouting_rules,
+            [
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "NEW",
+                    "-j",
+                    IPTABLES_CLASSIFY_CHAIN,
+                ],
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{plan.direction_marks['r_disabled']:08x}/0xffff0000",
+                    "-j",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                ],
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{plan.direction_marks['r_dead_only']:08x}/0xffff0000",
+                    "-j",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                ],
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-j",
+                    "CONNMARK",
+                    "--restore-mark",
+                    "--nfmask",
+                    "0x0000ffff",
+                    "--ctmask",
+                    "0x0000ffff",
+                ],
             ],
         )
 
@@ -1451,6 +1519,793 @@ class BuildNetworkPlanTests(unittest.TestCase):
                 ],
             )
 
+    def test_disabled_and_cascade_paused_table_excludes_routes_without_kill_switch_and_resets_conntrack(
+        self,
+    ) -> None:
+        settings = _sample_settings(
+            interfaces=[
+                {"id": "if_0", "name": "Online Shared", "linux_iface": "mynet0", "enabled": True},
+                {"id": "if_1", "name": "Disabled-1", "linux_iface": "mynet1", "enabled": False},
+                {"id": "if_2", "name": "Disabled-2", "linux_iface": "mynet2", "enabled": False},
+            ],
+            tables=[
+                {
+                    "id": "tbl_manual_off",
+                    "name": "Manually Disabled",
+                    "interface_ids": ["if_0"],
+                    "enabled": False,
+                },
+                {
+                    "id": "tbl_cascade_off",
+                    "name": "All Tunnels Disabled",
+                    "interface_ids": ["if_1", "if_2"],
+                    "enabled": True,
+                },
+                {
+                    "id": "tbl_shared_on",
+                    "name": "Shared Active",
+                    "interface_ids": ["if_0"],
+                    "enabled": True,
+                },
+            ],
+            routes=[
+                {
+                    "id": "r_manual_off",
+                    "name": "Via disabled table",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_manual_off",
+                },
+                {
+                    "id": "r_cascade_off",
+                    "name": "Via cascade paused table",
+                    "priority": 20,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_b"],
+                    "action": "table",
+                    "table_id": "tbl_cascade_off",
+                },
+                {
+                    "id": "r_direct_off",
+                    "name": "Disabled direct",
+                    "priority": 25,
+                    "enabled": False,
+                    "client_ids": [],
+                    "ipset_ids": [],
+                    "action": "direct",
+                    "table_id": None,
+                },
+                {
+                    "id": "r_shared_on",
+                    "name": "Active fallback VPN",
+                    "priority": 30,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": [],
+                    "action": "table",
+                    "table_id": "tbl_shared_on",
+                },
+            ],
+        )
+        plan = build_network_plan(
+            settings,
+            tunnel_online_map={"if_0": True},
+            active_linux_ifaces={"mynet0"},
+        )
+
+        # No Kill-Switch warnings: manual/cascade table stop is NOT an emergency Kill-Switch
+        self.assertFalse(any("Kill-Switch" in w for w in plan.warnings))
+        # No inactive drop routes -> MYNET_RECLASSIFY is not created
+        self.assertNotIn(IPTABLES_RECLASSIFY_CHAIN, plan.custom_chains["mangle"])
+
+        # Only r_shared_on is active in MYNET_CLASSIFY (MYNET_R_0)
+        self.assertIn("MYNET_R_0", plan.custom_chains["mangle"])
+        self.assertNotIn("MYNET_R_1", plan.custom_chains["mangle"])
+        r0_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", "MYNET_R_0"]]
+        self.assertIn(f"0x{plan.direction_marks['r_shared_on']:08x}/0xffff0000", r0_rules[0])
+        self.assertEqual(
+            r0_rules[1],
+            ["-A", "MYNET_R_0", "-j", "CONNMARK", "--set-xmark", "0x0100/0x0000ffff"],
+        )
+
+        # Shared tunnel mynet0 stays UP and routable for tbl_shared_on
+        self.assertIn(100, plan.route_tables)
+        self.assertIn(
+            ["-A", IPTABLES_NAT_POSTROUTING_CHAIN, "-o", "mynet0", "-j", "MASQUERADE"],
+            plan.iptables_nat,
+        )
+
+        # Disabled/paused routes get conntrack reset rules (TCP REJECT tcp-reset + general DROP)
+        # in MYNET_FILTER_FORWARD strictly after DIR_LOCAL_MARK RETURN and before DROP_MARK
+        local_ret = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-m",
+            "connmark",
+            "--mark",
+            "0x00010000/0xffff0000",
+            "-j",
+            "RETURN",
+        ]
+        drop_mark_rule = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{DROP_MARK:04x}/0x0000ffff",
+            "-j",
+            "DROP",
+        ]
+        local_idx = plan.iptables_filter.index(local_ret)
+        drop_idx = plan.iptables_filter.index(drop_mark_rule)
+
+        for rid in ("r_manual_off", "r_cascade_off", "r_direct_off"):
+            dmark = plan.direction_marks[rid]
+            tcp_reset = [
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-i",
+                "awg0",
+                "-p",
+                "tcp",
+                "-m",
+                "connmark",
+                "--mark",
+                f"0x{dmark:08x}/0xffff0000",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "tcp-reset",
+            ]
+            gen_drop = [
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-m",
+                "connmark",
+                "--mark",
+                f"0x{dmark:08x}/0xffff0000",
+                "-j",
+                "DROP",
+            ]
+            self.assertIn(tcp_reset, plan.iptables_filter)
+            self.assertIn(gen_drop, plan.iptables_filter)
+            tcp_idx = plan.iptables_filter.index(tcp_reset)
+            gen_idx = plan.iptables_filter.index(gen_drop)
+            self.assertGreater(tcp_idx, local_idx)
+            self.assertLess(tcp_idx, gen_idx)
+            self.assertLess(gen_idx, drop_idx)
+
+        # Active route r_shared_on must NOT have a conntrack reset rule in MYNET_FILTER_FORWARD
+        shared_mark_spec = f"0x{plan.direction_marks['r_shared_on']:08x}/0xffff0000"
+        self.assertFalse(any(shared_mark_spec in r for r in plan.iptables_filter))
+
+        # Inactive routes must NOT appear in MYNET_STATS
+        for rid in ("r_manual_off", "r_cascade_off", "r_direct_off"):
+            dmark_hex = f"0x{plan.direction_marks[rid]:08x}"
+            self.assertFalse(
+                any(
+                    r[:2] == ["-A", "MYNET_SCO_0"] and any(dmark_hex in tok for tok in r)
+                    for r in plan.iptables_mangle
+                )
+            )
+
+    def test_emergency_offline_enabled_tunnel_preserves_kill_switch(self) -> None:
+        settings = _sample_settings(
+            interfaces=[
+                {"id": "if_0", "name": "Emergency Offline", "linux_iface": "mynet0", "enabled": True},
+            ],
+            tables=[
+                {
+                    "id": "tbl_emerg",
+                    "name": "Enabled Table",
+                    "interface_ids": ["if_0"],
+                    "enabled": True,
+                },
+            ],
+            routes=[
+                {
+                    "id": "r_emerg",
+                    "name": "Protected VPN Route",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_emerg",
+                },
+            ],
+        )
+        plan = build_network_plan(
+            settings,
+            tunnel_online_map={"if_0": False},
+            active_linux_ifaces={"mynet0"},
+        )
+
+        # Emergency OFFLINE of an enabled tunnel MUST keep Kill-Switch active (no leak to direct!)
+        self.assertTrue(any("Kill-Switch" in w for w in plan.warnings))
+        self.assertIn("MYNET_R_0", plan.custom_chains["mangle"])
+        r0_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", "MYNET_R_0"]]
+        self.assertEqual(
+            r0_rules,
+            [
+                [
+                    "-A",
+                    "MYNET_R_0",
+                    "-j",
+                    "CONNMARK",
+                    "--set-xmark",
+                    f"0x{plan.direction_marks['r_emerg']:08x}/0xffff0000",
+                ],
+                [
+                    "-A",
+                    "MYNET_R_0",
+                    "-j",
+                    "CONNMARK",
+                    "--set-xmark",
+                    f"0x{DROP_MARK:04x}/0x0000ffff",
+                ],
+            ],
+        )
+        # Route itself is active (in Kill-Switch), so no tcp-reset rule for its dir_mark
+        emerg_mark_spec = f"0x{plan.direction_marks['r_emerg']:08x}/0xffff0000"
+        self.assertFalse(any(emerg_mark_spec in r for r in plan.iptables_filter))
+        # Tunnel fwmark 0x0100 is still dropped in filter FORWARD and routed to blackhole 199
+        self.assertIn(
+            ["-A", IPTABLES_FILTER_FORWARD_CHAIN, "-m", "connmark", "--mark", "0x0100/0x0000ffff", "-j", "DROP"],
+            plan.iptables_filter,
+        )
+
+    def test_left_cascade_branch_ipsets_and_domain_groups(self) -> None:
+        settings = _sample_settings(
+            domain_groups=[
+                {"id": "dg_off_1", "name": "DG Off 1", "enabled": False},
+                {"id": "dg_off_2", "name": "DG Off 2", "enabled": False},
+                {"id": "dg_on", "name": "DG On", "enabled": True},
+            ],
+            ipsets=[
+                {"id": "set_on_1", "name": "Static On 1", "mode": "static", "enabled": True},
+                {"id": "set_on_2", "name": "Static On 2", "mode": "static", "enabled": True},
+                {"id": "set_off", "name": "Static Off", "mode": "static", "enabled": False},
+                {
+                    "id": "dyn_paused",
+                    "name": "Dynamic All DGs Off",
+                    "mode": "dynamic",
+                    "enabled": True,
+                    "domain_group_ids": ["dg_off_1", "dg_off_2"],
+                },
+                {
+                    "id": "dyn_active",
+                    "name": "Dynamic Partial DG On",
+                    "mode": "dynamic",
+                    "enabled": True,
+                    "domain_group_ids": ["dg_off_1", "dg_on"],
+                },
+            ],
+            routes=[
+                {
+                    "id": "r_partial_single",
+                    "name": "1 of 2 ipsets disabled",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_on_1", "set_off"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_partial_multi_clients",
+                    "name": "2 active + 1 disabled ipset with 2 clients",
+                    "priority": 15,
+                    "enabled": True,
+                    "client_ids": ["cli_1", "cli_2"],
+                    "ipset_ids": ["set_on_1", "set_off", "set_on_2"],
+                    "action": "direct",
+                    "table_id": None,
+                },
+                {
+                    "id": "r_all_static_off",
+                    "name": "All static ipsets disabled",
+                    "priority": 20,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_off"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_dyn_all_dg_off",
+                    "name": "Dynamic ipset cascade paused",
+                    "priority": 30,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["dyn_paused"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_dyn_active",
+                    "name": "Dynamic ipset with active DG",
+                    "priority": 40,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["dyn_active"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+            ],
+        )
+        plan = build_network_plan(settings)
+
+        # Exactly 3 active routes: r_partial_single (R_0), r_partial_multi_clients (R_1), r_dyn_active (R_2)
+        self.assertIn("MYNET_R_0", plan.custom_chains["mangle"])
+        self.assertIn("MYNET_R_1", plan.custom_chains["mangle"])
+        self.assertIn("MYNET_R_2", plan.custom_chains["mangle"])
+        self.assertNotIn("MYNET_R_3", plan.custom_chains["mangle"])
+
+        classify_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_CLASSIFY_CHAIN]]
+        # r_partial_single matches ONLY mynet_set_on_1 (NOT mynet_set_off)
+        r0_matches = [r for r in classify_rules if r[-2:] == ["-j", "MYNET_R_0"]]
+        self.assertEqual(
+            [r[r.index("--match-set") + 1] for r in r0_matches],
+            ["mynet_set_on_1"],
+        )
+        # r_partial_multi_clients uses MYNET_RM_1 with ONLY mynet_set_on_1 and mynet_set_on_2
+        rm1_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", "MYNET_RM_1"]]
+        self.assertEqual(
+            [r[r.index("--match-set") + 1] for r in rm1_rules if "--match-set" in r],
+            ["mynet_set_on_1", "mynet_set_on_2"],
+        )
+        # r_dyn_active matches mynet_dyn_active
+        r2_matches = [r for r in classify_rules if r[-2:] == ["-j", "MYNET_R_2"]]
+        self.assertEqual(
+            [r[r.index("--match-set") + 1] for r in r2_matches],
+            ["mynet_dyn_active"],
+        )
+
+        # Disabled/paused ipsets never appear in mangle rules, and no catch-all jump to any MYNET_R_* was emitted
+        self.assertFalse(any("mynet_set_off" in r for r in plan.iptables_mangle))
+        self.assertFalse(any("mynet_dyn_paused" in r for r in plan.iptables_mangle))
+        self.assertFalse(
+            any(
+                len(r) == 4 and r[:2] == ["-A", IPTABLES_CLASSIFY_CHAIN] and r[2] == "-j" and r[3].startswith("MYNET_R_")
+                for r in classify_rules
+            )
+        )
+
+        # Cascade-paused routes r_all_static_off and r_dyn_all_dg_off get conntrack reset rules in filter FORWARD
+        for rid in ("r_all_static_off", "r_dyn_all_dg_off"):
+            dmark = plan.direction_marks[rid]
+            self.assertIn(
+                [
+                    "-A",
+                    IPTABLES_FILTER_FORWARD_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-p",
+                    "tcp",
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{dmark:08x}/0xffff0000",
+                    "-j",
+                    "REJECT",
+                    "--reject-with",
+                    "tcp-reset",
+                ],
+                plan.iptables_filter,
+            )
+            self.assertIn(
+                [
+                    "-A",
+                    IPTABLES_FILTER_FORWARD_CHAIN,
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{dmark:08x}/0xffff0000",
+                    "-j",
+                    "DROP",
+                ],
+                plan.iptables_filter,
+            )
+
+        # Active routes must NOT have conntrack reset rules
+        for rid in ("r_partial_single", "r_partial_multi_clients", "r_dyn_active"):
+            mark_spec = f"0x{plan.direction_marks[rid]:08x}/0xffff0000"
+            self.assertFalse(any(mark_spec in r for r in plan.iptables_filter))
+
+    def test_inactive_drop_route_creates_mynet_reclassify_in_prerouting_order(self) -> None:
+        # 1. Without inactive drop routes (only active drop + inactive table) -> no MYNET_RECLASSIFY
+        settings_no_reclassify = _sample_settings(
+            routes=[
+                {
+                    "id": "r_drop_on",
+                    "name": "Active drop",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "drop",
+                    "table_id": None,
+                },
+                {
+                    "id": "r_tbl_off",
+                    "name": "Disabled table route",
+                    "priority": 20,
+                    "enabled": False,
+                    "client_ids": [],
+                    "ipset_ids": [],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+            ]
+        )
+        plan_no_reclassify = build_network_plan(settings_no_reclassify)
+        self.assertNotIn(IPTABLES_RECLASSIFY_CHAIN, plan_no_reclassify.custom_chains["mangle"])
+        self.assertFalse(any(IPTABLES_RECLASSIFY_CHAIN in r for r in plan_no_reclassify.iptables_mangle))
+
+        # 2. Manually disabled drop route + cascade-paused drop route -> MYNET_RECLASSIFY created & wired
+        settings_with_reclassify = _sample_settings(
+            ipsets=[
+                {"id": "set_a", "name": "Set A", "enabled": True},
+                {"id": "set_off", "name": "Set Off", "enabled": False},
+            ],
+            routes=[
+                {
+                    "id": "r_drop_cascade",
+                    "name": "Cascade paused drop",
+                    "priority": 15,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": ["set_off"],
+                    "action": "drop",
+                    "table_id": None,
+                },
+                {
+                    "id": "r_drop_manual",
+                    "name": "Manual disabled drop",
+                    "priority": 5,
+                    "enabled": False,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "drop",
+                    "table_id": None,
+                },
+            ],
+        )
+        plan = build_network_plan(settings_with_reclassify)
+
+        self.assertIn(IPTABLES_RECLASSIFY_CHAIN, plan.custom_chains["mangle"])
+        self.assertLessEqual(len(IPTABLES_RECLASSIFY_CHAIN), 20)
+
+        reclassify_rules = [
+            r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_RECLASSIFY_CHAIN]
+        ]
+        self.assertEqual(
+            reclassify_rules,
+            [
+                [
+                    "-A",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                    "-j",
+                    "CONNMARK",
+                    "--set-xmark",
+                    "0x0/0xffffffff",
+                ],
+                [
+                    "-A",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                    "-j",
+                    IPTABLES_CLASSIFY_CHAIN,
+                ],
+            ],
+        )
+
+        # MYNET_PREROUTING order: NEW -> MYNET_CLASSIFY, then inactive drop marks (by priority) -> MYNET_RECLASSIFY, then --restore-mark
+        prerouting_rules = [
+            r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_MANGLE_PREROUTING_CHAIN]
+        ]
+        self.assertEqual(
+            prerouting_rules,
+            [
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "NEW",
+                    "-j",
+                    IPTABLES_CLASSIFY_CHAIN,
+                ],
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{plan.direction_marks['r_drop_manual']:08x}/0xffff0000",
+                    "-j",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                ],
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-m",
+                    "connmark",
+                    "--mark",
+                    f"0x{plan.direction_marks['r_drop_cascade']:08x}/0xffff0000",
+                    "-j",
+                    IPTABLES_RECLASSIFY_CHAIN,
+                ],
+                [
+                    "-A",
+                    IPTABLES_MANGLE_PREROUTING_CHAIN,
+                    "-i",
+                    "awg0",
+                    "-j",
+                    "CONNMARK",
+                    "--restore-mark",
+                    "--nfmask",
+                    "0x0000ffff",
+                    "--ctmask",
+                    "0x0000ffff",
+                ],
+            ],
+        )
+
+        # Inactive drop routes must NOT generate tcp-reset REJECT rules in filter FORWARD
+        for rid in ("r_drop_manual", "r_drop_cascade"):
+            mark_spec = f"0x{plan.direction_marks[rid]:08x}/0xffff0000"
+            self.assertFalse(any(mark_spec in r for r in plan.iptables_filter))
+
+        # Built-in -I hooks remain strictly at the end
+        self.assertEqual(
+            plan.iptables_mangle[-4:],
+            [
+                ["-I", "PREROUTING", "1", "-j", IPTABLES_MANGLE_PREROUTING_CHAIN],
+                ["-I", "FORWARD", "1", "-j", IPTABLES_MANGLE_FORWARD_CHAIN],
+                ["-I", "INPUT", "1", "-j", IPTABLES_MANGLE_INPUT_CHAIN],
+                ["-I", "OUTPUT", "1", "-j", IPTABLES_MANGLE_OUTPUT_CHAIN],
+            ],
+        )
+
+    def test_disabled_live_client_isolation_ordering_and_route_filtering(self) -> None:
+        settings = _sample_settings(
+            clients=[
+                {
+                    "id": "cli_off",
+                    "public_key": "pk1",
+                    "name": "Disabled Live",
+                    "ip": "10.8.1.2",
+                    "present_in_amnezia": True,
+                    "enabled": False,
+                },
+                {
+                    "id": "cli_on",
+                    "public_key": "pk2",
+                    "name": "Enabled Live",
+                    "ip": "10.8.1.3",
+                    "present_in_amnezia": True,
+                    "enabled": True,
+                },
+                {
+                    "id": "cli_gone_off",
+                    "public_key": "pk3",
+                    "name": "Deleted Disabled",
+                    "ip": "10.8.1.4",
+                    "present_in_amnezia": False,
+                    "enabled": False,
+                },
+            ],
+            routes=[
+                {
+                    "id": "r_only_disabled_client",
+                    "name": "Only disabled client",
+                    "priority": 5,
+                    "enabled": True,
+                    "client_ids": ["cli_off"],
+                    "ipset_ids": [],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_mixed_clients",
+                    "name": "Mixed clients",
+                    "priority": 10,
+                    "enabled": True,
+                    "client_ids": ["cli_off", "cli_on"],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_global_direct",
+                    "name": "Global direct",
+                    "priority": 20,
+                    "enabled": True,
+                    "client_ids": [],
+                    "ipset_ids": [],
+                    "action": "direct",
+                    "table_id": None,
+                },
+            ],
+        )
+        plan = build_network_plan(
+            settings,
+            mynet_docker_ip="172.29.172.5",
+            webui_port=8080,
+        )
+
+        # Route with only disabled client is skipped with warning, NEVER turned into "All clients"
+        self.assertTrue(any("r_only_disabled_client" in w for w in plan.warnings))
+        self.assertIn("MYNET_R_0", plan.custom_chains["mangle"])
+        self.assertIn("MYNET_R_1", plan.custom_chains["mangle"])
+        self.assertNotIn("MYNET_R_2", plan.custom_chains["mangle"])
+
+        # MYNET_CLASSIFY strict order: local exceptions -> disabled live client DROP_MARK+RETURN -> routes -> direct fallback
+        classify_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_CLASSIFY_CHAIN]]
+        last_local_idx = max(
+            i for i, r in enumerate(classify_rules) if "0x00010000/0xffffffff" in r
+        )
+        client_mark_rule = [
+            "-A",
+            IPTABLES_CLASSIFY_CHAIN,
+            "-s",
+            "10.8.1.2/32",
+            "-j",
+            "CONNMARK",
+            "--set-xmark",
+            "0x00000200/0xffffffff",
+        ]
+        client_ret_rule = [
+            "-A",
+            IPTABLES_CLASSIFY_CHAIN,
+            "-s",
+            "10.8.1.2/32",
+            "-j",
+            "RETURN",
+        ]
+        first_route_idx = min(
+            i for i, r in enumerate(classify_rules) if "-j" in r and r[r.index("-j") + 1].startswith("MYNET_R_")
+        )
+        self.assertIn(client_mark_rule, classify_rules)
+        self.assertIn(client_ret_rule, classify_rules)
+        mark_idx = classify_rules.index(client_mark_rule)
+        ret_idx = classify_rules.index(client_ret_rule)
+        self.assertGreater(mark_idx, last_local_idx)
+        self.assertEqual(ret_idx, mark_idx + 1)
+        self.assertLess(ret_idx, first_route_idx)
+
+        # r_mixed_clients (MYNET_R_0) matches ONLY cli_on (10.8.1.3/32), NOT cli_off (10.8.1.2/32)
+        r0_matches = [r for r in classify_rules if r[-2:] == ["-j", "MYNET_R_0"]]
+        self.assertEqual(len(r0_matches), 1)
+        self.assertEqual(r0_matches[0][r0_matches[0].index("-s") + 1], "10.8.1.3/32")
+
+        # Deleted disabled client 10.8.1.4 must NOT appear anywhere
+        for rule in (*plan.iptables_mangle, *plan.iptables_filter):
+            self.assertNotIn("10.8.1.4/32", rule)
+            self.assertNotIn("10.8.1.4", rule)
+
+        # MYNET_FILTER_FORWARD strict order:
+        # Web-UI rules -> DIR_LOCAL_MARK RETURN -> disabled client -i/-o DROP -> inactive route reset -> DROP_MARK -> -I FORWARD 1
+        webui_drop_rule = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "!",
+            "-i",
+            "awg0",
+            "-d",
+            "172.29.172.5/32",
+            "-p",
+            "tcp",
+            "--dport",
+            "8080",
+            "-j",
+            "DROP",
+        ]
+        local_return = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-m",
+            "connmark",
+            "--mark",
+            "0x00010000/0xffff0000",
+            "-j",
+            "RETURN",
+        ]
+        cli_out_drop = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-i",
+            "awg0",
+            "-s",
+            "10.8.1.2/32",
+            "-j",
+            "DROP",
+        ]
+        cli_in_drop = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-o",
+            "awg0",
+            "-d",
+            "10.8.1.2/32",
+            "-j",
+            "DROP",
+        ]
+        r_skipped_mark = plan.direction_marks["r_only_disabled_client"]
+        r_skipped_tcp_reset = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "tcp",
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{r_skipped_mark:08x}/0xffff0000",
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "tcp-reset",
+        ]
+        r_skipped_drop = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{r_skipped_mark:08x}/0xffff0000",
+            "-j",
+            "DROP",
+        ]
+        drop_mark_rule = [
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{DROP_MARK:04x}/0x0000ffff",
+            "-j",
+            "DROP",
+        ]
+        fwd_hook = ["-I", "FORWARD", "1", "-j", IPTABLES_FILTER_FORWARD_CHAIN]
+
+        indices = [
+            plan.iptables_filter.index(rule)
+            for rule in (
+                webui_drop_rule,
+                local_return,
+                cli_out_drop,
+                cli_in_drop,
+                r_skipped_tcp_reset,
+                r_skipped_drop,
+                drop_mark_rule,
+                fwd_hook,
+            )
+        ]
+        self.assertEqual(indices, sorted(indices))
+        self.assertEqual(len(set(indices)), len(indices))
+
+        # Disabled live client remains in MYNET_STATS (client_stats_map) so local VPN traffic is still counted
+        self.assertEqual(plan.client_stats_map, {"0": "cli_off", "1": "cli_on"})
+        self.assertIn(
+            ["-A", IPTABLES_STATS_OUT_CHAIN, "-s", "10.8.1.2/32", "-g", "MYNET_SCO_0"],
+            plan.iptables_mangle,
+        )
+
 
 class ParseMynetStatsTests(unittest.TestCase):
     def test_parse_real_iptables_vnx_output(self) -> None:
@@ -1903,11 +2758,13 @@ class NetRulesExecutorTests(unittest.TestCase):
                         "-P PREROUTING ACCEPT",
                         "-P FORWARD ACCEPT",
                         "-N MYNET_PREROUTING",
+                        "-N MYNET_RECLASSIFY",
                         "-N MYNET_STATS",
                         "-N MYNET_SNI",
                         "-A PREROUTING -j MYNET_PREROUTING",
                         "-A FORWARD -j MYNET_MANGLE_FORWARD",
                         "-A MYNET_PREROUTING -i awg0 -j MYNET_STATS",
+                        "-A MYNET_RECLASSIFY -j CONNMARK --set-xmark 0x0/0xffffffff",
                         "-A MYNET_SNI -i awg0 -p tcp --dport 443 -j NFLOG --nflog-group 42 --nflog-range 1600",
                     ]
                 ),
@@ -1977,6 +2834,12 @@ class NetRulesExecutorTests(unittest.TestCase):
         self.assertLess(
             inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-F", IPTABLES_SNI_CHAIN]),
             inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-X", IPTABLES_SNI_CHAIN]),
+        )
+        self.assertIn(["iptables", "-w", "5", "-t", "mangle", "-F", IPTABLES_RECLASSIFY_CHAIN], inner_cmds)
+        self.assertIn(["iptables", "-w", "5", "-t", "mangle", "-X", IPTABLES_RECLASSIFY_CHAIN], inner_cmds)
+        self.assertLess(
+            inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-F", IPTABLES_RECLASSIFY_CHAIN]),
+            inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-X", IPTABLES_RECLASSIFY_CHAIN]),
         )
 
     def test_cleanup_ip_rules_and_routes_preserves_system_and_foreign(self) -> None:
@@ -2205,6 +3068,236 @@ class NetRulesExecutorTests(unittest.TestCase):
         self.assertEqual(
             returned.client_routes[("cli_1", "r_test")],
             ClientRouteCounter(rx_packets=70, rx_bytes=70000),
+        )
+
+    def test_apply_plan_tcp_reset_reject_fallback_to_drop_when_xt_reject_missing(self) -> None:
+        settings = _sample_settings(
+            routes=[
+                {
+                    "id": "r_off_1",
+                    "name": "Disabled Table Route 1",
+                    "priority": 10,
+                    "enabled": False,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+                {
+                    "id": "r_off_2",
+                    "name": "Disabled Direct Route 2",
+                    "priority": 20,
+                    "enabled": False,
+                    "client_ids": [],
+                    "ipset_ids": ["set_b"],
+                    "action": "direct",
+                    "table_id": None,
+                },
+            ]
+        )
+        plan = build_network_plan(settings)
+        mark1 = plan.direction_marks["r_off_1"]
+        mark2 = plan.direction_marks["r_off_2"]
+
+        reject_cmd_1 = (
+            "iptables",
+            "-w",
+            "5",
+            "-t",
+            "filter",
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "tcp",
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{mark1:08x}/0xffff0000",
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "tcp-reset",
+        )
+        reject_cmd_2 = (
+            "iptables",
+            "-w",
+            "5",
+            "-t",
+            "filter",
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "tcp",
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{mark2:08x}/0xffff0000",
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "tcp-reset",
+        )
+        fallback_cmd_1 = [
+            "iptables",
+            "-w",
+            "5",
+            "-t",
+            "filter",
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "tcp",
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{mark1:08x}/0xffff0000",
+            "-j",
+            "DROP",
+        ]
+        fallback_cmd_2 = [
+            "iptables",
+            "-w",
+            "5",
+            "-t",
+            "filter",
+            "-A",
+            IPTABLES_FILTER_FORWARD_CHAIN,
+            "-i",
+            "awg0",
+            "-p",
+            "tcp",
+            "-m",
+            "connmark",
+            "--mark",
+            f"0x{mark2:08x}/0xffff0000",
+            "-j",
+            "DROP",
+        ]
+
+        recorded: list[list[str]] = []
+        responses = {
+            ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "mangle", "-S"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "filter", "-S"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "nat", "-S"): CommandResult(0, "", ""),
+            ("ip", "-4", "rule", "show"): CommandResult(0, "0:\tfrom all lookup local\n", ""),
+            ("ip", "-4", "route", "show", "table", "all"): CommandResult(0, "", ""),
+            reject_cmd_1: CommandResult(
+                1,
+                "",
+                "iptables: No chain/target/match by that name.",
+            ),
+            reject_cmd_2: CommandResult(
+                1,
+                "",
+                "iptables: No chain/target/match by that name.",
+            ),
+        }
+        docker = AmneziaDockerClient(runner=self._make_fake_runner(responses, recorded))
+        executor = NetRulesExecutor(docker)
+
+        with self.assertLogs("mynet.net_rules", level="WARNING") as log_ctx:
+            executor.apply_plan("amnezia-awg2", plan)
+
+        self.assertEqual(len(log_ctx.output), 1)
+        self.assertIn("xt_REJECT", log_ctx.output[0])
+        self.assertIn("DROP", log_ctx.output[0])
+
+        inner_cmds = [cmd[3:] for cmd in recorded]
+        # First REJECT was tried once, failed, and fell back to DROP; second went straight to DROP
+        self.assertIn(list(reject_cmd_1), inner_cmds)
+        self.assertIn(fallback_cmd_1, inner_cmds)
+        self.assertLess(inner_cmds.index(list(reject_cmd_1)), inner_cmds.index(fallback_cmd_1))
+        self.assertNotIn(list(reject_cmd_2), inner_cmds)
+        self.assertIn(fallback_cmd_2, inner_cmds)
+        self.assertIn(
+            ["iptables", "-w", "5", "-t", "filter", "-I", "FORWARD", "1", "-j", IPTABLES_FILTER_FORWARD_CHAIN],
+            inner_cmds,
+        )
+
+    def test_apply_plan_tcp_reset_reject_runs_normally_when_xt_reject_available(self) -> None:
+        settings = _sample_settings(
+            routes=[
+                {
+                    "id": "r_off_1",
+                    "name": "Disabled Table Route",
+                    "priority": 10,
+                    "enabled": False,
+                    "client_ids": [],
+                    "ipset_ids": ["set_a"],
+                    "action": "table",
+                    "table_id": "tbl_1",
+                },
+            ]
+        )
+        plan = build_network_plan(settings)
+        mark1 = plan.direction_marks["r_off_1"]
+
+        recorded: list[list[str]] = []
+        responses = {
+            ("iptables", "-w", "5", "-t", "mangle", "-L", "-vnx"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "mangle", "-S"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "filter", "-S"): CommandResult(0, "", ""),
+            ("iptables", "-w", "5", "-t", "nat", "-S"): CommandResult(0, "", ""),
+            ("ip", "-4", "rule", "show"): CommandResult(0, "0:\tfrom all lookup local\n", ""),
+            ("ip", "-4", "route", "show", "table", "all"): CommandResult(0, "", ""),
+        }
+        docker = AmneziaDockerClient(runner=self._make_fake_runner(responses, recorded))
+        executor = NetRulesExecutor(docker)
+        executor.apply_plan("amnezia-awg2", plan)
+
+        inner_cmds = [cmd[3:] for cmd in recorded]
+        self.assertIn(
+            [
+                "iptables",
+                "-w",
+                "5",
+                "-t",
+                "filter",
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-i",
+                "awg0",
+                "-p",
+                "tcp",
+                "-m",
+                "connmark",
+                "--mark",
+                f"0x{mark1:08x}/0xffff0000",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "tcp-reset",
+            ],
+            inner_cmds,
+        )
+        self.assertNotIn(
+            [
+                "iptables",
+                "-w",
+                "5",
+                "-t",
+                "filter",
+                "-A",
+                IPTABLES_FILTER_FORWARD_CHAIN,
+                "-i",
+                "awg0",
+                "-p",
+                "tcp",
+                "-m",
+                "connmark",
+                "--mark",
+                f"0x{mark1:08x}/0xffff0000",
+                "-j",
+                "DROP",
+            ],
+            inner_cmds,
         )
 
 

@@ -17,6 +17,7 @@ import {
   formatRtt,
   formatPercent,
   statusBadge,
+  renderCascadeBadge,
   formatApiError,
   renderEmptyState,
   renderLoadingState,
@@ -955,6 +956,7 @@ function renderKpiCardsHtml(dashboard) {
   const clientsTotal = toNonNegNumber(clients.total);
   const clientsPresent = toNonNegNumber(clients.present_in_amnezia);
   const clientsRemoved = toNonNegNumber(clients.removed_in_amnezia);
+  const clientsDisabled = toNonNegNumber(clients.disabled);
   const clientsIconCls = clientsRemoved > 0 ? 'kpi-icon kpi-icon-warning' : 'kpi-icon';
 
   const outages24h = toNonNegNumber(dashboard?.total_outages_24h);
@@ -1076,6 +1078,11 @@ function renderKpiCardsHtml(dashboard) {
       <div class="kpi-sub">
         <span>В Amnezia: ${clientsPresent}</span>
         ${
+          clientsDisabled > 0
+            ? `<span class="text-muted">• Откл: ${clientsDisabled}</span>`
+            : ''
+        }
+        ${
           clientsRemoved > 0
             ? `<span class="text-warning">• Удалены в Amnezia: ${clientsRemoved}</span>`
             : ''
@@ -1176,17 +1183,23 @@ function renderTunnelsTreeHtml(tunnelsTree, dashboard, collapsedTableIds, period
       group?.total_count !== undefined ? group.total_count : childTunnels.length
     );
     const onlineCount = toNonNegNumber(group?.online_count);
-    const killSwitchActive = Boolean(group?.kill_switch_active) && !isUnassigned;
+    const isTableDisabled = !isUnassigned && group?.enabled === false;
+    const isTablePaused = !isUnassigned && !isTableDisabled && Boolean(group?.cascade_disabled);
+    const killSwitchActive =
+      !isUnassigned && !isTableDisabled && !isTablePaused && Boolean(group?.kill_switch_active);
     const isCollapsed = collapsedSet.has(groupId);
 
-    const statusBadgeCls =
-      totalCount === 0
-        ? 'badge-neutral'
-        : onlineCount === totalCount
-          ? 'badge-online'
-          : onlineCount === 0
-            ? 'badge-danger'
-            : 'badge-warning';
+    const statusBadgeCls = isTableDisabled
+      ? 'badge-disabled'
+      : isTablePaused
+        ? 'badge-paused'
+        : totalCount === 0
+          ? 'badge-neutral'
+          : onlineCount === totalCount
+            ? 'badge-online'
+            : onlineCount === 0
+              ? 'badge-danger'
+              : 'badge-warning';
 
     const parentLossNum = toFiniteNumber(group?.packet_loss_pct);
     const parentLossCls =
@@ -1207,14 +1220,20 @@ function renderTunnelsTreeHtml(tunnelsTree, dashboard, collapsedTableIds, period
       'tree-row-parent',
       isCollapsed ? 'is-collapsed' : '',
       isUnassigned ? 'is-unassigned' : '',
+      isTableDisabled ? 'is-disabled' : '',
+      isTablePaused ? 'is-paused' : '',
       killSwitchActive ? 'is-kill-switch' : '',
     ]
       .filter(Boolean)
       .join(' ');
 
-    const killSwitchHtml = killSwitchActive
-      ? '<span class="badge badge-danger"><span class="status-dot"></span>Kill-Switch</span>'
-      : '';
+    const stateBadgeHtml = isTableDisabled
+      ? '<span class="badge badge-disabled" title="Таблица отключена вручную"><span class="status-dot"></span>Отключена</span>'
+      : isTablePaused
+        ? renderCascadeBadge(group, { label: 'Пауза' })
+        : killSwitchActive
+          ? '<span class="badge badge-danger"><span class="status-dot"></span>Kill-Switch</span>'
+          : '';
 
     rowsParts.push(`
       <tr class="${parentRowCls}" data-tree-toggle="${escapeHtml(groupId)}">
@@ -1229,7 +1248,7 @@ function renderTunnelsTreeHtml(tunnelsTree, dashboard, collapsedTableIds, period
             >${chevronSvg}</button>
             <span class="tree-parent-name">${escapeHtml(groupName)}</span>
             <span class="tree-parent-meta">${totalCount} тунн.</span>
-            ${killSwitchHtml}
+            ${stateBadgeHtml}
           </div>
         </td>
         <td>

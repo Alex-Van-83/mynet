@@ -491,6 +491,92 @@ class TestIPSetUpdater(unittest.TestCase):
             },
         )
 
+    def test_run_once_skips_disabled_ipsets_and_domain_groups(self) -> None:
+        set_on = self.store.create_ipset(
+            name="Static Enabled",
+            ipset_id="static_on",
+            urls=["https://example.invalid/on.txt"],
+            manual_entries=[],
+            enabled=True,
+        )
+        self.store.create_ipset(
+            name="Static Disabled",
+            ipset_id="static_off",
+            urls=["https://example.invalid/off.txt"],
+            manual_entries=[],
+            enabled=False,
+        )
+        self.store.create_domain_group(
+            {
+                "id": "dg_on",
+                "name": "DG Enabled",
+                "enabled": True,
+                "urls": ["https://example.invalid/dg_on.txt"],
+                "manual_domains": ["on.example"],
+            }
+        )
+        self.store.create_domain_group(
+            {
+                "id": "dg_off",
+                "name": "DG Disabled",
+                "enabled": False,
+                "urls": ["https://example.invalid/dg_off.txt"],
+                "manual_domains": ["off.example"],
+            }
+        )
+        self.store.update_dns({"enabled": True})
+
+        docker = mock.MagicMock()
+        ipset_manager = mock.MagicMock()
+        ipset_manager.sync_ipset.side_effect = lambda container, cfg, **kw: IPSetRuntimeStatus(
+            ipset_id=str(cfg["id"]),
+            entry_count=10,
+        )
+        dg_manager = mock.MagicMock()
+        dg_manager.sync_group.side_effect = lambda cfg, **kw: DomainGroupRuntimeStatus(
+            group_id=str(cfg["id"]),
+            domain_count=5,
+        )
+        dg_manager.get_all_domains_map.return_value = {"dg_on": ["on.example"]}
+        dns_manager = mock.MagicMock()
+
+        updater = IPSetUpdater(
+            self.store,
+            ipset_manager,
+            docker,
+            domain_group_manager=dg_manager,
+            dns_manager=dns_manager,
+        )
+
+        res = updater.run_once()
+
+        self.assertEqual(list(res.keys()), [set_on["id"]])
+        ipset_manager.sync_ipset.assert_called_once()
+        self.assertEqual(ipset_manager.sync_ipset.call_args.args[1]["id"], "static_on")
+        dg_manager.sync_group.assert_called_once()
+        self.assertEqual(dg_manager.sync_group.call_args.args[0]["id"], "dg_on")
+        dg_manager.get_all_domains_map.assert_called_once()
+        self.assertEqual(
+            [g["id"] for g in dg_manager.get_all_domains_map.call_args.args[0]],
+            ["dg_on"],
+        )
+        dns_manager.apply_dns.assert_called_once()
+
+        # When all URL ipsets and URL domain groups are disabled, run_once is a complete no-op
+        ipset_manager.sync_ipset.reset_mock()
+        dg_manager.sync_group.reset_mock()
+        dns_manager.apply_dns.reset_mock()
+        self.store.toggle_ipset("static_on", False)
+        self.store.toggle_domain_group("dg_on", False)
+        self.store.update_amnezia_and_clients({"container_name": ""}, [])
+
+        res_all_off = updater.run_once()
+        self.assertEqual(res_all_off, {})
+        ipset_manager.sync_ipset.assert_not_called()
+        dg_manager.sync_group.assert_not_called()
+        dns_manager.apply_dns.assert_not_called()
+        docker.find_amnezia_container.assert_not_called()
+
 
 class TestDockerEventsWatcher(unittest.TestCase):
     """Tests for `DockerEventsWatcher`."""

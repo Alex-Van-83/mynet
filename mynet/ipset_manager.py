@@ -446,16 +446,59 @@ class IPSetManager:
             return 0
         return parse_ipset_list_headers(res.stdout).get(ipset_id, 0)
 
-    def flush_ipset(self, container_name: str, ipset_id: str) -> IPSetRuntimeStatus:
+    def flush_ipset(
+        self,
+        container_name: str,
+        ipset_id: str,
+        *,
+        ignore_missing: bool = False,
+    ) -> IPSetRuntimeStatus:
         """Flush all entries from `mynet_<ipset_id>` in kernel and reset its runtime count."""
         validated_id = validate_ipset_id(ipset_id)
         target_name = f"{IPSET_PREFIX}{validated_id}"
+        flush_args = ["ipset", "flush", target_name]
         with self._lock:
-            self._docker.exec_in_container(
-                container_name,
-                ["ipset", "flush", target_name],
-                check=True,
-            )
+            if not ignore_missing:
+                self._docker.exec_in_container(
+                    container_name,
+                    flush_args,
+                    check=True,
+                )
+            else:
+                res = self._docker.exec_in_container(
+                    container_name,
+                    flush_args,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    err_text = f"{res.stderr} {res.stdout}".lower()
+                    if not any(
+                        marker in err_text
+                        for marker in (
+                            "does not exist",
+                            "not exist",
+                            "cannot be found",
+                            "no such",
+                        )
+                    ):
+                        stderr_msg = res.stderr.strip() or res.stdout.strip()
+                        detail_suffix = (
+                            f": {stderr_msg}"
+                            if stderr_msg
+                            else f" (код {res.returncode})"
+                        )
+                        raise MyNetError(
+                            f"Ошибка выполнения команды в контейнере {container_name}{detail_suffix}",
+                            code="DOCKER_EXEC_FAILED",
+                            http_status=500,
+                            details={
+                                "container": container_name,
+                                "args": list(flush_args),
+                                "returncode": res.returncode,
+                                "stderr": res.stderr.strip(),
+                            },
+                        )
+
             prev_status = self._statuses.get(validated_id)
             maxelem = prev_status.maxelem if prev_status is not None else IPSET_MIN_MAXELEM
             status = IPSetRuntimeStatus(
