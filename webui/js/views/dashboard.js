@@ -157,9 +157,13 @@ function getTimeRangeConfig(hours) {
   const num = Number(hours);
   return (
     TIME_RANGES.find((item) => item.hours === num) ||
-    TIME_RANGES.find((item) => item.hours === 24) ||
+    TIME_RANGES.find((item) => item.hours === 1) ||
     TIME_RANGES[0]
   );
+}
+
+function buildSummaryPeriodQuery(requestedHours, activeDays) {
+  return requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays };
 }
 
 function formatSpeedNum(mbps) {
@@ -1476,7 +1480,7 @@ export function mountDashboard(container, ctx = {}) {
   }
 
   const state = {
-    hours: 24,
+    hours: 1,
     tunnelGroupBy: 'tunnel',
     tunnelMetric: 'speed',
     tunnelChartDir: 'total',
@@ -2008,6 +2012,7 @@ export function mountDashboard(container, ctx = {}) {
 
     const chevronSvg =
       '<svg class="multi-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+    const initialPeriodLabel = getTimeRangeConfig(state.hours).label;
 
     bodyEl.innerHTML = `
       <section class="kpi-grid" data-kpi-grid aria-label="Ключевые показатели"></section>
@@ -2016,7 +2021,7 @@ export function mountDashboard(container, ctx = {}) {
         <div class="panel-header">
           <div class="flex items-center gap-2 flex-wrap">
             <h3 class="panel-title">${icon('tunnel')}<span>Состояние upstream-туннелей</span></h3>
-            <span class="badge badge-neutral" data-tunnels-period-badge>За 24ч</span>
+            <span class="badge badge-neutral" data-tunnels-period-badge>За ${escapeHtml(initialPeriodLabel)}</span>
           </div>
           <div class="chart-controls">
             <div class="multi-select" data-multiselect="tunnel-clients">
@@ -2076,7 +2081,10 @@ export function mountDashboard(container, ctx = {}) {
       <section class="dashboard-grid" aria-label="Ресурсы сервера и активные клиенты">
         <div class="panel-card">
           <div class="panel-header">
-            <h3 class="panel-title">${icon('cpu')}<span>Ресурсы входного сервера</span></h3>
+            <div class="flex items-center gap-2 flex-wrap">
+              <h3 class="panel-title">${icon('cpu')}<span>Ресурсы входного сервера</span></h3>
+              <span class="badge badge-neutral" data-system-period-badge>За ${escapeHtml(initialPeriodLabel)}</span>
+            </div>
             <div class="time-range-tabs" role="group" aria-label="Режим системного графика">
               ${systemModeTabsHtml}
             </div>
@@ -2091,7 +2099,7 @@ export function mountDashboard(container, ctx = {}) {
             <div class="flex items-center gap-2 flex-wrap">
               <h3 class="panel-title">${icon('clients')}<span>Активные клиенты</span></h3>
               <span class="badge badge-neutral" data-active-clients-badge>0</span>
-              <span class="badge badge-neutral" data-active-clients-period-badge>За 24ч</span>
+              <span class="badge badge-neutral" data-active-clients-period-badge>За ${escapeHtml(initialPeriodLabel)}</span>
             </div>
             <button type="button" class="btn btn-ghost btn-sm" data-nav-clients>
               <span>Клиенты →</span>
@@ -2222,9 +2230,9 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
     const rangeCfg = getTimeRangeConfig(state.hours);
-    const activeDays = rangeCfg.days;
-    const badgePeriodText = activeDays === 1 ? 'За 24ч' : `За ${activeDays}д`;
-    const colPeriodText = activeDays === 1 ? '24ч' : `${activeDays}д`;
+    const periodLabel = rangeCfg.label;
+    const badgePeriodText = `За ${periodLabel}`;
+    const colPeriodText = periodLabel;
 
     const periodBadgeEl = bodyEl.querySelector('[data-tunnels-period-badge]');
     if (periodBadgeEl) {
@@ -2247,9 +2255,9 @@ export function mountDashboard(container, ctx = {}) {
       return;
     }
     const rangeCfg = getTimeRangeConfig(state.hours);
-    const activeDays = rangeCfg.days;
-    const badgePeriodText = activeDays === 1 ? 'За 24ч' : `За ${activeDays}д`;
-    const colPeriodText = activeDays === 1 ? '24ч' : `${activeDays}д`;
+    const periodLabel = rangeCfg.label;
+    const badgePeriodText = `За ${periodLabel}`;
+    const colPeriodText = periodLabel;
 
     const list = Array.isArray(state.clientsList) ? state.clientsList : [];
     const onlineCount = list.filter((c) => Boolean(c && c.online)).length;
@@ -2385,6 +2393,20 @@ export function mountDashboard(container, ctx = {}) {
     if (!chartEl) {
       return;
     }
+    const periodBadgeEl = container.querySelector('[data-system-period-badge]');
+    if (periodBadgeEl) {
+      if (state.hours > DETAIL_RETENTION_HOURS) {
+        const maxDays = Math.floor(DETAIL_RETENTION_HOURS / 24);
+        periodBadgeEl.textContent = `За ${maxDays}д (макс.)`;
+        periodBadgeEl.setAttribute(
+          'title',
+          `Детальные системные метрики хранятся до ${DETAIL_RETENTION_HOURS}ч (${maxDays}д)`
+        );
+      } else {
+        periodBadgeEl.textContent = `За ${getTimeRangeConfig(state.hours).label}`;
+        periodBadgeEl.removeAttribute('title');
+      }
+    }
     const detailHours = Math.min(state.hours, DETAIL_RETENTION_HOURS);
     systemChartHandle = renderSystemMetricsChart(chartEl, {
       items: state.systemHistory,
@@ -2466,8 +2488,7 @@ export function mountDashboard(container, ctx = {}) {
     const routeDir = getRouteDirectory();
 
     const rangeCfg = getTimeRangeConfig(state.hours);
-    const activeDays = rangeCfg.days;
-    const periodText = activeDays === 1 ? 'За 24ч' : `За ${activeDays}д`;
+    const periodText = `За ${rangeCfg.label}`;
     const clientLabel = formatSelectedClientsLabel(state.selectedClientIds, clientDir);
     const routeLabel = formatSelectedRoutesLabel(state.selectedDirectionIds, routeDir);
 
@@ -2560,7 +2581,7 @@ export function mountDashboard(container, ctx = {}) {
 
     const { metaById, orderedIds, colorById } = routeDir;
 
-    if (summaryList.length > 0 || hasAnyFilter) {
+    if (summaryList.length > 0 || hasAnyFilter || state.hours <= 48) {
       const aggregatedByDir = new Map();
       for (const item of summaryList) {
         if (!item || !item.direction_id) continue;
@@ -2707,14 +2728,14 @@ export function mountDashboard(container, ctx = {}) {
       summaryParams: {
         client_id: clientIdsParam,
         direction_id: directionIdsParam,
-        days: activeDays,
+        ...buildSummaryPeriodQuery(requestedHours, activeDays),
       },
       historyParams: {
         type: 'client_routes',
         group_by: state.routeGroupBy,
         client_id: clientIdsParam,
         direction_id: directionIdsParam,
-        ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
+        ...buildSummaryPeriodQuery(requestedHours, activeDays),
       },
     };
   }
@@ -2775,14 +2796,14 @@ export function mountDashboard(container, ctx = {}) {
       treeParams: {
         client_id: clientIdsParam,
         direction_id: directionIdsParam,
-        days: activeDays,
+        ...buildSummaryPeriodQuery(requestedHours, activeDays),
       },
       historyParams: {
         type: 'tunnels_traffic',
         group_by: state.tunnelGroupBy,
         client_id: clientIdsParam,
         direction_id: directionIdsParam,
-        ...(requestedHours <= 48 ? { hours: requestedHours } : { days: activeDays }),
+        ...buildSummaryPeriodQuery(requestedHours, activeDays),
       },
     };
   }
@@ -2874,7 +2895,9 @@ export function mountDashboard(container, ctx = {}) {
         api.getDashboard(),
         api.getMetricsHistory({ type: 'tunnels', hours: detailHours }),
         api.getMetricsHistory({ type: 'system', hours: detailHours }),
-        api.listClients({ days: activeDays }).catch(() => ({ clients: [] })),
+        api
+          .listClients(buildSummaryPeriodQuery(requestedHours, activeDays))
+          .catch(() => ({ clients: [] })),
         api
           .getMetricsClientRoutes(summaryParams)
           .catch(() => ({ items: [] })),

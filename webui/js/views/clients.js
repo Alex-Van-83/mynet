@@ -556,7 +556,7 @@ export function mountClients(container, ctx = {}) {
 
       <div class="form-section">
         <div class="flex items-center justify-between gap-2 mb-3 flex-wrap">
-          <h3 class="form-section-title" style="margin: 0;" data-client-routes-table-title>Трафик по маршрутам (${escapeHtml(formatPeriodShort(modalDays))})</h3>
+          <h3 class="form-section-title" style="margin: 0;" data-client-routes-table-title>Трафик по маршрутам (${escapeHtml(getModalRangeByHours(modalHours).label)})</h3>
         </div>
         <div data-client-routes-table>
           ${renderLoadingState('Загрузка статистики по маршрутам…')}
@@ -817,7 +817,7 @@ export function mountClients(container, ctx = {}) {
             return;
           }
           if (routesTableTitleEl) {
-            routesTableTitleEl.textContent = `Трафик по маршрутам (${formatPeriodShort(modalDays)})`;
+            routesTableTitleEl.textContent = `Трафик по маршрутам (${getModalRangeByHours(modalHours).label})`;
           }
 
           if (!modalSummaryItems.length) {
@@ -931,7 +931,10 @@ export function mountClients(container, ctx = {}) {
           try {
             const [histRes, summaryRes] = await Promise.all([
               api.getMetricsHistory(historyParams),
-              api.getMetricsClientRoutes({ client_id: client.id, days: modalDays }),
+              api.getMetricsClientRoutes({
+                client_id: client.id,
+                ...(modalHours <= 48 ? { hours: modalHours } : { days: modalDays }),
+              }),
             ]);
 
             if (modalClosed || reqId !== modalReqSeq || !el.isConnected) {

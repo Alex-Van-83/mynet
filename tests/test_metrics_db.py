@@ -1916,6 +1916,464 @@ class MetricsDBTests(unittest.TestCase):
                 self.assertIsNone(hist_reopen[0]["cpu_pct"])
                 self.assertEqual(hist_reopen[1]["cpu_pct"], 42.5)
 
+    def test_get_totals_by_entity_sliding_hours_and_clamping(self) -> None:
+        with MetricsDB(":memory:") as db:
+            # 06:00 UTC so that now-12h falls on the previous UTC day while still inside 24h
+            now = int(datetime(2026, 6, 15, 6, 0, 0, tzinfo=timezone.utc).timestamp())
+            t_30m = now - 30 * 60
+            t_3h = now - 3 * 3600
+            t_12h = now - 12 * 3600
+            t_30h = now - 30 * 3600
+            t_too_old = now - (DETAIL_RETENTION_HOURS + 10) * 3600
+
+            # Client samples
+            db.record_client_sample(
+                t_30m, "cli_1", online=True, handshake_age_sec=5,
+                rx_bytes_delta=100, tx_bytes_delta=20,
+            )
+            db.record_client_sample(
+                t_3h, "cli_1", online=True, handshake_age_sec=5,
+                rx_bytes_delta=200, tx_bytes_delta=40,
+            )
+            db.record_client_sample(
+                t_3h, "cli_2", online=True, handshake_age_sec=5,
+                rx_bytes_delta=50, tx_bytes_delta=10,
+            )
+            db.record_client_sample(
+                t_12h, "cli_1", online=True, handshake_age_sec=5,
+                rx_bytes_delta=400, tx_bytes_delta=80,
+            )
+            db.record_client_sample(
+                t_30h, "cli_1", online=True, handshake_age_sec=5,
+                rx_bytes_delta=800, tx_bytes_delta=160,
+            )
+            db.record_client_sample(
+                t_too_old, "cli_1", online=True, handshake_age_sec=5,
+                rx_bytes_delta=1600, tx_bytes_delta=320,
+            )
+
+            # Tunnel samples
+            db.record_tunnel_sample(
+                t_30m, "if_1", status="ONLINE", handshake_age_sec=5,
+                rtt_ms=10.0, packet_loss_pct=0.0, rx_bytes_delta=1000, tx_bytes_delta=100,
+            )
+            db.record_tunnel_sample(
+                t_3h, "if_1", status="ONLINE", handshake_age_sec=5,
+                rtt_ms=10.0, packet_loss_pct=0.0, rx_bytes_delta=2000, tx_bytes_delta=200,
+            )
+            db.record_tunnel_sample(
+                t_3h, "if_2", status="ONLINE", handshake_age_sec=5,
+                rtt_ms=15.0, packet_loss_pct=0.0, rx_bytes_delta=500, tx_bytes_delta=50,
+            )
+            db.record_tunnel_sample(
+                t_12h, "if_1", status="ONLINE", handshake_age_sec=5,
+                rtt_ms=10.0, packet_loss_pct=0.0, rx_bytes_delta=4000, tx_bytes_delta=400,
+            )
+            db.record_tunnel_sample(
+                t_30h, "if_1", status="ONLINE", handshake_age_sec=5,
+                rtt_ms=10.0, packet_loss_pct=0.0, rx_bytes_delta=8000, tx_bytes_delta=800,
+            )
+            db.record_tunnel_sample(
+                t_too_old, "if_1", status="ONLINE", handshake_age_sec=5,
+                rtt_ms=10.0, packet_loss_pct=0.0, rx_bytes_delta=16000, tx_bytes_delta=1600,
+            )
+
+            # Route samples (including a daily-only write_point=False sample)
+            db.record_route_sample(t_30m, "route_yt", packets_delta=10, bytes_delta=10_000)
+            db.record_route_sample(
+                t_30m, "direct", packets_delta=5, bytes_delta=5_000, write_point=False,
+            )
+            db.record_route_sample(t_3h, "route_yt", packets_delta=20, bytes_delta=20_000)
+            db.record_route_sample(t_12h, "route_yt", packets_delta=40, bytes_delta=40_000)
+            db.record_route_sample(t_30h, "route_yt", packets_delta=80, bytes_delta=80_000)
+            db.record_route_sample(t_too_old, "route_yt", packets_delta=160, bytes_delta=160_000)
+
+            # Invalid entity_type must still raise ValueError with hours set
+            with self.assertRaises(ValueError):
+                db.get_totals_by_entity("invalid", hours=1, now_ts=now)
+
+            # --- client ---
+            c_1h = db.get_totals_by_entity("client", hours=1, now_ts=now)
+            self.assertEqual(
+                c_1h,
+                {"cli_1": {"rx_bytes": 100, "tx_bytes": 20, "total_bytes": 120, "packets": 0}},
+            )
+            # hours=0 clamps to 1
+            self.assertEqual(db.get_totals_by_entity("client", hours=0, now_ts=now), c_1h)
+
+            c_6h = db.get_totals_by_entity("client", hours=6, now_ts=now)
+            self.assertEqual(
+                c_6h,
+                {
+                    "cli_1": {"rx_bytes": 300, "tx_bytes": 60, "total_bytes": 360, "packets": 0},
+                    "cli_2": {"rx_bytes": 50, "tx_bytes": 10, "total_bytes": 60, "packets": 0},
+                },
+            )
+            # get_client_totals_for_days forwards hours
+            self.assertEqual(db.get_client_totals_for_days(hours=6, now_ts=now), c_6h)
+
+            c_24h = db.get_totals_by_entity("client", hours=24, now_ts=now)
+            self.assertEqual(
+                c_24h,
+                {
+                    "cli_1": {"rx_bytes": 700, "tx_bytes": 140, "total_bytes": 840, "packets": 0},
+                    "cli_2": {"rx_bytes": 50, "tx_bytes": 10, "total_bytes": 60, "packets": 0},
+                },
+            )
+
+            # hours=9999 clamps to DETAIL_RETENTION_HOURS (includes t_30h, excludes t_too_old)
+            c_max = db.get_totals_by_entity("client", hours=9999, now_ts=now)
+            self.assertEqual(c_max["cli_1"]["rx_bytes"], 1500)
+            self.assertEqual(c_max["cli_1"]["tx_bytes"], 300)
+            self.assertEqual(c_max["cli_1"]["total_bytes"], 1800)
+
+            # hours=None preserves daily_traffic behavior (days=1 = today UTC only; days=30 includes t_too_old)
+            c_day1 = db.get_totals_by_entity("client", days=1, now_ts=now)
+            self.assertEqual(c_day1["cli_1"]["total_bytes"], 360)
+            c_day30 = db.get_totals_by_entity("client", days=30, now_ts=now)
+            self.assertEqual(c_day30["cli_1"]["total_bytes"], 3720)
+            self.assertEqual(db.get_client_totals_for_days(days=30, now_ts=now), c_day30)
+
+            # --- tunnel ---
+            t_1h = db.get_totals_by_entity("tunnel", hours=1, now_ts=now)
+            self.assertEqual(
+                t_1h,
+                {"if_1": {"rx_bytes": 1000, "tx_bytes": 100, "total_bytes": 1100, "packets": 0}},
+            )
+            self.assertEqual(db.get_totals_by_entity("tunnel", hours=0, now_ts=now), t_1h)
+
+            t_6h = db.get_totals_by_entity("tunnel", hours=6, now_ts=now)
+            self.assertEqual(
+                t_6h,
+                {
+                    "if_1": {"rx_bytes": 3000, "tx_bytes": 300, "total_bytes": 3300, "packets": 0},
+                    "if_2": {"rx_bytes": 500, "tx_bytes": 50, "total_bytes": 550, "packets": 0},
+                },
+            )
+
+            t_24h = db.get_totals_by_entity("tunnel", hours=24, now_ts=now)
+            self.assertEqual(t_24h["if_1"]["total_bytes"], 7700)
+            self.assertEqual(t_24h["if_2"]["total_bytes"], 550)
+
+            t_max = db.get_totals_by_entity("tunnel", hours=9999, now_ts=now)
+            self.assertEqual(t_max["if_1"]["total_bytes"], 16500)
+
+            t_day30 = db.get_totals_by_entity("tunnel", days=30, now_ts=now)
+            self.assertEqual(t_day30["if_1"]["total_bytes"], 34100)
+
+            # --- route ---
+            r_1h = db.get_totals_by_entity("route", hours=1, now_ts=now)
+            self.assertEqual(
+                r_1h,
+                {"route_yt": {"rx_bytes": 0, "tx_bytes": 0, "total_bytes": 10_000, "packets": 10}},
+            )
+            self.assertEqual(db.get_totals_by_entity("route", hours=0, now_ts=now), r_1h)
+
+            r_6h = db.get_totals_by_entity("route", hours=6, now_ts=now)
+            self.assertEqual(r_6h["route_yt"]["total_bytes"], 30_000)
+            self.assertEqual(r_6h["route_yt"]["packets"], 30)
+
+            r_24h = db.get_totals_by_entity("route", hours=24, now_ts=now)
+            self.assertEqual(r_24h["route_yt"]["total_bytes"], 70_000)
+            self.assertEqual(r_24h["route_yt"]["packets"], 70)
+
+            r_max = db.get_totals_by_entity("route", hours=9999, now_ts=now)
+            self.assertEqual(r_max["route_yt"]["total_bytes"], 150_000)
+            self.assertEqual(r_max["route_yt"]["packets"], 150)
+
+            # hours=None reads daily_traffic (includes write_point=False "direct" and t_too_old)
+            r_day1 = db.get_totals_by_entity("route", days=1, now_ts=now)
+            self.assertEqual(r_day1["route_yt"]["total_bytes"], 30_000)
+            self.assertEqual(r_day1["direct"], {"rx_bytes": 0, "tx_bytes": 0, "total_bytes": 5_000, "packets": 5})
+            r_day30 = db.get_totals_by_entity("route", days=30, now_ts=now)
+            self.assertEqual(r_day30["route_yt"]["total_bytes"], 310_000)
+            self.assertEqual(r_day30["route_yt"]["packets"], 310)
+
+    def test_get_client_route_totals_sliding_hours_and_hourly_fallback(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = int(datetime(2026, 6, 15, 6, 0, 0, tzinfo=timezone.utc).timestamp())
+            t_30m = now - 30 * 60
+            t_3h = now - 3 * 3600
+            t_12h = now - 12 * 3600
+            t_30h = now - 30 * 3600
+            t_60h = now - 60 * 3600
+            t_100h = now - 100 * 3600
+
+            db.record_client_route_samples_batch(
+                [
+                    (t_30m, "c1", "route_yt", "if_eu_1", 100, 10, 1.5, 0.2),
+                    (t_30m, "c2", "route_yt", "if_eu_1", 50, 5, 0.8, 0.1),
+                    (t_3h, "c1", "route_yt", "if_eu_1", 200, 20, 4.0, 0.5),
+                    (t_12h, "c1", "route_yt", "if_eu_2", 400, 40, 6.0, 0.7),
+                    (t_12h, "c1", "direct", "", 300, 30, 2.0, 0.3),
+                    (t_30h, "c1", "route_yt", "if_eu_1", 800, 80, 7.5, 0.9),
+                ],
+                write_point=True,
+            )
+            # Pre-flush (hourly + daily only) and points older than 48h detail retention
+            db.record_client_route_samples_batch(
+                [
+                    (t_3h, "c1", "route_yt", "if_eu_1", 500, 50, 9.0, 1.2),
+                    (t_60h, "c1", "route_yt", "if_eu_1", 1600, 160, 12.0, 2.5),
+                    (t_60h, "c2", "route_ai", "if_us_1", 2000, 200, 15.0, 3.0),
+                    (t_100h, "c1", "route_yt", "if_eu_1", 3200, 320, 20.0, 4.0),
+                ],
+                write_point=False,
+            )
+
+            # hours=1 and hours=0 (clamped to 1): only t_30m from client_route_points
+            h1 = db.get_client_route_totals(hours=1, now_ts=now)
+            self.assertEqual(
+                h1,
+                [
+                    {
+                        "client_id": "c1",
+                        "direction_id": "route_yt",
+                        "rx_bytes": 100,
+                        "tx_bytes": 10,
+                        "total_bytes": 110,
+                        "max_rx_mbps": 1.5,
+                        "max_tx_mbps": 0.2,
+                    },
+                    {
+                        "client_id": "c2",
+                        "direction_id": "route_yt",
+                        "rx_bytes": 50,
+                        "tx_bytes": 5,
+                        "total_bytes": 55,
+                        "max_rx_mbps": 0.8,
+                        "max_tx_mbps": 0.1,
+                    },
+                ],
+            )
+            self.assertEqual(db.get_client_route_totals(hours=0, now_ts=now), h1)
+
+            # hours=6: t_30m + t_3h from client_route_points (excludes write_point=False)
+            h6 = db.get_client_route_totals(hours=6, now_ts=now)
+            h6_map = {(r["client_id"], r["direction_id"]): r for r in h6}
+            self.assertEqual(h6_map[("c1", "route_yt")]["rx_bytes"], 300)
+            self.assertEqual(h6_map[("c1", "route_yt")]["tx_bytes"], 30)
+            self.assertEqual(h6_map[("c1", "route_yt")]["total_bytes"], 330)
+            self.assertAlmostEqual(h6_map[("c1", "route_yt")]["max_rx_mbps"], 4.0)
+            self.assertAlmostEqual(h6_map[("c1", "route_yt")]["max_tx_mbps"], 0.5)
+            self.assertEqual(h6_map[("c2", "route_yt")]["total_bytes"], 55)
+
+            # client_id filter in raw window
+            h6_c1 = db.get_client_route_totals(client_id="c1", hours=6, now_ts=now)
+            self.assertEqual([r["client_id"] for r in h6_c1], ["c1"])
+
+            # hours=24: includes t_12h (previous UTC day) but excludes t_30h
+            h24 = db.get_client_route_totals(hours=24, now_ts=now)
+            h24_map = {(r["client_id"], r["direction_id"]): r for r in h24}
+            self.assertEqual(h24_map[("c1", "direct")]["total_bytes"], 330)
+            self.assertEqual(h24_map[("c1", "route_yt")]["rx_bytes"], 700)
+            self.assertEqual(h24_map[("c1", "route_yt")]["total_bytes"], 770)
+            self.assertAlmostEqual(h24_map[("c1", "route_yt")]["max_rx_mbps"], 6.0)
+            self.assertEqual(h24_map[("c2", "route_yt")]["total_bytes"], 55)
+
+            # hours=48: still reads client_route_points, now includes t_30h
+            h48 = db.get_client_route_totals(hours=48, now_ts=now)
+            h48_map = {(r["client_id"], r["direction_id"]): r for r in h48}
+            self.assertEqual(h48_map[("c1", "route_yt")]["rx_bytes"], 1500)
+            self.assertAlmostEqual(h48_map[("c1", "route_yt")]["max_rx_mbps"], 7.5)
+
+            # hours=72 (> 48h): reads client_route_hourly (includes write_point=False + t_60h, excludes t_100h)
+            h72 = db.get_client_route_totals(hours=72, now_ts=now)
+            h72_map = {(r["client_id"], r["direction_id"]): r for r in h72}
+            self.assertEqual(h72_map[("c1", "route_yt")]["rx_bytes"], 3600)
+            self.assertEqual(h72_map[("c1", "route_yt")]["tx_bytes"], 360)
+            self.assertEqual(h72_map[("c1", "route_yt")]["total_bytes"], 3960)
+            self.assertAlmostEqual(h72_map[("c1", "route_yt")]["max_rx_mbps"], 12.0)
+            self.assertAlmostEqual(h72_map[("c1", "route_yt")]["max_tx_mbps"], 2.5)
+            self.assertEqual(h72_map[("c1", "direct")]["total_bytes"], 330)
+            self.assertEqual(h72_map[("c2", "route_ai")]["total_bytes"], 2200)
+            self.assertEqual(h72_map[("c2", "route_yt")]["total_bytes"], 55)
+
+            # client_id filter in hourly window (> 48h)
+            h72_c2 = db.get_client_route_totals(client_id="c2", hours=72, now_ts=now)
+            self.assertEqual(
+                [(r["client_id"], r["direction_id"]) for r in h72_c2],
+                [("c2", "route_ai"), ("c2", "route_yt")],
+            )
+
+            # hours=None preserves client_route_daily behavior (includes t_100h)
+            d30 = db.get_client_route_totals(days=30, now_ts=now)
+            d30_map = {(r["client_id"], r["direction_id"]): r for r in d30}
+            self.assertEqual(d30_map[("c1", "route_yt")]["rx_bytes"], 6800)
+            self.assertEqual(d30_map[("c1", "route_yt")]["total_bytes"], 7480)
+            self.assertAlmostEqual(d30_map[("c1", "route_yt")]["max_rx_mbps"], 20.0)
+
+    def test_get_client_route_interface_totals_sliding_hours_and_filters(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = int(datetime(2026, 6, 15, 6, 0, 0, tzinfo=timezone.utc).timestamp())
+            t_30m = now - 30 * 60
+            t_3h = now - 3 * 3600
+            t_12h = now - 12 * 3600
+            t_30h = now - 30 * 3600
+            t_60h = now - 60 * 3600
+            t_100h = now - 100 * 3600
+            t_too_old = now - (CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24 + 10) * 3600
+
+            db.record_client_route_samples_batch(
+                [
+                    (t_30m, "c1", "route_yt", "if_eu_1", 100, 10, 1.5, 0.2),
+                    (t_30m, "c2", "route_yt", "if_eu_1", 50, 5, 0.8, 0.1),
+                    (t_30m, "c1", "direct", "", 25, 5, 0.5, 0.1),
+                    (t_3h, "c1", "route_yt", "if_eu_1", 200, 20, 4.0, 0.5),
+                    (t_3h, "c1", "route_yt", "if_eu_2", 300, 30, 5.0, 0.6),
+                    (t_12h, "c2", "route_ai", "if_eu_1", 400, 40, 6.0, 0.7),
+                    (t_30h, "c1", "route_yt", "if_eu_1", 800, 80, 7.0, 0.8),
+                ],
+                write_point=True,
+            )
+            db.record_client_route_samples_batch(
+                [
+                    (t_3h, "c1", "route_yt", "if_eu_1", 500, 50, 9.5, 1.1),
+                    (t_60h, "c1", "route_yt", "if_eu_1", 1600, 160, 12.0, 2.0),
+                    (t_60h, "c2", "route_ai", "if_us_1", 2000, 200, 14.0, 2.5),
+                    (t_100h, "c1", "route_yt", "if_eu_1", 3200, 320, 22.0, 4.5),
+                    (t_too_old, "c1", "route_yt", "if_eu_1", 9999, 999, 50.0, 10.0),
+                ],
+                write_point=False,
+            )
+
+            # hours=1 with and without exclude_empty_interface
+            h1_all = db.get_client_route_interface_totals(
+                hours=1,
+                exclude_empty_interface=False,
+                now_ts=now,
+            )
+            self.assertEqual(
+                [(r["direction_id"], r["interface_id"]) for r in h1_all],
+                [("direct", ""), ("route_yt", "if_eu_1")],
+            )
+            h1_all_map = {(r["direction_id"], r["interface_id"]): r for r in h1_all}
+            self.assertEqual(h1_all_map[("direct", "")]["total_bytes"], 30)
+            self.assertEqual(h1_all_map[("route_yt", "if_eu_1")]["rx_bytes"], 150)
+            self.assertEqual(h1_all_map[("route_yt", "if_eu_1")]["tx_bytes"], 15)
+            self.assertEqual(h1_all_map[("route_yt", "if_eu_1")]["total_bytes"], 165)
+            self.assertAlmostEqual(h1_all_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 1.5)
+
+            h1_no_empty = db.get_client_route_interface_totals(
+                hours=1,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            self.assertEqual(
+                [(r["direction_id"], r["interface_id"]) for r in h1_no_empty],
+                [("route_yt", "if_eu_1")],
+            )
+            # hours=0 clamps to 1
+            self.assertEqual(
+                db.get_client_route_interface_totals(
+                    hours=0,
+                    exclude_empty_interface=True,
+                    now_ts=now,
+                ),
+                h1_no_empty,
+            )
+
+            # hours=6: t_30m + t_3h (points only)
+            h6 = db.get_client_route_interface_totals(
+                hours=6,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            h6_map = {(r["direction_id"], r["interface_id"]): r for r in h6}
+            self.assertEqual(h6_map[("route_yt", "if_eu_1")]["rx_bytes"], 350)
+            self.assertEqual(h6_map[("route_yt", "if_eu_1")]["total_bytes"], 385)
+            self.assertAlmostEqual(h6_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 4.0)
+            self.assertEqual(h6_map[("route_yt", "if_eu_2")]["rx_bytes"], 300)
+
+            # hours=24 with client_ids / direction_ids / interface_ids filters
+            h24 = db.get_client_route_interface_totals(
+                hours=24,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            self.assertEqual(
+                [(r["direction_id"], r["interface_id"]) for r in h24],
+                [("route_ai", "if_eu_1"), ("route_yt", "if_eu_1"), ("route_yt", "if_eu_2")],
+            )
+            h24_c2 = db.get_client_route_interface_totals(
+                client_ids=["c2"],
+                hours=24,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            h24_c2_map = {(r["direction_id"], r["interface_id"]): r for r in h24_c2}
+            self.assertEqual(h24_c2_map[("route_ai", "if_eu_1")]["rx_bytes"], 400)
+            self.assertEqual(h24_c2_map[("route_yt", "if_eu_1")]["rx_bytes"], 50)
+
+            h24_filtered = db.get_client_route_interface_totals(
+                client_ids=["c1"],
+                direction_ids=["route_yt"],
+                interface_ids=["if_eu_2"],
+                hours=24,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            self.assertEqual(len(h24_filtered), 1)
+            self.assertEqual(h24_filtered[0]["direction_id"], "route_yt")
+            self.assertEqual(h24_filtered[0]["interface_id"], "if_eu_2")
+            self.assertEqual(h24_filtered[0]["rx_bytes"], 300)
+
+            # hours=72 (> 48h): reads client_route_hourly (includes write_point=False & t_60h, excludes t_100h)
+            h72 = db.get_client_route_interface_totals(
+                hours=72,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            h72_map = {(r["direction_id"], r["interface_id"]): r for r in h72}
+            self.assertEqual(
+                set(h72_map.keys()),
+                {
+                    ("route_ai", "if_eu_1"),
+                    ("route_ai", "if_us_1"),
+                    ("route_yt", "if_eu_1"),
+                    ("route_yt", "if_eu_2"),
+                },
+            )
+            self.assertEqual(h72_map[("route_yt", "if_eu_1")]["rx_bytes"], 3250)
+            self.assertEqual(h72_map[("route_yt", "if_eu_1")]["tx_bytes"], 325)
+            self.assertEqual(h72_map[("route_yt", "if_eu_1")]["total_bytes"], 3575)
+            self.assertAlmostEqual(h72_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 12.0)
+            self.assertAlmostEqual(h72_map[("route_yt", "if_eu_1")]["max_tx_mbps"], 2.0)
+            self.assertEqual(h72_map[("route_ai", "if_us_1")]["rx_bytes"], 2000)
+
+            # Filters also apply in hourly branch (> 48h)
+            h72_filtered = db.get_client_route_interface_totals(
+                client_ids=["c2"],
+                interface_ids=["if_us_1"],
+                hours=72,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            self.assertEqual(len(h72_filtered), 1)
+            self.assertEqual(h72_filtered[0]["direction_id"], "route_ai")
+            self.assertEqual(h72_filtered[0]["interface_id"], "if_us_1")
+            self.assertEqual(h72_filtered[0]["rx_bytes"], 2000)
+
+            # Upper clamping at CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24 excludes t_too_old
+            h_max = db.get_client_route_interface_totals(
+                hours=999999,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            h_max_map = {(r["direction_id"], r["interface_id"]): r for r in h_max}
+            self.assertEqual(h_max_map[("route_yt", "if_eu_1")]["rx_bytes"], 6450)
+
+            # hours=None preserves client_route_daily behavior
+            d30 = db.get_client_route_interface_totals(
+                days=30,
+                exclude_empty_interface=True,
+                now_ts=now,
+            )
+            d30_map = {(r["direction_id"], r["interface_id"]): r for r in d30}
+            self.assertEqual(d30_map[("route_yt", "if_eu_1")]["rx_bytes"], 6450)
+            self.assertEqual(d30_map[("route_yt", "if_eu_1")]["total_bytes"], 7095)
+            self.assertAlmostEqual(d30_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 22.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -729,10 +729,20 @@ class MyNetAPIService:
             min_value=1,
             max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
         )
+        hours_opt: int | None = None
+        if self._parse_optional_str_query(ctx.query, "hours") is not None:
+            hours_opt = self._parse_int_query(
+                ctx.query,
+                "hours",
+                24,
+                min_value=1,
+                max_value=DETAIL_RETENTION_HOURS,
+            )
         snapshot = self.health_monitor.get_tunnels_tree_snapshot(
             client_ids=client_ids or None,
             direction_ids=direction_ids or None,
             days=days,
+            hours=hours_opt,
         )
         return APIResponse(status=200, body=snapshot)
 
@@ -744,9 +754,23 @@ class MyNetAPIService:
             min_value=1,
             max_value=DAILY_RETENTION_DAYS,
         )
+        hours_opt: int | None = None
+        if self._parse_optional_str_query(ctx.query, "hours") is not None:
+            hours_opt = self._parse_int_query(
+                ctx.query,
+                "hours",
+                24,
+                min_value=1,
+                max_value=DETAIL_RETENTION_HOURS,
+            )
         return APIResponse(
             status=200,
-            body={"clients": self.health_monitor.get_clients_snapshot(days=days)},
+            body={
+                "clients": self.health_monitor.get_clients_snapshot(
+                    days=days,
+                    hours=hours_opt,
+                )
+            },
         )
 
     def _handle_metrics_routes(self, ctx: RequestContext) -> APIResponse:
@@ -765,10 +789,20 @@ class MyNetAPIService:
             min_value=1,
             max_value=CLIENT_ROUTE_DAILY_RETENTION_DAYS,
         )
+        hours_opt: int | None = None
+        if self._parse_optional_str_query(ctx.query, "hours") is not None:
+            hours_opt = self._parse_int_query(
+                ctx.query,
+                "hours",
+                24,
+                min_value=1,
+                max_value=CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24,
+            )
         single_client_id = client_ids[0] if len(client_ids) == 1 else None
         items = self.health_monitor.get_client_routes_snapshot(
             client_id=single_client_id,
             days=days,
+            hours=hours_opt,
         )
         if len(client_ids) > 1:
             client_id_set = set(client_ids)
@@ -782,7 +816,8 @@ class MyNetAPIService:
                 "client_id": single_client_id,
                 "client_ids": client_ids,
                 "direction_ids": direction_ids,
-                "days": days,
+                "days": None if hours_opt is not None else days,
+                "hours": hours_opt,
                 "items": items,
             },
         )
@@ -1225,10 +1260,19 @@ class MyNetAPIService:
             min_value=1,
             max_value=DAILY_RETENTION_DAYS,
         )
+        hours_opt: int | None = None
+        if self._parse_optional_str_query(ctx.query, "hours") is not None:
+            hours_opt = self._parse_int_query(
+                ctx.query,
+                "hours",
+                24,
+                min_value=1,
+                max_value=DETAIL_RETENTION_HOURS,
+            )
         store_clients = self.store.list_clients()
         metrics_by_id: dict[str, dict[str, Any]] = {
             str(item["id"]): item
-            for item in self.health_monitor.get_clients_snapshot(days=days)
+            for item in self.health_monitor.get_clients_snapshot(days=days, hours=hours_opt)
             if isinstance(item.get("id"), str)
         }
 

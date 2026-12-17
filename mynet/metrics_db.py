@@ -1299,33 +1299,81 @@ class MetricsDB:
         entity_type: str,
         *,
         days: int = 30,
+        hours: int | None = None,
         now_ts: int | None = None,
     ) -> dict[str, dict[str, int]]:
-        """Return summed daily traffic totals grouped by entity_id."""
+        """Return summed traffic totals grouped by entity_id (daily or sliding hours)."""
         if entity_type not in VALID_ENTITY_TYPES:
             raise ValueError(
                 f"Invalid entity_type {entity_type!r}; expected one of {VALID_ENTITY_TYPES}"
             )
         now = int(time.time()) if now_ts is None else int(now_ts)
-        clamped_days = self._clamp_days(days)
-        since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
 
-        with self._lock:
-            rows = self._conn.execute(
+        if hours is not None:
+            clamped_hours = self._clamp_hours(hours)
+            since_ts = now - clamped_hours * 3600
+            if entity_type == "tunnel":
+                sql = """
+                    SELECT
+                        interface_id AS entity_id,
+                        COALESCE(SUM(rx_bytes_delta), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes_delta), 0) AS tx_bytes,
+                        COALESCE(SUM(rx_bytes_delta + tx_bytes_delta), 0) AS total_bytes,
+                        0 AS packets
+                    FROM tunnel_points
+                    WHERE ts >= ?
+                    GROUP BY interface_id
+                    ORDER BY interface_id ASC
                 """
-                SELECT
-                    entity_id,
-                    COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
-                    COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
-                    COALESCE(SUM(total_bytes), 0) AS total_bytes,
-                    COALESCE(SUM(packets), 0) AS packets
-                FROM daily_traffic
-                WHERE entity_type = ? AND day >= ?
-                GROUP BY entity_id
-                ORDER BY entity_id ASC
-                """,
-                (entity_type, since_day),
-            ).fetchall()
+            elif entity_type == "client":
+                sql = """
+                    SELECT
+                        client_id AS entity_id,
+                        COALESCE(SUM(rx_bytes_delta), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes_delta), 0) AS tx_bytes,
+                        COALESCE(SUM(rx_bytes_delta + tx_bytes_delta), 0) AS total_bytes,
+                        0 AS packets
+                    FROM client_points
+                    WHERE ts >= ?
+                    GROUP BY client_id
+                    ORDER BY client_id ASC
+                """
+            else:  # route
+                sql = """
+                    SELECT
+                        direction_id AS entity_id,
+                        0 AS rx_bytes,
+                        0 AS tx_bytes,
+                        COALESCE(SUM(bytes_delta), 0) AS total_bytes,
+                        COALESCE(SUM(packets_delta), 0) AS packets
+                    FROM route_points
+                    WHERE ts >= ?
+                    GROUP BY direction_id
+                    ORDER BY direction_id ASC
+                """
+
+            with self._lock:
+                rows = self._conn.execute(sql, (since_ts,)).fetchall()
+        else:
+            clamped_days = self._clamp_days(days)
+            since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
+
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT
+                        entity_id,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(SUM(packets), 0) AS packets
+                    FROM daily_traffic
+                    WHERE entity_type = ? AND day >= ?
+                    GROUP BY entity_id
+                    ORDER BY entity_id ASC
+                    """,
+                    (entity_type, since_day),
+                ).fetchall()
 
         return {
             str(row["entity_id"]): {
@@ -1341,47 +1389,105 @@ class MetricsDB:
         self,
         *,
         days: int = 30,
+        hours: int | None = None,
         now_ts: int | None = None,
     ) -> dict[str, dict[str, int]]:
-        """Return summed daily traffic totals grouped by client_id."""
-        return self.get_totals_by_entity("client", days=days, now_ts=now_ts)
+        """Return summed traffic totals grouped by client_id."""
+        return self.get_totals_by_entity("client", days=days, hours=hours, now_ts=now_ts)
 
     def get_client_route_totals(
         self,
         *,
         client_id: str | None = None,
         days: int = 30,
+        hours: int | None = None,
         now_ts: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return summed client x direction traffic totals from ``client_route_daily``."""
+        """Return summed client x direction traffic totals (daily or sliding hours)."""
         now = int(time.time()) if now_ts is None else int(now_ts)
-        clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
-        since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
 
-        clauses = ["day >= ?"]
-        params: list[Any] = [since_day]
-        if client_id is not None:
-            clauses.append("client_id = ?")
-            params.append(client_id)
+        if hours is not None:
+            clamped_hours = max(1, min(CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24, int(hours)))
+            since_ts = now - clamped_hours * 3600
+            if clamped_hours <= CLIENT_ROUTE_DETAIL_RETENTION_HOURS:
+                clauses = ["ts >= ?"]
+                params: list[Any] = [since_ts]
+                if client_id is not None:
+                    clauses.append("client_id = ?")
+                    params.append(client_id)
 
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT
-                    client_id,
-                    direction_id,
-                    COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
-                    COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
-                    COALESCE(SUM(total_bytes), 0) AS total_bytes,
-                    COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
-                    COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
-                FROM client_route_daily
-                WHERE {' AND '.join(clauses)}
-                GROUP BY client_id, direction_id
-                ORDER BY client_id ASC, direction_id ASC
-                """,
-                params,
-            ).fetchall()
+                with self._lock:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT
+                            client_id,
+                            direction_id,
+                            COALESCE(SUM(rx_bytes_delta), 0) AS rx_bytes,
+                            COALESCE(SUM(tx_bytes_delta), 0) AS tx_bytes,
+                            COALESCE(SUM(rx_bytes_delta + tx_bytes_delta), 0) AS total_bytes,
+                            COALESCE(MAX(rx_mbps), 0.0) AS max_rx_mbps,
+                            COALESCE(MAX(tx_mbps), 0.0) AS max_tx_mbps
+                        FROM client_route_points
+                        WHERE {' AND '.join(clauses)}
+                        GROUP BY client_id, direction_id
+                        ORDER BY client_id ASC, direction_id ASC
+                        """,
+                        params,
+                    ).fetchall()
+            else:
+                since_hour = utc_hour_ts(since_ts)
+                clauses = ["hour_ts >= ?"]
+                params = [since_hour]
+                if client_id is not None:
+                    clauses.append("client_id = ?")
+                    params.append(client_id)
+
+                with self._lock:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT
+                            client_id,
+                            direction_id,
+                            COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                            COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                            COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                            COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
+                            COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
+                        FROM client_route_hourly
+                        WHERE {' AND '.join(clauses)}
+                        GROUP BY client_id, direction_id
+                        ORDER BY client_id ASC, direction_id ASC
+                        """,
+                        params,
+                    ).fetchall()
+        else:
+            clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
+            since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
+
+            clauses = ["day >= ?"]
+            params = [since_day]
+            if client_id is not None:
+                clauses.append("client_id = ?")
+                params.append(client_id)
+
+            with self._lock:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        client_id,
+                        direction_id,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
+                        COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
+                    FROM client_route_daily
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY client_id, direction_id
+                    ORDER BY client_id ASC, direction_id ASC
+                    """,
+                    params,
+                ).fetchall()
 
         return [
             {
@@ -1652,44 +1758,105 @@ class MetricsDB:
         direction_ids: Sequence[str] | None = None,
         interface_ids: Sequence[str] | None = None,
         days: int = 30,
+        hours: int | None = None,
         exclude_empty_interface: bool = False,
         now_ts: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return summed direction x interface traffic totals from ``client_route_daily``."""
+        """Return summed direction x interface traffic totals (daily or sliding hours)."""
         now = int(time.time()) if now_ts is None else int(now_ts)
-        clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
-        since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
 
         filter_clients = _normalize_id_filter(None, client_ids)
         filter_dirs = _normalize_id_filter(None, direction_ids)
         filter_ifaces = _normalize_id_filter(None, interface_ids)
 
-        clauses = ["day >= ?"]
-        params: list[Any] = [since_day]
-        _append_id_filter_clause(clauses, params, "client_id", filter_clients)
-        _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
-        _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
-        if exclude_empty_interface:
-            clauses.append("interface_id != ''")
+        if hours is not None:
+            clamped_hours = max(1, min(CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24, int(hours)))
+            since_ts = now - clamped_hours * 3600
+            if clamped_hours <= CLIENT_ROUTE_DETAIL_RETENTION_HOURS:
+                clauses = ["ts >= ?"]
+                params: list[Any] = [since_ts]
+                _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+                _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+                _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+                if exclude_empty_interface:
+                    clauses.append("interface_id != ''")
 
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT
-                    direction_id,
-                    interface_id,
-                    COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
-                    COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
-                    COALESCE(SUM(total_bytes), 0) AS total_bytes,
-                    COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
-                    COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
-                FROM client_route_daily
-                WHERE {' AND '.join(clauses)}
-                GROUP BY direction_id, interface_id
-                ORDER BY direction_id ASC, interface_id ASC
-                """,
-                params,
-            ).fetchall()
+                with self._lock:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT
+                            direction_id,
+                            interface_id,
+                            COALESCE(SUM(rx_bytes_delta), 0) AS rx_bytes,
+                            COALESCE(SUM(tx_bytes_delta), 0) AS tx_bytes,
+                            COALESCE(SUM(rx_bytes_delta + tx_bytes_delta), 0) AS total_bytes,
+                            COALESCE(MAX(rx_mbps), 0.0) AS max_rx_mbps,
+                            COALESCE(MAX(tx_mbps), 0.0) AS max_tx_mbps
+                        FROM client_route_points
+                        WHERE {' AND '.join(clauses)}
+                        GROUP BY direction_id, interface_id
+                        ORDER BY direction_id ASC, interface_id ASC
+                        """,
+                        params,
+                    ).fetchall()
+            else:
+                since_hour = utc_hour_ts(since_ts)
+                clauses = ["hour_ts >= ?"]
+                params = [since_hour]
+                _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+                _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+                _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+                if exclude_empty_interface:
+                    clauses.append("interface_id != ''")
+
+                with self._lock:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT
+                            direction_id,
+                            interface_id,
+                            COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                            COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                            COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                            COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
+                            COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
+                        FROM client_route_hourly
+                        WHERE {' AND '.join(clauses)}
+                        GROUP BY direction_id, interface_id
+                        ORDER BY direction_id ASC, interface_id ASC
+                        """,
+                        params,
+                    ).fetchall()
+        else:
+            clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
+            since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
+
+            clauses = ["day >= ?"]
+            params = [since_day]
+            _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+            _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+            _append_id_filter_clause(clauses, params, "interface_id", filter_ifaces)
+            if exclude_empty_interface:
+                clauses.append("interface_id != ''")
+
+            with self._lock:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        direction_id,
+                        interface_id,
+                        COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                        COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                        COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                        COALESCE(MAX(max_rx_mbps), 0.0) AS max_rx_mbps,
+                        COALESCE(MAX(max_tx_mbps), 0.0) AS max_tx_mbps
+                    FROM client_route_daily
+                    WHERE {' AND '.join(clauses)}
+                    GROUP BY direction_id, interface_id
+                    ORDER BY direction_id ASC, interface_id ASC
+                    """,
+                    params,
+                ).fetchall()
 
         return [
             {

@@ -19,6 +19,8 @@ from mynet.docker_amnezia import AmneziaDockerClient, _extract_first_ipv4
 from mynet.env import EnvConfig
 from mynet.metrics_db import (
     CLIENT_ROUTE_DAILY_RETENTION_DAYS,
+    CLIENT_ROUTE_HOURLY_RETENTION_DAYS,
+    DETAIL_RETENTION_HOURS,
     MetricsDB,
     bytes_delta_to_mbps,
     compute_counter_delta,
@@ -2049,11 +2051,15 @@ class HealthMonitor:
         client_ids: Sequence[str] | None = None,
         direction_ids: Sequence[str] | None = None,
         days: int = 30,
+        hours: int | None = None,
     ) -> dict[str, Any]:
         """Return hierarchical Table -> Tunnels (+ Unassigned) snapshot with 3D traffic filtering."""
         settings = self._store.get_snapshot()
         now_ts = int(self._time_fn())
         clamped_days = max(1, min(CLIENT_ROUTE_DAILY_RETENTION_DAYS, int(days)))
+        effective_hours: int | None = (
+            max(1, min(DETAIL_RETENTION_HOURS, int(hours))) if hours is not None else None
+        )
 
         filter_clients = self._normalize_id_sequence(client_ids)
         filter_dirs = self._normalize_id_sequence(direction_ids)
@@ -2066,6 +2072,7 @@ class HealthMonitor:
         physical_totals = self._metrics_db.get_totals_by_entity(
             "tunnel",
             days=clamped_days,
+            hours=effective_hours,
             now_ts=now_ts,
         )
 
@@ -2139,6 +2146,7 @@ class HealthMonitor:
             client_ids=filter_clients or None,
             direction_ids=filter_dirs or None,
             days=clamped_days,
+            hours=effective_hours,
             exclude_empty_interface=True,
             now_ts=now_ts,
         )
@@ -2367,7 +2375,8 @@ class HealthMonitor:
         )
 
         return {
-            "days": clamped_days,
+            "days": None if effective_hours is not None else clamped_days,
+            "hours": effective_hours,
             "client_ids": filter_clients,
             "direction_ids": filter_dirs,
             "has_filter": has_filter,
@@ -2375,10 +2384,23 @@ class HealthMonitor:
             "unassigned": unassigned_node,
         }
 
-    def get_clients_snapshot(self, *, days: int = 30) -> list[dict[str, Any]]:
-        """Return runtime snapshots for client devices enriched with N-day traffic totals."""
+    def get_clients_snapshot(
+        self,
+        *,
+        days: int = 30,
+        hours: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return runtime snapshots for client devices enriched with daily or sliding-hour traffic totals."""
         now_ts = int(self._time_fn())
-        totals = self._metrics_db.get_totals_by_entity("client", days=days, now_ts=now_ts)
+        effective_hours: int | None = (
+            max(1, min(DETAIL_RETENTION_HOURS, int(hours))) if hours is not None else None
+        )
+        totals = self._metrics_db.get_totals_by_entity(
+            "client",
+            days=days,
+            hours=effective_hours,
+            now_ts=now_ts,
+        )
 
         with self._state_lock:
             result = copy.deepcopy(self._clients_snapshot)
@@ -2420,14 +2442,21 @@ class HealthMonitor:
         *,
         client_id: str | None = None,
         days: int = 30,
+        hours: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return per-(client, direction) live speed and N-day traffic breakdown."""
+        """Return per-(client, direction) live speed and daily or sliding-hour traffic breakdown."""
         now_ts = int(self._time_fn())
         clean_client_id = client_id.strip() if isinstance(client_id, str) and client_id.strip() else None
+        effective_hours: int | None = (
+            max(1, min(CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 24, int(hours)))
+            if hours is not None
+            else None
+        )
 
         db_totals = self._metrics_db.get_client_route_totals(
             client_id=clean_client_id,
             days=days,
+            hours=effective_hours,
             now_ts=now_ts,
         )
         totals_by_key: dict[tuple[str, str], dict[str, Any]] = {

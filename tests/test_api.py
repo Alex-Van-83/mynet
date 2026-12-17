@@ -3062,6 +3062,262 @@ class TestMyNetAPI(unittest.TestCase):
         self.assertEqual(r_bad_gran.status, 400)
         self.assertEqual(r_bad_gran.json()["code"], "INVALID_QUERY_PARAM")
 
+    def test_summary_metrics_endpoints_hours_parameter_clamping_and_validation(self) -> None:
+        _, cookie = self._login()
+
+        if_main_id = self.iface_online["id"]
+        if_unassigned_id = self.iface_disabled["id"]
+        tbl_nl = self.store.create_table(
+            name="NL Pool",
+            interface_ids=[if_main_id],
+        )
+        r_yt, _ = self.store.create_route(
+            name="YouTube",
+            priority=10.0,
+            action="table",
+            table_id=tbl_nl["id"],
+        )
+
+        self.health_monitor.run_once()
+
+        t_30m = self.now_ts - 30 * 60
+        t_3h = self.now_ts - 3 * 3600
+        t_12h = self.now_ts - 12 * 3600
+        t_5d = self.now_ts - 5 * 86400
+        t_20d = self.now_ts - 20 * 86400
+
+        # Seed unassigned tunnel samples
+        for ts_val, rx_b, tx_b in (
+            (t_30m, 1_000, 200),
+            (t_3h, 2_000, 400),
+            (t_12h, 4_000, 800),
+            (t_5d, 8_000, 1_600),
+            (t_20d, 16_000, 3_200),
+        ):
+            self.metrics_db.record_tunnel_sample(
+                ts_val,
+                if_unassigned_id,
+                status="DISABLED",
+                handshake_age_sec=None,
+                rtt_ms=None,
+                packet_loss_pct=None,
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+            )
+
+        # Seed client samples
+        for ts_val, rx_b, tx_b in (
+            (t_30m, 500, 100),
+            (t_3h, 1_500, 300),
+            (t_12h, 3_000, 600),
+            (t_20d, 10_000, 2_000),
+        ):
+            self.metrics_db.record_client_sample(
+                ts_val,
+                "cli_alice",
+                online=True,
+                handshake_age_sec=10,
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+            )
+
+        # Seed 3D client-route-interface samples
+        self.metrics_db.record_client_route_samples_batch(
+            [
+                (t_30m, "cli_alice", r_yt["id"], if_main_id, 10_000, 1_000, 1.0, 0.1),
+                (t_3h, "cli_alice", r_yt["id"], if_main_id, 20_000, 2_000, 1.5, 0.2),
+                (t_12h, "cli_alice", r_yt["id"], if_main_id, 40_000, 4_000, 2.0, 0.3),
+                (t_5d, "cli_alice", r_yt["id"], if_main_id, 80_000, 8_000, 2.5, 0.4),
+                (t_20d, "cli_alice", r_yt["id"], if_main_id, 160_000, 16_000, 3.0, 0.5),
+            ],
+            write_point=True,
+        )
+
+        # 1. GET /api/metrics/tunnels-tree
+        tt_1h = self._request("GET", "/api/metrics/tunnels-tree?hours=1", cookie=cookie)
+        self.assertEqual(tt_1h.status, 200)
+        b_tt_1h = tt_1h.json()
+        self.assertEqual(b_tt_1h["hours"], 1)
+        self.assertIsNone(b_tt_1h["days"])
+        self.assertEqual({t["id"]: t for t in b_tt_1h["tables"]}[tbl_nl["id"]]["rx_bytes"], 10_000)
+        self.assertEqual(b_tt_1h["unassigned"]["rx_bytes"], 1_000)
+
+        tt_6h = self._request("GET", "/api/metrics/tunnels-tree?hours=6", cookie=cookie)
+        self.assertEqual(tt_6h.status, 200)
+        b_tt_6h = tt_6h.json()
+        self.assertEqual(b_tt_6h["hours"], 6)
+        self.assertIsNone(b_tt_6h["days"])
+        self.assertEqual({t["id"]: t for t in b_tt_6h["tables"]}[tbl_nl["id"]]["rx_bytes"], 30_000)
+        self.assertEqual(b_tt_6h["unassigned"]["rx_bytes"], 3_000)
+
+        tt_24h = self._request("GET", "/api/metrics/tunnels-tree?hours=24", cookie=cookie)
+        self.assertEqual(tt_24h.status, 200)
+        b_tt_24h = tt_24h.json()
+        self.assertEqual(b_tt_24h["hours"], 24)
+        self.assertIsNone(b_tt_24h["days"])
+        self.assertEqual({t["id"]: t for t in b_tt_24h["tables"]}[tbl_nl["id"]]["rx_bytes"], 70_000)
+        self.assertEqual(b_tt_24h["unassigned"]["rx_bytes"], 7_000)
+
+        # Clamping hours=9999 -> 240 and hours=0 -> 1
+        tt_max = self._request("GET", "/api/metrics/tunnels-tree?hours=9999", cookie=cookie)
+        self.assertEqual(tt_max.status, 200)
+        self.assertEqual(tt_max.json()["hours"], 240)
+        self.assertIsNone(tt_max.json()["days"])
+        self.assertEqual(
+            {t["id"]: t for t in tt_max.json()["tables"]}[tbl_nl["id"]]["rx_bytes"],
+            150_000,
+        )
+
+        tt_min = self._request("GET", "/api/metrics/tunnels-tree?hours=0", cookie=cookie)
+        self.assertEqual(tt_min.status, 200)
+        self.assertEqual(tt_min.json()["hours"], 1)
+
+        # Backwards compatibility: days without hours keeps days int and hours None
+        tt_30d = self._request("GET", "/api/metrics/tunnels-tree?days=30", cookie=cookie)
+        self.assertEqual(tt_30d.status, 200)
+        self.assertEqual(tt_30d.json()["days"], 30)
+        self.assertIsNone(tt_30d.json()["hours"])
+        self.assertEqual(
+            {t["id"]: t for t in tt_30d.json()["tables"]}[tbl_nl["id"]]["rx_bytes"],
+            310_000,
+        )
+
+        # Priority: hours wins over days, while invalid days still returns 400
+        tt_both = self._request("GET", "/api/metrics/tunnels-tree?days=30&hours=1", cookie=cookie)
+        self.assertEqual(tt_both.status, 200)
+        self.assertEqual(tt_both.json()["hours"], 1)
+        self.assertIsNone(tt_both.json()["days"])
+        self.assertEqual(
+            {t["id"]: t for t in tt_both.json()["tables"]}[tbl_nl["id"]]["rx_bytes"],
+            10_000,
+        )
+
+        tt_bad_h = self._request("GET", "/api/metrics/tunnels-tree?hours=bad", cookie=cookie)
+        self.assertEqual(tt_bad_h.status, 400)
+        self.assertEqual(tt_bad_h.json()["code"], "INVALID_QUERY_PARAM")
+
+        tt_bad_d = self._request("GET", "/api/metrics/tunnels-tree?days=bad&hours=1", cookie=cookie)
+        self.assertEqual(tt_bad_d.status, 400)
+        self.assertEqual(tt_bad_d.json()["code"], "INVALID_QUERY_PARAM")
+
+        # 2. GET /api/clients and GET /api/metrics/clients
+        for endpoint in ("/api/clients", "/api/metrics/clients"):
+            with self.subTest(endpoint=endpoint):
+                r_1h = self._request("GET", f"{endpoint}?hours=1", cookie=cookie)
+                self.assertEqual(r_1h.status, 200)
+                alice_1h = {c["id"]: c for c in r_1h.json()["clients"]}["cli_alice"]
+                self.assertEqual(alice_1h["total_rx_bytes"], 500)
+                self.assertEqual(alice_1h["total_tx_bytes"], 100)
+                self.assertEqual(alice_1h["total_bytes"], 600)
+
+                r_6h = self._request("GET", f"{endpoint}?hours=6", cookie=cookie)
+                self.assertEqual(r_6h.status, 200)
+                alice_6h = {c["id"]: c for c in r_6h.json()["clients"]}["cli_alice"]
+                self.assertEqual(alice_6h["total_rx_bytes"], 2_000)
+                self.assertEqual(alice_6h["total_tx_bytes"], 400)
+                self.assertEqual(alice_6h["total_bytes"], 2_400)
+
+                r_24h = self._request("GET", f"{endpoint}?hours=24", cookie=cookie)
+                self.assertEqual(r_24h.status, 200)
+                alice_24h = {c["id"]: c for c in r_24h.json()["clients"]}["cli_alice"]
+                self.assertEqual(alice_24h["total_rx_bytes"], 5_000)
+                self.assertEqual(alice_24h["total_tx_bytes"], 1_000)
+                self.assertEqual(alice_24h["total_bytes"], 6_000)
+
+                # Clamping hours=9999 -> 240 (excludes 20d sample)
+                r_max = self._request("GET", f"{endpoint}?hours=9999", cookie=cookie)
+                self.assertEqual(r_max.status, 200)
+                alice_max = {c["id"]: c for c in r_max.json()["clients"]}["cli_alice"]
+                self.assertEqual(alice_max["total_rx_bytes"], 5_000)
+
+                # Clamping hours=0 -> 1
+                r_min = self._request("GET", f"{endpoint}?hours=0", cookie=cookie)
+                self.assertEqual(r_min.status, 200)
+                alice_min = {c["id"]: c for c in r_min.json()["clients"]}["cli_alice"]
+                self.assertEqual(alice_min["total_rx_bytes"], 500)
+
+                # Invalid hours -> 400 INVALID_QUERY_PARAM
+                r_bad = self._request("GET", f"{endpoint}?hours=bad", cookie=cookie)
+                self.assertEqual(r_bad.status, 400)
+                self.assertEqual(r_bad.json()["code"], "INVALID_QUERY_PARAM")
+
+        # 3. GET /api/metrics/client-routes
+        cr_1h = self._request(
+            "GET",
+            f"/api/metrics/client-routes?client_id=cli_alice&direction_id={r_yt['id']}&hours=1",
+            cookie=cookie,
+        )
+        self.assertEqual(cr_1h.status, 200)
+        b_cr_1h = cr_1h.json()
+        self.assertEqual(b_cr_1h["hours"], 1)
+        self.assertIsNone(b_cr_1h["days"])
+        self.assertEqual(len(b_cr_1h["items"]), 1)
+        self.assertEqual(b_cr_1h["items"][0]["rx_bytes"], 10_000)
+        self.assertEqual(b_cr_1h["items"][0]["tx_bytes"], 1_000)
+
+        cr_6h = self._request(
+            "GET",
+            f"/api/metrics/client-routes?client_id=cli_alice&direction_id={r_yt['id']}&hours=6",
+            cookie=cookie,
+        )
+        self.assertEqual(cr_6h.status, 200)
+        b_cr_6h = cr_6h.json()
+        self.assertEqual(b_cr_6h["hours"], 6)
+        self.assertIsNone(b_cr_6h["days"])
+        self.assertEqual(b_cr_6h["items"][0]["rx_bytes"], 30_000)
+        self.assertEqual(b_cr_6h["items"][0]["tx_bytes"], 3_000)
+
+        cr_24h = self._request(
+            "GET",
+            f"/api/metrics/client-routes?client_id=cli_alice&direction_id={r_yt['id']}&hours=24",
+            cookie=cookie,
+        )
+        self.assertEqual(cr_24h.status, 200)
+        b_cr_24h = cr_24h.json()
+        self.assertEqual(b_cr_24h["hours"], 24)
+        self.assertIsNone(b_cr_24h["days"])
+        self.assertEqual(b_cr_24h["items"][0]["rx_bytes"], 70_000)
+        self.assertEqual(b_cr_24h["items"][0]["tx_bytes"], 7_000)
+
+        # Clamping hours=9999 -> 2160 (90d hourly retention includes 20d sample)
+        cr_max = self._request(
+            "GET",
+            f"/api/metrics/client-routes?client_id=cli_alice&direction_id={r_yt['id']}&hours=9999",
+            cookie=cookie,
+        )
+        self.assertEqual(cr_max.status, 200)
+        b_cr_max = cr_max.json()
+        self.assertEqual(b_cr_max["hours"], 2160)
+        self.assertIsNone(b_cr_max["days"])
+        self.assertEqual(b_cr_max["items"][0]["rx_bytes"], 310_000)
+
+        # Clamping hours=0 -> 1
+        cr_min = self._request(
+            "GET",
+            f"/api/metrics/client-routes?client_id=cli_alice&direction_id={r_yt['id']}&hours=0",
+            cookie=cookie,
+        )
+        self.assertEqual(cr_min.status, 200)
+        self.assertEqual(cr_min.json()["hours"], 1)
+        self.assertIsNone(cr_min.json()["days"])
+
+        # Backwards compatibility: days=7 -> days=7, hours=None
+        cr_7d = self._request(
+            "GET",
+            f"/api/metrics/client-routes?client_id=cli_alice&direction_id={r_yt['id']}&days=7",
+            cookie=cookie,
+        )
+        self.assertEqual(cr_7d.status, 200)
+        b_cr_7d = cr_7d.json()
+        self.assertEqual(b_cr_7d["days"], 7)
+        self.assertIsNone(b_cr_7d["hours"])
+        self.assertEqual(b_cr_7d["items"][0]["rx_bytes"], 150_000)
+
+        # Invalid hours -> 400 INVALID_QUERY_PARAM
+        cr_bad = self._request("GET", "/api/metrics/client-routes?hours=bad", cookie=cookie)
+        self.assertEqual(cr_bad.status, 400)
+        self.assertEqual(cr_bad.json()["code"], "INVALID_QUERY_PARAM")
+
 
 if __name__ == "__main__":
     unittest.main()

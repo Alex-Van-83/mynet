@@ -959,6 +959,134 @@ assert.equal(computeDefaultPriority(broken, {{ action: 'table', isCatchAll: true
                 f"В webui/css/styles.css отсутствует стиль '{marker}'",
             )
 
+    def test_dashboard_hourly_summary_windows_and_default_1h_contract(self) -> None:
+        dashboard_js = (WEBUI_DIR / "js" / "views" / "dashboard.js").read_text(encoding="utf-8")
+        dashboard_clean = _strip_js_comments(dashboard_js)
+
+        # 1. Начальное окно state.hours равно 1 (1ч по умолчанию)
+        state_match = re.search(
+            r"const\s+state\s*=\s*\{(?P<body>[\s\S]*?)\};",
+            dashboard_clean,
+        )
+        self.assertIsNotNone(
+            state_match,
+            "В webui/js/views/dashboard.js должно быть объявлено начальное состояние const state = { ... }",
+        )
+        assert state_match is not None
+        self.assertRegex(
+            state_match.group("body"),
+            r"\bhours\s*:\s*1\b",
+            "Начальное состояние Дашборда в webui/js/views/dashboard.js должно иметь hours: 1 (дефолт 1ч)",
+        )
+
+        # 2. Вспомогательная buildSummaryPeriodQuery передаёт hours при <= 48 и используется в сводных запросах
+        helper_match = re.search(
+            r"function\s+buildSummaryPeriodQuery\s*\([^)]*\)\s*\{(?P<body>[\s\S]*?)\n\}",
+            dashboard_clean,
+        )
+        self.assertIsNotNone(
+            helper_match,
+            "В webui/js/views/dashboard.js должна быть определена функция buildSummaryPeriodQuery",
+        )
+        assert helper_match is not None
+        self.assertRegex(
+            helper_match.group("body"),
+            r"requestedHours\s*<=\s*48[\s\S]*?\{\s*hours\s*:\s*requestedHours\s*\}[\s\S]*?\{\s*days\s*:\s*activeDays\s*\}",
+            "buildSummaryPeriodQuery должна передавать { hours: requestedHours } при <= 48 и { days: activeDays } для более длинных окон",
+        )
+        self.assertRegex(
+            dashboard_clean,
+            r"summaryParams\s*:\s*\{[\s\S]*?\.\.\.buildSummaryPeriodQuery\(\s*requestedHours\s*,\s*activeDays\s*\)",
+            "summaryParams для /api/metrics/client-routes должен использовать buildSummaryPeriodQuery",
+        )
+        self.assertRegex(
+            dashboard_clean,
+            r"treeParams\s*:\s*\{[\s\S]*?\.\.\.buildSummaryPeriodQuery\(\s*requestedHours\s*,\s*activeDays\s*\)",
+            "treeParams для /api/metrics/tunnels-tree должен использовать buildSummaryPeriodQuery",
+        )
+        self.assertRegex(
+            dashboard_clean,
+            r"api\s*\.\s*listClients\(\s*buildSummaryPeriodQuery\(\s*requestedHours\s*,\s*activeDays\s*\)\s*\)",
+            "api.listClients на Дашборде должен использовать buildSummaryPeriodQuery",
+        )
+
+        # 3. Бейдж периода для графика ресурсов входного сервера и отображение лимита 10д (макс.)
+        self.assertRegex(
+            dashboard_clean,
+            r"const\s+DETAIL_RETENTION_HOURS\s*=\s*240\s*;",
+            "В webui/js/views/dashboard.js должна быть константа DETAIL_RETENTION_HOURS = 240",
+        )
+        self.assertIn(
+            "data-system-period-badge",
+            dashboard_js,
+            "В webui/js/views/dashboard.js должен быть бейдж data-system-period-badge",
+        )
+        sys_chart_match = re.search(
+            r"function\s+renderSystemChart\s*\(\s*\)\s*\{(?P<body>[\s\S]*?)\n  \}",
+            dashboard_clean,
+        )
+        self.assertIsNotNone(
+            sys_chart_match,
+            "В webui/js/views/dashboard.js должна быть функция renderSystemChart()",
+        )
+        assert sys_chart_match is not None
+        sys_body = sys_chart_match.group("body")
+        self.assertIn("data-system-period-badge", sys_body)
+        self.assertIn("DETAIL_RETENTION_HOURS", sys_body)
+        self.assertRegex(
+            sys_body,
+            r"За\s+\$\{maxDays\}д\s+\(макс\.\)|За\s+10д\s+\(макс\.\)",
+            "renderSystemChart должна отображать бейдж лимита «За 10д (макс.)» при превышении DETAIL_RETENTION_HOURS",
+        )
+
+        # 4. Динамические подписи периода используют rangeCfg.label, а не жёсткий тернарник activeDays === 1 ? 'За 24ч'
+        self.assertNotIn(
+            "activeDays === 1 ? 'За 24ч'",
+            dashboard_js,
+            "В dashboard.js не должно оставаться жёсткой подписи activeDays === 1 ? 'За 24ч'",
+        )
+        self.assertNotIn(
+            'activeDays === 1 ? "За 24ч"',
+            dashboard_js,
+            'В dashboard.js не должно оставаться жёсткой подписи activeDays === 1 ? "За 24ч"',
+        )
+        for fn_name in (
+            "renderTunnelsSection",
+            "renderActiveClientsSection",
+            "renderRoutesBreakdown",
+        ):
+            with self.subTest(function=fn_name):
+                fn_match = re.search(
+                    rf"function\s+{fn_name}\s*\(\s*\)\s*\{{(?P<body>[\s\S]*?)\n  \}}",
+                    dashboard_clean,
+                )
+                self.assertIsNotNone(
+                    fn_match,
+                    f"В webui/js/views/dashboard.js не найдена функция {fn_name}()",
+                )
+                assert fn_match is not None
+                fn_body = fn_match.group("body")
+                self.assertIn(
+                    "getTimeRangeConfig(state.hours)",
+                    fn_body,
+                    f"Функция {fn_name}() должна получать конфигурацию окна через getTimeRangeConfig(state.hours)",
+                )
+                self.assertIn(
+                    "rangeCfg.label",
+                    fn_body,
+                    f"Функция {fn_name}() должна использовать rangeCfg.label для подписи периода",
+                )
+
+        # 5. В модалке клиента (clients.js) getMetricsClientRoutes передаёт hours: modalHours при modalHours <= 48
+        clients_js = _strip_js_comments(
+            (WEBUI_DIR / "js" / "views" / "clients.js").read_text(encoding="utf-8")
+        )
+        self.assertRegex(
+            clients_js,
+            r"api\s*\.\s*getMetricsClientRoutes\(\s*\{[\s\S]*?modalHours\s*<=\s*48[\s\S]*?\{\s*hours\s*:\s*modalHours\s*\}[\s\S]*?\{\s*days\s*:\s*modalDays\s*\}[\s\S]*?\}\s*\)",
+            "В webui/js/views/clients.js вызов api.getMetricsClientRoutes должен передавать { hours: modalHours } при modalHours <= 48",
+        )
+
     def test_stacked_area_chart_render_with_node(self) -> None:
         node_bin = shutil.which("node")
         if not node_bin:
@@ -1709,6 +1837,286 @@ class TestWebUIHTTPServing(unittest.TestCase):
         self.assertEqual(len(hist_table.get("items", [])), 1)
         self.assertEqual(hist_table["items"][0].get("table_id"), tbl["id"])
         self.assertEqual(hist_table["items"][0].get("rx_bytes"), 300_000)
+
+    def test_api_hourly_summary_windows_smoke(self) -> None:
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        cookie_pair = setup_headers.get("set-cookie", "").split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair)
+        auth_headers = {"Cookie": cookie_pair}
+
+        self.store.update_amnezia_and_clients(
+            {},
+            [
+                {
+                    "id": "c_hourly",
+                    "name": "Hourly Client",
+                    "ip": "10.8.1.10",
+                    "public_key": "E" * 43 + "=",
+                    "present_in_amnezia": True,
+                }
+            ],
+        )
+
+        sample_awg_params = {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        }
+        iface_table, _ = self.store.create_interface(
+            name="NL Hourly",
+            protocol="awg1",
+            config={
+                "private_key": "A" * 43 + "=",
+                "public_key": "B" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.10.2/32",
+                "endpoint_host": "198.51.100.11",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=True,
+        )
+        iface_unassigned, _ = self.store.create_interface(
+            name="Standalone Hourly",
+            protocol="awg1",
+            config={
+                "private_key": "C" * 43 + "=",
+                "public_key": "D" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.11.2/32",
+                "endpoint_host": "198.51.100.21",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=True,
+        )
+        tbl = self.store.create_table(
+            name="Hourly Table",
+            interface_ids=[iface_table["id"]],
+        )
+        route, _ = self.store.create_route(
+            name="Hourly Route",
+            priority=110.0,
+            action="table",
+            table_id=tbl["id"],
+        )
+
+        now_ts = int(time.time())
+        t_30m = now_ts - 1800
+        t_3h = now_ts - 3 * 3600
+        t_12h = now_ts - 12 * 3600
+
+        # 3 точки во времени: попадают в 1ч/6ч/24ч, в 6ч/24ч и только в 24ч
+        for ts_val, rx_b, tx_b in (
+            (t_30m, 10_000, 2_000),
+            (t_3h, 20_000, 4_000),
+            (t_12h, 40_000, 8_000),
+        ):
+            self.metrics_db.record_client_sample(
+                ts_val,
+                "c_hourly",
+                online=True,
+                handshake_age_sec=30,
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+                rx_mbps=1.0,
+                tx_mbps=0.2,
+            )
+
+        for ts_val, rx_b, tx_b in (
+            (t_30m, 15_000, 5_000),
+            (t_3h, 35_000, 15_000),
+            (t_12h, 65_000, 25_000),
+        ):
+            self.metrics_db.record_tunnel_sample(
+                ts_val,
+                iface_unassigned["id"],
+                status="ONLINE",
+                handshake_age_sec=20,
+                rtt_ms=18.5,
+                packet_loss_pct=0.0,
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+                rx_mbps=2.0,
+                tx_mbps=0.5,
+            )
+
+        for ts_val, rx_b, tx_b in (
+            (t_30m, 100_000, 10_000),
+            (t_3h, 250_000, 25_000),
+            (t_12h, 500_000, 50_000),
+        ):
+            self.metrics_db.record_client_route_sample(
+                ts_val,
+                "c_hourly",
+                route["id"],
+                interface_id=iface_table["id"],
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+                rx_mbps=3.0,
+                tx_mbps=0.3,
+            )
+
+        expected_clients = {
+            1: (10_000, 2_000, 12_000),
+            6: (30_000, 6_000, 36_000),
+            24: (70_000, 14_000, 84_000),
+        }
+        expected_unassigned = {
+            1: (15_000, 5_000, 20_000),
+            6: (50_000, 20_000, 70_000),
+            24: (115_000, 45_000, 160_000),
+        }
+        expected_cr = {
+            1: (100_000, 10_000, 110_000),
+            6: (350_000, 35_000, 385_000),
+            24: (850_000, 85_000, 935_000),
+        }
+
+        # 1. GET /api/clients?hours=1|6|24 и /api/metrics/clients?hours=1|6|24
+        clients_totals: dict[int, int] = {}
+        for hours in (1, 6, 24):
+            exp_rx, exp_tx, exp_total = expected_clients[hours]
+
+            status, headers, body = self._raw_get(
+                f"/api/clients?hours={hours}",
+                headers=auth_headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+            clients_payload = json.loads(body.decode("utf-8"))
+            by_id = {c["id"]: c for c in clients_payload.get("clients", [])}
+            self.assertIn("c_hourly", by_id)
+            self.assertEqual(by_id["c_hourly"]["total_rx_bytes"], exp_rx)
+            self.assertEqual(by_id["c_hourly"]["total_tx_bytes"], exp_tx)
+            self.assertEqual(by_id["c_hourly"]["total_bytes"], exp_total)
+            clients_totals[hours] = by_id["c_hourly"]["total_bytes"]
+
+            m_status, _, m_body = self._raw_get(
+                f"/api/metrics/clients?hours={hours}",
+                headers=auth_headers,
+            )
+            self.assertEqual(m_status, 200)
+            m_payload = json.loads(m_body.decode("utf-8"))
+            m_by_id = {c["id"]: c for c in m_payload.get("clients", [])}
+            self.assertEqual(m_by_id["c_hourly"]["total_rx_bytes"], exp_rx)
+            self.assertEqual(m_by_id["c_hourly"]["total_tx_bytes"], exp_tx)
+            self.assertEqual(m_by_id["c_hourly"]["total_bytes"], exp_total)
+
+        self.assertLess(clients_totals[1], clients_totals[6])
+        self.assertLess(clients_totals[6], clients_totals[24])
+
+        # 2. GET /api/metrics/tunnels-tree?hours=1|6|24
+        tree_table_totals: dict[int, int] = {}
+        tree_unassigned_totals: dict[int, int] = {}
+        for hours in (1, 6, 24):
+            exp_tbl_rx, exp_tbl_tx, exp_tbl_total = expected_cr[hours]
+            exp_un_rx, exp_un_tx, exp_un_total = expected_unassigned[hours]
+
+            status, headers, body = self._raw_get(
+                f"/api/metrics/tunnels-tree?hours={hours}",
+                headers=auth_headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+            tree_payload = json.loads(body.decode("utf-8"))
+            self.assertEqual(tree_payload.get("hours"), hours)
+            self.assertIsNone(tree_payload.get("days"))
+
+            tables = tree_payload.get("tables", [])
+            self.assertEqual(len(tables), 1)
+            tbl_node = tables[0]
+            self.assertEqual(tbl_node["id"], tbl["id"])
+            self.assertEqual(tbl_node["rx_bytes"], exp_tbl_rx)
+            self.assertEqual(tbl_node["tx_bytes"], exp_tbl_tx)
+            self.assertEqual(tbl_node["total_bytes"], exp_tbl_total)
+            self.assertEqual(tbl_node["tunnels"][0]["id"], iface_table["id"])
+            self.assertEqual(tbl_node["tunnels"][0]["total_bytes"], exp_tbl_total)
+            tree_table_totals[hours] = tbl_node["total_bytes"]
+
+            unassigned_node = tree_payload.get("unassigned")
+            self.assertIsNotNone(unassigned_node)
+            self.assertEqual(unassigned_node["rx_bytes"], exp_un_rx)
+            self.assertEqual(unassigned_node["tx_bytes"], exp_un_tx)
+            self.assertEqual(unassigned_node["total_bytes"], exp_un_total)
+            self.assertEqual(unassigned_node["tunnels"][0]["id"], iface_unassigned["id"])
+            self.assertEqual(unassigned_node["tunnels"][0]["total_bytes"], exp_un_total)
+            tree_unassigned_totals[hours] = unassigned_node["total_bytes"]
+
+        self.assertLess(tree_table_totals[1], tree_table_totals[6])
+        self.assertLess(tree_table_totals[6], tree_table_totals[24])
+        self.assertLess(tree_unassigned_totals[1], tree_unassigned_totals[6])
+        self.assertLess(tree_unassigned_totals[6], tree_unassigned_totals[24])
+
+        # 3. GET /api/metrics/client-routes?hours=1|6|24
+        cr_totals: dict[int, int] = {}
+        for hours in (1, 6, 24):
+            exp_rx, exp_tx, exp_total = expected_cr[hours]
+
+            status, headers, body = self._raw_get(
+                f"/api/metrics/client-routes?hours={hours}",
+                headers=auth_headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+            cr_payload = json.loads(body.decode("utf-8"))
+            self.assertEqual(cr_payload.get("hours"), hours)
+            self.assertIsNone(cr_payload.get("days"))
+
+            items = cr_payload.get("items", [])
+            matched = [
+                item
+                for item in items
+                if item.get("client_id") == "c_hourly"
+                and item.get("direction_id") == route["id"]
+            ]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["rx_bytes"], exp_rx)
+            self.assertEqual(matched[0]["tx_bytes"], exp_tx)
+            self.assertEqual(matched[0]["total_bytes"], exp_total)
+            cr_totals[hours] = matched[0]["total_bytes"]
+
+        self.assertLess(cr_totals[1], cr_totals[6])
+        self.assertLess(cr_totals[6], cr_totals[24])
+
+        # 4. Невалидный hours=invalid -> 400 INVALID_QUERY_PARAM на всех сводных эндпоинтах
+        for endpoint in (
+            "/api/clients?hours=invalid",
+            "/api/metrics/clients?hours=invalid",
+            "/api/metrics/tunnels-tree?hours=invalid",
+            "/api/metrics/client-routes?hours=invalid",
+        ):
+            with self.subTest(endpoint=endpoint):
+                status, _, body = self._raw_get(endpoint, headers=auth_headers)
+                self.assertEqual(status, 400)
+                err_payload = json.loads(body.decode("utf-8"))
+                self.assertEqual(err_payload.get("code"), "INVALID_QUERY_PARAM")
 
 
 if __name__ == "__main__":

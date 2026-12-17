@@ -2097,6 +2097,198 @@ class HealthMonitorStateMachineTests(unittest.TestCase):
         self.assertEqual(res3["system"]["load1"], 0.25)
         self.assertEqual(res3["system"]["mem_total_kb"], 4096000)
 
+    def test_tunnels_tree_snapshot_hours_windows_and_clamping(self) -> None:
+        # Setup: if_eu_1 in tbl_main (via route_main), if_us_2 unassigned ("Без таблицы")
+        now_ts = int(self.clock.now)
+        self.monitor.run_once()
+
+        t_30m = now_ts - 30 * 60
+        t_3h = now_ts - 3 * 3600
+        t_12h = now_ts - 12 * 3600
+        t_5d = now_ts - 5 * 86400
+        t_20d = now_ts - 20 * 86400
+
+        # Unassigned tunnel physical samples across windows
+        for ts_val, rx_b, tx_b in (
+            (t_30m, 1_000, 200),
+            (t_3h, 2_000, 400),
+            (t_12h, 4_000, 800),
+            (t_5d, 8_000, 1_600),
+            (t_20d, 16_000, 3_200),
+        ):
+            self.db.record_tunnel_sample(
+                ts_val,
+                "if_us_2",
+                status="DISABLED",
+                handshake_age_sec=None,
+                rtt_ms=None,
+                packet_loss_pct=None,
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+            )
+
+        # Assigned tunnel 3D route samples across windows
+        self.db.record_client_route_samples_batch(
+            [
+                (t_30m, "cli_phone", "route_main", "if_eu_1", 10_000, 1_000, 1.0, 0.1),
+                (t_3h, "cli_phone", "route_main", "if_eu_1", 20_000, 2_000, 1.0, 0.1),
+                (t_12h, "cli_phone", "route_main", "if_eu_1", 40_000, 4_000, 1.0, 0.1),
+                (t_5d, "cli_phone", "route_main", "if_eu_1", 80_000, 8_000, 1.0, 0.1),
+                (t_20d, "cli_phone", "route_main", "if_eu_1", 160_000, 16_000, 1.0, 0.1),
+            ],
+            write_point=True,
+        )
+
+        # 1h window
+        tree_1h = self.monitor.get_tunnels_tree_snapshot(hours=1)
+        self.assertEqual(tree_1h["hours"], 1)
+        self.assertIsNone(tree_1h["days"])
+        tbl_1h = {t["id"]: t for t in tree_1h["tables"]}["tbl_main"]
+        self.assertEqual(tbl_1h["rx_bytes"], 10_000)
+        self.assertEqual(tbl_1h["tx_bytes"], 1_000)
+        self.assertEqual(tbl_1h["total_bytes"], 11_000)
+        self.assertEqual(tbl_1h["tunnels"][0]["rx_bytes"], 10_000)
+        self.assertEqual(tbl_1h["tunnels"][0]["tx_bytes"], 1_000)
+        self.assertIsNotNone(tree_1h["unassigned"])
+        self.assertEqual(tree_1h["unassigned"]["rx_bytes"], 1_000)
+        self.assertEqual(tree_1h["unassigned"]["tx_bytes"], 200)
+        self.assertEqual(tree_1h["unassigned"]["total_bytes"], 1_200)
+
+        # 6h window (t_30m + t_3h)
+        tree_6h = self.monitor.get_tunnels_tree_snapshot(hours=6)
+        self.assertEqual(tree_6h["hours"], 6)
+        self.assertIsNone(tree_6h["days"])
+        tbl_6h = {t["id"]: t for t in tree_6h["tables"]}["tbl_main"]
+        self.assertEqual(tbl_6h["rx_bytes"], 30_000)
+        self.assertEqual(tbl_6h["tx_bytes"], 3_000)
+        self.assertEqual(tbl_6h["total_bytes"], 33_000)
+        self.assertEqual(tree_6h["unassigned"]["rx_bytes"], 3_000)
+        self.assertEqual(tree_6h["unassigned"]["tx_bytes"], 600)
+
+        # 24h window (t_30m + t_3h + t_12h)
+        tree_24h = self.monitor.get_tunnels_tree_snapshot(hours=24)
+        self.assertEqual(tree_24h["hours"], 24)
+        self.assertIsNone(tree_24h["days"])
+        tbl_24h = {t["id"]: t for t in tree_24h["tables"]}["tbl_main"]
+        self.assertEqual(tbl_24h["rx_bytes"], 70_000)
+        self.assertEqual(tbl_24h["tx_bytes"], 7_000)
+        self.assertEqual(tree_24h["unassigned"]["rx_bytes"], 7_000)
+        self.assertEqual(tree_24h["unassigned"]["tx_bytes"], 1_400)
+
+        # Clamping hours=9999 -> 240 (includes t_5d, excludes t_20d)
+        tree_max_h = self.monitor.get_tunnels_tree_snapshot(hours=9999)
+        self.assertEqual(tree_max_h["hours"], 240)
+        self.assertIsNone(tree_max_h["days"])
+        tbl_max_h = {t["id"]: t for t in tree_max_h["tables"]}["tbl_main"]
+        self.assertEqual(tbl_max_h["rx_bytes"], 150_000)
+        self.assertEqual(tbl_max_h["tx_bytes"], 15_000)
+        self.assertEqual(tree_max_h["unassigned"]["rx_bytes"], 15_000)
+        self.assertEqual(tree_max_h["unassigned"]["tx_bytes"], 3_000)
+
+        # Clamping hours=0 -> 1
+        tree_min_h = self.monitor.get_tunnels_tree_snapshot(hours=0)
+        self.assertEqual(tree_min_h["hours"], 1)
+        self.assertIsNone(tree_min_h["days"])
+
+        # days=30 (includes all 5 samples; hours is None)
+        tree_30d = self.monitor.get_tunnels_tree_snapshot(days=30)
+        self.assertEqual(tree_30d["days"], 30)
+        self.assertIsNone(tree_30d["hours"])
+        tbl_30d = {t["id"]: t for t in tree_30d["tables"]}["tbl_main"]
+        self.assertEqual(tbl_30d["rx_bytes"], 310_000)
+        self.assertEqual(tbl_30d["tx_bytes"], 31_000)
+        self.assertEqual(tree_30d["unassigned"]["rx_bytes"], 31_000)
+        self.assertEqual(tree_30d["unassigned"]["tx_bytes"], 6_200)
+
+    def test_clients_snapshot_hours_windows(self) -> None:
+        now_ts = int(self.clock.now)
+        self.monitor.run_once()
+
+        for ts_val, rx_b, tx_b in (
+            (now_ts - 30 * 60, 1_000, 500),
+            (now_ts - 3 * 3600, 2_000, 1_000),
+            (now_ts - 12 * 3600, 4_000, 2_000),
+            (now_ts - 20 * 86400, 8_000, 4_000),
+        ):
+            self.db.record_client_sample(
+                ts_val,
+                "cli_phone",
+                online=True,
+                handshake_age_sec=10,
+                rx_bytes_delta=rx_b,
+                tx_bytes_delta=tx_b,
+            )
+
+        snap_1h = {c["id"]: c for c in self.monitor.get_clients_snapshot(hours=1)}["cli_phone"]
+        self.assertEqual(snap_1h["total_rx_bytes"], 1_000)
+        self.assertEqual(snap_1h["total_tx_bytes"], 500)
+        self.assertEqual(snap_1h["total_bytes"], 1_500)
+
+        snap_6h = {c["id"]: c for c in self.monitor.get_clients_snapshot(hours=6)}["cli_phone"]
+        self.assertEqual(snap_6h["total_rx_bytes"], 3_000)
+        self.assertEqual(snap_6h["total_tx_bytes"], 1_500)
+        self.assertEqual(snap_6h["total_bytes"], 4_500)
+
+        snap_24h = {c["id"]: c for c in self.monitor.get_clients_snapshot(hours=24)}["cli_phone"]
+        self.assertEqual(snap_24h["total_rx_bytes"], 7_000)
+        self.assertEqual(snap_24h["total_tx_bytes"], 3_500)
+        self.assertEqual(snap_24h["total_bytes"], 10_500)
+
+        # Clamped at 240h (excludes 20d sample)
+        snap_clamped = {c["id"]: c for c in self.monitor.get_clients_snapshot(hours=9999)}["cli_phone"]
+        self.assertEqual(snap_clamped["total_rx_bytes"], 7_000)
+        self.assertEqual(snap_clamped["total_tx_bytes"], 3_500)
+        self.assertEqual(snap_clamped["total_bytes"], 10_500)
+
+        snap_30d = {c["id"]: c for c in self.monitor.get_clients_snapshot(days=30)}["cli_phone"]
+        self.assertEqual(snap_30d["total_rx_bytes"], 15_000)
+        self.assertEqual(snap_30d["total_tx_bytes"], 7_500)
+        self.assertEqual(snap_30d["total_bytes"], 22_500)
+
+    def test_client_routes_snapshot_hours_windows(self) -> None:
+        now_ts = int(self.clock.now)
+        self.monitor.run_once()
+
+        self.db.record_client_route_samples_batch(
+            [
+                (now_ts - 30 * 60, "cli_phone", "route_main", "if_eu_1", 1_000, 100, 0.5, 0.05),
+                (now_ts - 3 * 3600, "cli_phone", "route_main", "if_eu_1", 2_000, 200, 1.0, 0.1),
+                (now_ts - 12 * 3600, "cli_phone", "route_main", "if_eu_1", 4_000, 400, 1.5, 0.15),
+                (now_ts - 10 * 86400, "cli_phone", "route_main", "if_eu_1", 8_000, 800, 2.0, 0.2),
+            ],
+            write_point=True,
+        )
+
+        def _row(items: list[dict[str, Any]]) -> dict[str, Any]:
+            return {r["direction_id"]: r for r in items}["route_main"]
+
+        row_1h = _row(self.monitor.get_client_routes_snapshot(client_id="cli_phone", hours=1))
+        self.assertEqual(row_1h["rx_bytes"], 1_000)
+        self.assertEqual(row_1h["tx_bytes"], 100)
+        self.assertEqual(row_1h["total_bytes"], 1_100)
+
+        row_6h = _row(self.monitor.get_client_routes_snapshot(client_id="cli_phone", hours=6))
+        self.assertEqual(row_6h["rx_bytes"], 3_000)
+        self.assertEqual(row_6h["tx_bytes"], 300)
+        self.assertEqual(row_6h["total_bytes"], 3_300)
+
+        row_24h = _row(self.monitor.get_client_routes_snapshot(client_id="cli_phone", hours=24))
+        self.assertEqual(row_24h["rx_bytes"], 7_000)
+        self.assertEqual(row_24h["tx_bytes"], 700)
+        self.assertEqual(row_24h["total_bytes"], 7_700)
+
+        row_30d = _row(self.monitor.get_client_routes_snapshot(client_id="cli_phone", days=30))
+        self.assertEqual(row_30d["rx_bytes"], 15_000)
+        self.assertEqual(row_30d["tx_bytes"], 1_500)
+        self.assertEqual(row_30d["total_bytes"], 16_500)
+
+        # Full matrix (client_id=None) also respects hours
+        all_1h = {
+            (r["client_id"], r["direction_id"]): r
+            for r in self.monitor.get_client_routes_snapshot(hours=1)
+        }
+        self.assertEqual(all_1h[("cli_phone", "route_main")]["total_bytes"], 1_100)
+
 
 if __name__ == "__main__":
     unittest.main()
