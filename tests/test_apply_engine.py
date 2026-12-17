@@ -23,7 +23,10 @@ from mynet.constants import (
     DNSMASQ_CONF_PATH,
     DNSMASQ_PID_PATH,
     DROP_MARK,
+    IPTABLES_SNI_CHAIN,
     IPTABLES_STATS_CHAIN,
+    TRAFFIC_LOG_DNS_LOG_PATH,
+    TRAFFIC_LOG_NFLOG_GROUP,
     MyNetError,
 )
 from mynet.dns_manager import DnsManager
@@ -93,6 +96,11 @@ class FakeAmneziaEnvironment:
         self.dnsmasq_installed = False
         self.dnsmasq_pid: int | None = None
         self.dnsmasq_fail_start = False
+        self.conntrack_installed = False
+        self.tcpdump_installed = False
+        self.fail_conntrack_install = False
+        self.fail_tcpdump_install = False
+        self.fail_conntrack_acct = False
         self.fail_network_connect = fail_network_connect
         self.mynet_attached = mynet_docker_ip is not None
 
@@ -243,6 +251,17 @@ class FakeAmneziaEnvironment:
                 return CommandResult(0 if self.ipset_installed else 1, "", "")
             if "command -v dnsmasq" in script:
                 return CommandResult(0 if self.dnsmasq_installed else 1, "", "")
+            if "command -v conntrack" in script:
+                return CommandResult(0 if self.conntrack_installed else 1, "", "")
+            if "command -v tcpdump" in script:
+                return CommandResult(0 if self.tcpdump_installed else 1, "", "")
+            if "nf_conntrack_acct=1" in script:
+                if self.fail_conntrack_acct:
+                    return CommandResult(1, "", "sysctl: permission denied on key 'net.netfilter.nf_conntrack_acct'")
+                self.sysctls["net.netfilter.nf_conntrack_acct"] = "1"
+                if "nf_conntrack_timestamp=1" in script:
+                    self.sysctls["net.netfilter.nf_conntrack_timestamp"] = "1"
+                return CommandResult(0, "", "")
             if "cat >" in script and DNSMASQ_CONF_PATH in script:
                 self.tmp_files[DNSMASQ_CONF_PATH] = stdin or ""
                 return CommandResult(0, "", "")
@@ -260,6 +279,7 @@ class FakeAmneziaEnvironment:
                 self.dnsmasq_pid = None
                 self.tmp_files.pop(DNSMASQ_PID_PATH, None)
                 self.tmp_files.pop(DNSMASQ_CONF_PATH, None)
+                self.tmp_files.pop(TRAFFIC_LOG_DNS_LOG_PATH, None)
                 return CommandResult(0, "", "")
             if DNSMASQ_PID_PATH in script and "kill -0" in script:
                 if self.dnsmasq_pid is not None:
@@ -282,6 +302,16 @@ class FakeAmneziaEnvironment:
             if "dnsmasq" in args:
                 self.dnsmasq_installed = True
                 return CommandResult(0, "OK: dnsmasq installed\n", "")
+            if "conntrack-tools" in args:
+                if self.fail_conntrack_install:
+                    return CommandResult(1, "", "ERROR: unable to fetch conntrack-tools")
+                self.conntrack_installed = True
+                return CommandResult(0, "OK: conntrack-tools installed\n", "")
+            if "tcpdump" in args:
+                if self.fail_tcpdump_install:
+                    return CommandResult(1, "", "ERROR: unable to fetch tcpdump")
+                self.tcpdump_installed = True
+                return CommandResult(0, "OK: tcpdump installed\n", "")
             return CommandResult(0, "", "")
 
         if prog == "dnsmasq":
@@ -1589,6 +1619,103 @@ class TestApplyEngineIntegration(unittest.TestCase):
             ClientRouteCounter(rx_packets=40, rx_bytes=80000, tx_packets=10, tx_bytes=5000),
         )
         self.assertEqual(un_snap["direct"], TrafficCounter(50, 85000))
+
+    def test_traffic_log_prepare_tools_sysctl_sni_dns_and_routing_only(self) -> None:
+        # 1. By default traffic_log.enabled is False: no conntrack/tcpdump install, no sysctl acct, no MYNET_SNI
+        self.fake_env.clear_command_log()
+        res_off = self.engine.apply()
+        self.assertTrue(res_off.ok)
+        self.assertFalse(self.fake_env.conntrack_installed)
+        self.assertFalse(self.fake_env.tcpdump_installed)
+        self.assertNotIn("net.netfilter.nf_conntrack_acct", self.fake_env.sysctls)
+        self.assertNotIn(IPTABLES_SNI_CHAIN, "\n".join(self.fake_env.iptables["mangle"]))
+        off_cmds = [" ".join(cmd) for cmd, _ in self.fake_env.commands]
+        self.assertFalse(any("command -v conntrack" in c or "conntrack-tools" in c for c in off_cmds))
+        self.assertFalse(any("command -v tcpdump" in c or "tcpdump" in c for c in off_cmds))
+        self.assertFalse(any("nf_conntrack_acct" in c for c in off_cmds))
+
+        # 2. Enable traffic_log (sni_enabled=True) + DNS -> installs conntrack & tcpdump, enables sysctl,
+        #    creates MYNET_SNI, and enables log-queries in dnsmasq
+        self.store.update_dns({"enabled": True})
+        self.store.update_traffic_log({"enabled": True, "sni_enabled": True})
+        self.fake_env.clear_command_log()
+
+        res_on = self.engine.apply()
+        self.assertTrue(res_on.ok)
+        self.assertEqual(res_on.warnings, ())
+        self.assertEqual(res_on.errors, ())
+        self.assertTrue(self.fake_env.conntrack_installed)
+        self.assertTrue(self.fake_env.tcpdump_installed)
+        self.assertEqual(self.fake_env.sysctls.get("net.netfilter.nf_conntrack_acct"), "1")
+        self.assertEqual(self.fake_env.sysctls.get("net.netfilter.nf_conntrack_timestamp"), "1")
+
+        mangle_blob = "\n".join(self.fake_env.iptables["mangle"])
+        self.assertIn(f"-N {IPTABLES_SNI_CHAIN}", mangle_blob)
+        self.assertIn(
+            f"-A MYNET_MANGLE_FORWARD -i awg0 -j {IPTABLES_SNI_CHAIN}",
+            mangle_blob,
+        )
+        self.assertIn(
+            f"--dport 443 -m connbytes --connbytes 1:6 --connbytes-dir original "
+            f"--connbytes-mode packets -j NFLOG --nflog-group {TRAFFIC_LOG_NFLOG_GROUP} --nflog-range 1600",
+            mangle_blob,
+        )
+        self.assertIn(
+            f"--dport 80 -m connbytes --connbytes 1:4 --connbytes-dir original "
+            f"--connbytes-mode packets -j NFLOG --nflog-group {TRAFFIC_LOG_NFLOG_GROUP} --nflog-range 1024",
+            mangle_blob,
+        )
+
+        dns_conf = self.fake_env.tmp_files.get(DNSMASQ_CONF_PATH, "")
+        self.assertIn("log-queries", dns_conf.splitlines())
+        self.assertIn(f"log-facility={TRAFFIC_LOG_DNS_LOG_PATH}", dns_conf.splitlines())
+
+        # 3. apply_routing_only (reconcile_tunnels=False) skips apk/sysctl but keeps MYNET_SNI intact
+        self.fake_env.clear_command_log()
+        res_fast = self.engine.apply_routing_only(mynet_docker_ip="172.29.172.10")
+        self.assertTrue(res_fast.ok)
+        fast_cmds = [" ".join(cmd) for cmd, _ in self.fake_env.commands]
+        self.assertFalse(any("apk " in c for c in fast_cmds))
+        self.assertFalse(any("command -v conntrack" in c or "conntrack-tools" in c for c in fast_cmds))
+        self.assertFalse(any("command -v tcpdump" in c or "tcpdump" in c for c in fast_cmds))
+        self.assertFalse(any("nf_conntrack_acct" in c for c in fast_cmds))
+        self.assertIn(f"-N {IPTABLES_SNI_CHAIN}", "\n".join(self.fake_env.iptables["mangle"]))
+
+        # 4. traffic_log.enabled=True with sni_enabled=False skips tcpdump and removes MYNET_SNI
+        self.fake_env.tcpdump_installed = False
+        self.store.update_traffic_log({"enabled": True, "sni_enabled": False})
+        self.fake_env.clear_command_log()
+        res_no_sni = self.engine.apply()
+        self.assertTrue(res_no_sni.ok)
+        self.assertFalse(self.fake_env.tcpdump_installed)
+        self.assertNotIn(IPTABLES_SNI_CHAIN, "\n".join(self.fake_env.iptables["mangle"]))
+        no_sni_cmds = [cmd for cmd, _ in self.fake_env.commands]
+        self.assertFalse(any("tcpdump" in " ".join(c) for c in no_sni_cmds))
+
+        # 5. Re-enable SNI, create dummy DNS log, verify uninstall removes MYNET_SNI and DNS log
+        self.store.update_traffic_log({"enabled": True, "sni_enabled": True})
+        self.engine.apply()
+        self.fake_env.tmp_files[TRAFFIC_LOG_DNS_LOG_PATH] = "query[A] example.com from 10.8.1.2\n"
+        unres = self.engine.uninstall()
+        self.assertTrue(unres.ok)
+        self.assertNotIn(IPTABLES_SNI_CHAIN, "\n".join(self.fake_env.iptables["mangle"]))
+        self.assertNotIn(TRAFFIC_LOG_DNS_LOG_PATH, self.fake_env.tmp_files)
+
+    def test_traffic_log_install_and_sysctl_failures_are_non_blocking_warnings(self) -> None:
+        self.store.update_traffic_log({"enabled": True, "sni_enabled": True})
+        self.fake_env.fail_conntrack_install = True
+        self.fake_env.fail_conntrack_acct = True
+        self.fake_env.fail_tcpdump_install = True
+
+        res = self.engine.apply()
+        self.assertTrue(res.ok)
+        self.assertEqual(res.errors, ())
+        self.assertEqual(res.active_interfaces, ("mynet0", "mynet1"))
+        # Main routing and MYNET_SNI still applied despite non-blocking preparation failures
+        self.assertIn(f"-N {IPTABLES_SNI_CHAIN}", "\n".join(self.fake_env.iptables["mangle"]))
+        self.assertTrue(any("conntrack-tools" in w for w in res.warnings))
+        self.assertTrue(any("nf_conntrack_acct" in w for w in res.warnings))
+        self.assertTrue(any("tcpdump" in w for w in res.warnings))
 
 
 if __name__ == "__main__":

@@ -624,6 +624,58 @@ class ApplyEngine:
                     except Exception:
                         pass
 
+            # 9c. Prepare container tools and kernel conntrack accounting for traffic log (non-blocking)
+            if reconcile_tunnels:
+                raw_tlog = settings.get("traffic_log")
+                tlog_enabled = (
+                    bool(raw_tlog.get("enabled", False))
+                    if isinstance(raw_tlog, Mapping)
+                    else False
+                )
+                sni_enabled = (
+                    bool(raw_tlog.get("sni_enabled", True))
+                    if isinstance(raw_tlog, Mapping)
+                    else True
+                )
+                if tlog_enabled:
+                    try:
+                        self._docker.ensure_conntrack_installed(resolved_container)
+                    except Exception as exc:
+                        err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+                        warnings.append(f"Журнал трафика (conntrack-tools): {err_msg}")
+
+                    try:
+                        acct_res = self._docker.exec_in_container(
+                            resolved_container,
+                            [
+                                "sh",
+                                "-c",
+                                "sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 "
+                                "&& (sysctl -w net.netfilter.nf_conntrack_timestamp=1 >/dev/null 2>&1 || true)",
+                            ],
+                            check=False,
+                        )
+                        if acct_res.returncode != 0:
+                            stderr_msg = acct_res.stderr.strip() or acct_res.stdout.strip()
+                            detail = (
+                                f": {stderr_msg}"
+                                if stderr_msg
+                                else f" (код {acct_res.returncode})"
+                            )
+                            warnings.append(
+                                f"Журнал трафика: не удалось включить net.netfilter.nf_conntrack_acct=1{detail}"
+                            )
+                    except Exception as exc:
+                        err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+                        warnings.append(f"Журнал трафика (nf_conntrack_acct): {err_msg}")
+
+                    if sni_enabled:
+                        try:
+                            self._docker.ensure_tcpdump_installed(resolved_container)
+                        except Exception as exc:
+                            err_msg = exc.message if isinstance(exc, MyNetError) else str(exc)
+                            warnings.append(f"Журнал трафика (tcpdump): {err_msg}")
+
             # 10. Assemble ApplyResult and atomically persist runtime_state.json
             result = ApplyResult(
                 ok=(len(errors) == 0),

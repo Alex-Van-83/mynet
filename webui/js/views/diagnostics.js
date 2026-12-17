@@ -5,6 +5,7 @@
 
 import { api } from '../api.js';
 import {
+  confirmModal,
   copyToClipboard,
   escapeHtml,
   formatApiError,
@@ -175,6 +176,141 @@ function extractDnsPayload(raw) {
 }
 
 /**
+ * Извлекает конфигурацию и runtime-статус из ответа GET/PUT /api/traffic-log/settings.
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {{ config: { enabled: boolean, sni_enabled: boolean }, runtime: Record<string, any> }}
+ */
+function extractTrafficLogPayload(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const cfgSrc =
+    src.traffic_log && typeof src.traffic_log === 'object' ? src.traffic_log : src;
+  const rtSrc =
+    src.runtime && typeof src.runtime === 'object'
+      ? src.runtime
+      : src.status && typeof src.status === 'object'
+        ? src.status
+        : {};
+
+  const enabled = Boolean(cfgSrc.enabled);
+  const sniEnabled =
+    typeof cfgSrc.sni_enabled === 'boolean' ? cfgSrc.sni_enabled : true;
+
+  const rawSniMode =
+    typeof rtSrc.sni_mode === 'string' ? rtSrc.sni_mode.trim().toLowerCase() : 'off';
+
+  const toSafeCount = (val) => {
+    const num = Number(val ?? 0);
+    return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+  };
+
+  return {
+    config: {
+      enabled,
+      sni_enabled: sniEnabled,
+    },
+    runtime: {
+      enabled: typeof rtSrc.enabled === 'boolean' ? rtSrc.enabled : enabled,
+      sni_enabled: typeof rtSrc.sni_enabled === 'boolean' ? rtSrc.sni_enabled : sniEnabled,
+      running: Boolean(rtSrc.running),
+      conntrack_ok: Boolean(rtSrc.conntrack_ok),
+      dns_ok: Boolean(rtSrc.dns_ok),
+      dns_enabled: typeof rtSrc.dns_enabled === 'boolean' ? rtSrc.dns_enabled : true,
+      sni_ok: Boolean(rtSrc.sni_ok),
+      sni_mode: rawSniMode || 'off',
+      dns_cache_size: toSafeCount(rtSrc.dns_cache_size),
+      active_flows: toSafeCount(rtSrc.active_flows),
+      hourly_rows: toSafeCount(rtSrc.hourly_rows),
+      daily_rows: toSafeCount(rtSrc.daily_rows),
+      last_error: rtSrc.last_error ? String(rtSrc.last_error) : '',
+    },
+  };
+}
+
+/**
+ * Извлекает количество удалённых строк из ответа POST /api/traffic-log/clear.
+ * @param {Record<string, any> | null | undefined} res
+ * @returns {{ hourly: number | null, daily: number | null, total: number | null }}
+ */
+function extractClearTrafficLogCounts(res) {
+  if (!res || typeof res !== 'object') {
+    return { hourly: null, daily: null, total: null };
+  }
+  const delObj = res.deleted && typeof res.deleted === 'object' ? res.deleted : null;
+  const hourlyRaw =
+    res.deleted_hourly ?? res.hourly_deleted ?? delObj?.hourly ?? res.hourly ?? null;
+  const dailyRaw =
+    res.deleted_daily ?? res.daily_deleted ?? delObj?.daily ?? res.daily ?? null;
+  const totalRaw =
+    res.deleted_total ??
+    res.total_deleted ??
+    res.deleted_rows ??
+    (typeof res.deleted === 'number' ? res.deleted : delObj?.total) ??
+    res.total ??
+    null;
+
+  const toCountOrNull = (val) => {
+    if (val === null || val === undefined || val === '') {
+      return null;
+    }
+    const num = Number(val);
+    return Number.isFinite(num) && num >= 0 ? Math.floor(num) : null;
+  };
+
+  const hourly = toCountOrNull(hourlyRaw);
+  const daily = toCountOrNull(dailyRaw);
+  let total = toCountOrNull(totalRaw);
+  if (total === null && (hourly !== null || daily !== null)) {
+    total = (hourly ?? 0) + (daily ?? 0);
+  }
+  return { hourly, daily, total };
+}
+
+/**
+ * Возвращает человекочитаемые статусы и CSS-классы для трёх сборщиков журнала трафика.
+ * @param {{ enabled: boolean, sni_enabled: boolean }} cfg
+ * @param {Record<string, any>} rt
+ */
+function describeTrafficLogCollectors(cfg, rt) {
+  const conntrack = !cfg.enabled
+    ? { label: 'Выключен', badgeCls: 'badge-neutral', textCls: 'text-muted' }
+    : rt.conntrack_ok
+      ? { label: 'OK', badgeCls: 'badge-online', textCls: 'text-success' }
+      : { label: 'Ошибка', badgeCls: 'badge-danger', textCls: 'text-danger' };
+
+  const dns = !cfg.enabled
+    ? {
+        label: rt.dns_enabled ? 'Выключен' : 'DNS выключен',
+        badgeCls: 'badge-neutral',
+        textCls: 'text-muted',
+      }
+    : !rt.dns_enabled
+      ? { label: 'Выключен', badgeCls: 'badge-warning', textCls: 'text-warning' }
+      : rt.dns_ok
+        ? { label: 'OK', badgeCls: 'badge-online', textCls: 'text-success' }
+        : { label: 'Ошибка', badgeCls: 'badge-danger', textCls: 'text-danger' };
+
+  const sniMode = String(rt.sni_mode || 'off').toLowerCase();
+  let sni;
+  if (!cfg.enabled || !cfg.sni_enabled) {
+    sni = { label: 'Выкл', badgeCls: 'badge-neutral', textCls: 'text-muted' };
+  } else if (rt.sni_ok && sniMode === 'nflog') {
+    sni = { label: 'NFLOG', badgeCls: 'badge-online', textCls: 'text-success' };
+  } else if (rt.sni_ok && sniMode === 'bpf') {
+    sni = { label: 'BPF', badgeCls: 'badge-accent', textCls: 'text-accent' };
+  } else if (rt.sni_ok) {
+    sni = {
+      label: sniMode && sniMode !== 'off' ? sniMode.toUpperCase() : 'OK',
+      badgeCls: 'badge-online',
+      textCls: 'text-success',
+    };
+  } else {
+    sni = { label: 'Ошибка', badgeCls: 'badge-danger', textCls: 'text-danger' };
+  }
+
+  return { conntrack, dns, sni };
+}
+
+/**
  * Извлекает плоский список текстовых предупреждений из ответа status.warnings.
  * Поддерживает как структуру { interfaces: { id: [...] }, routes: { id: [...] } },
  * так и массив строк/объектов.
@@ -267,15 +403,20 @@ export function mountDiagnostics(container, ctx = {}) {
   let statusLoading = true;
   let diagLoading = true;
   let dnsLoading = true;
+  let tlogLoading = true;
   let applying = false;
   let refreshingAll = false;
   let changingPassword = false;
   let savingDns = false;
   let dnsDirty = false;
+  let savingTlog = false;
+  let clearingTlog = false;
+  let tlogDirty = false;
 
   let statusSeq = 0;
   let diagSeq = 0;
   let dnsSeq = 0;
+  let tlogSeq = 0;
 
   /** @type {Record<string, any> | null} */
   let statusData = null;
@@ -291,6 +432,11 @@ export function mountDiagnostics(container, ctx = {}) {
   let dnsState = null;
   /** @type {string | null} */
   let dnsError = null;
+
+  /** @type {{ config: { enabled: boolean, sni_enabled: boolean }, runtime: Record<string, any> } | null} */
+  let tlogState = null;
+  /** @type {string | null} */
+  let tlogError = null;
 
   let activeSectionKey = DIAGNOSTIC_SECTIONS[0].key;
 
@@ -346,6 +492,17 @@ export function mountDiagnostics(container, ctx = {}) {
           <div id="diag-dns-badge" class="flex items-center gap-2 flex-wrap"></div>
         </div>
         <div class="panel-body" id="diag-dns-body"></div>
+      </article>
+
+      <article class="panel-card mb-4">
+        <div class="panel-header">
+          <h3 class="panel-title">
+            ${icon('activity')}
+            <span>Журнал трафика (посещение сайтов)</span>
+          </h3>
+          <div id="diag-tlog-badge" class="flex items-center gap-2 flex-wrap"></div>
+        </div>
+        <div class="panel-body" id="diag-tlog-body"></div>
       </article>
 
       <article class="panel-card mb-4">
@@ -486,6 +643,8 @@ export function mountDiagnostics(container, ctx = {}) {
   const envBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-env-body'));
   const dnsBadgeEl = /** @type {HTMLElement} */ (container.querySelector('#diag-dns-badge'));
   const dnsBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-dns-body'));
+  const tlogBadgeEl = /** @type {HTMLElement} */ (container.querySelector('#diag-tlog-badge'));
+  const tlogBodyEl = /** @type {HTMLElement} */ (container.querySelector('#diag-tlog-body'));
 
   const terminalMetaEl = /** @type {HTMLElement} */ (container.querySelector('#diag-terminal-meta'));
   const refreshTermBtn = /** @type {HTMLButtonElement} */ (container.querySelector('#btn-diag-refresh-terminal'));
@@ -1230,6 +1389,7 @@ export function mountDiagnostics(container, ctx = {}) {
 
       await Promise.all([
         loadDnsSettings({ silent: true }),
+        loadTrafficLogSettings({ silent: true }),
         loadStatus({ silent: true }),
         loadDiagnostics({ silent: true }),
       ]);
@@ -1256,6 +1416,458 @@ export function mountDiagnostics(container, ctx = {}) {
     }
   }
 
+  /**
+   * Формирует HTML-блок runtime-статуса и предупреждений журнала трафика.
+   * @param {{ enabled: boolean, sni_enabled: boolean }} cfg
+   * @param {Record<string, any>} rt
+   * @returns {string}
+   */
+  function buildTrafficLogRuntimeHtml(cfg, rt) {
+    const collectors = describeTrafficLogCollectors(cfg, rt);
+    const hasRows = rt.hourly_rows > 0 || rt.daily_rows > 0;
+    const showMetrics = cfg.enabled || hasRows;
+
+    const metricsHtml = showMetrics
+      ? `
+        <div class="kv-grid">
+          <div class="kv-item">
+            <div class="kv-key">conntrack</div>
+            <div class="kv-val mono ${collectors.conntrack.textCls}">${escapeHtml(collectors.conntrack.label)}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-key">DNS-лог</div>
+            <div class="kv-val mono ${collectors.dns.textCls}">${escapeHtml(collectors.dns.label)}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-key">SNI (режим)</div>
+            <div class="kv-val mono ${collectors.sni.textCls}">${escapeHtml(collectors.sni.label)}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-key">DNS-кэш</div>
+            <div class="kv-val mono">${escapeHtml(rt.dns_cache_size.toLocaleString('ru-RU'))}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-key">Активных потоков</div>
+            <div class="kv-val mono">${escapeHtml(rt.active_flows.toLocaleString('ru-RU'))}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-key">Строк в БД (48ч / 90д)</div>
+            <div class="kv-val mono">${escapeHtml(rt.hourly_rows.toLocaleString('ru-RU'))} / ${escapeHtml(rt.daily_rows.toLocaleString('ru-RU'))}</div>
+          </div>
+        </div>
+      `
+      : '';
+
+    const dnsWarningHtml =
+      cfg.enabled && !rt.dns_enabled
+        ? `
+          <div class="alert-banner alert-banner-warning ${showMetrics ? 'mt-3' : ''}">
+            ${icon('warning')}
+            <div>
+              <strong>DNS-перехват выключен:</strong>
+              домены для соединений QUIC/HTTP3 и ECH не будут определяться по DNS. Для максимальной полноты определения сайтов включите DNS-перехват в блоке выше.
+            </div>
+          </div>
+        `
+        : '';
+
+    const errHtml = rt.last_error
+      ? `
+        <div class="alert-banner alert-banner-danger ${showMetrics || dnsWarningHtml ? 'mt-3' : ''}">
+          ${icon('alert')}
+          <div><strong>Ошибка сборщика журнала трафика:</strong> ${escapeHtml(rt.last_error)}</div>
+        </div>
+      `
+      : '';
+
+    return `${metricsHtml}${dnsWarningHtml}${errHtml}`;
+  }
+
+  function renderTrafficLogSection({ preserveFormValues = false } = {}) {
+    if (unmounted) {
+      return;
+    }
+
+    if (tlogLoading && !tlogState) {
+      tlogBadgeEl.innerHTML = '';
+      tlogBodyEl.innerHTML = renderLoadingState('Загрузка настроек журнала трафика…');
+      return;
+    }
+
+    if (tlogError && !tlogState) {
+      tlogBadgeEl.innerHTML = statusBadge('ERROR');
+      tlogBodyEl.innerHTML = `
+        <div class="alert-banner alert-banner-danger items-center justify-between flex-wrap">
+          <div class="flex items-center gap-2">
+            ${icon('alert')}
+            <span>${escapeHtml(tlogError)}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="reload-tlog">
+            ${icon('refresh')}
+            <span>Повторить</span>
+          </button>
+        </div>
+      `;
+      return;
+    }
+
+    const cfg = tlogState?.config || {
+      enabled: false,
+      sni_enabled: true,
+    };
+    const rt = tlogState?.runtime || {
+      enabled: false,
+      sni_enabled: true,
+      running: false,
+      conntrack_ok: false,
+      dns_ok: false,
+      dns_enabled: true,
+      sni_ok: false,
+      sni_mode: 'off',
+      dns_cache_size: 0,
+      active_flows: 0,
+      hourly_rows: 0,
+      daily_rows: 0,
+      last_error: '',
+    };
+
+    const collectors = describeTrafficLogCollectors(cfg, rt);
+
+    if (cfg.enabled) {
+      tlogBadgeEl.innerHTML = `
+        <span class="badge badge-online"><span class="status-dot"></span>Включён</span>
+        <span class="badge ${collectors.conntrack.badgeCls}">conntrack: ${escapeHtml(collectors.conntrack.label)}</span>
+        <span class="badge ${collectors.dns.badgeCls}">DNS: ${escapeHtml(collectors.dns.label)}</span>
+        <span class="badge ${collectors.sni.badgeCls}">SNI: ${escapeHtml(collectors.sni.label)}</span>
+      `;
+    } else {
+      tlogBadgeEl.innerHTML = `
+        <span class="badge badge-neutral"><span class="status-dot"></span>Выключен</span>
+      `;
+    }
+
+    const runtimeHtml = buildTrafficLogRuntimeHtml(cfg, rt);
+
+    // Если пользователь изменил тумблеры и пришло фоновое обновление — обновляем только runtime-блок
+    const existingForm = /** @type {HTMLFormElement | null} */ (
+      tlogBodyEl.querySelector('#diag-tlog-form')
+    );
+    if (preserveFormValues && tlogDirty && existingForm) {
+      const statusBox = tlogBodyEl.querySelector('[data-tlog-runtime-box]');
+      if (statusBox) {
+        statusBox.innerHTML = runtimeHtml;
+        statusBox.classList.toggle('mb-4', Boolean(runtimeHtml.trim()));
+      }
+      return;
+    }
+
+    tlogBodyEl.innerHTML = `
+      <p class="text-secondary mb-4" style="margin-top: 0; font-size: 13px;">
+        Пассивный гибридный учёт посещений корневых сайтов по клиентам (<span class="mono">conntrack</span> + <span class="mono">dnsmasq</span> + TCP SNI/HTTP Host). Хранение: 48 часов по часам и 90 дней по дням.
+      </p>
+
+      <div data-tlog-runtime-box class="${runtimeHtml.trim() ? 'mb-4' : ''}">
+        ${runtimeHtml}
+      </div>
+
+      <form id="diag-tlog-form" novalidate>
+        <div class="form-group">
+          <label class="flex items-center gap-3" for="tlog-enabled" style="cursor: pointer;">
+            <span class="toggle-switch">
+              <input
+                type="checkbox"
+                id="tlog-enabled"
+                name="enabled"
+                ${cfg.enabled ? 'checked' : ''}
+              >
+              <span class="toggle-slider"></span>
+            </span>
+            <span>
+              <strong>Включить сбор журнала трафика</strong>
+              <span class="cell-sub" style="display: block;">
+                Включает пассивный учёт завершённых клиентских соединений через <span class="mono">nf_conntrack</span> с агрегацией до корневого домена (<span class="mono">eTLD+1</span>).
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div class="form-group">
+          <label class="flex items-center gap-3" for="tlog-sni-enabled" style="cursor: pointer;">
+            <span class="toggle-switch">
+              <input
+                type="checkbox"
+                id="tlog-sni-enabled"
+                name="sni_enabled"
+                ${cfg.sni_enabled ? 'checked' : ''}
+              >
+              <span class="toggle-slider"></span>
+            </span>
+            <span>
+              <strong>Пассивный перехват TCP SNI / HTTP Host (<span class="mono">MYNET_SNI</span> + <span class="mono">NFLOG</span>)</strong>
+              <span class="cell-sub" style="display: block;">
+                Определяет домены для клиентов с DoH / Private DNS и при общих IP-адресах CDN (Cloudflare и др.) без проксирования трафика.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div id="diag-tlog-error" class="alert-banner alert-banner-danger mb-3 hidden" role="alert"></div>
+
+        <div class="flex items-center gap-3 flex-wrap">
+          <button type="submit" id="btn-tlog-save" class="btn btn-primary" ${savingTlog ? 'disabled' : ''}>
+            ${savingTlog ? '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>' : `${icon('check')}<span>Сохранить настройки журнала</span>`}
+          </button>
+          <button type="button" class="btn btn-secondary" data-action="open-traffic-log">
+            ${icon('activity')}
+            <span>Открыть журнал трафика</span>
+          </button>
+          <button type="button" id="btn-tlog-clear" class="btn btn-danger-soft" data-action="clear-traffic-log" ${clearingTlog ? 'disabled' : ''}>
+            ${clearingTlog ? '<span class="spinner" aria-hidden="true"></span><span>Очистка…</span>' : `${icon('trash')}<span>Очистить историю</span>`}
+          </button>
+        </div>
+      </form>
+    `;
+  }
+
+  function showTrafficLogFormError(message) {
+    const errEl = tlogBodyEl.querySelector('#diag-tlog-error');
+    if (!errEl) {
+      return;
+    }
+    if (!message) {
+      errEl.classList.add('hidden');
+      errEl.innerHTML = '';
+      return;
+    }
+    errEl.innerHTML = `${icon('alert')}<span>${escapeHtml(message)}</span>`;
+    errEl.classList.remove('hidden');
+  }
+
+  async function loadTrafficLogSettings({ silent = false } = {}) {
+    if (typeof api.getTrafficLogSettings !== 'function') {
+      tlogLoading = false;
+      tlogError = 'API настроек журнала трафика недоступен.';
+      renderTrafficLogSection();
+      return;
+    }
+
+    const seq = ++tlogSeq;
+    if (!silent && !tlogState) {
+      tlogLoading = true;
+      tlogError = null;
+      renderTrafficLogSection();
+    }
+
+    try {
+      const res = await api.getTrafficLogSettings();
+      if (unmounted || seq !== tlogSeq) {
+        return;
+      }
+      tlogState = extractTrafficLogPayload(res);
+      tlogLoading = false;
+      tlogError = null;
+      renderTrafficLogSection({ preserveFormValues: silent });
+    } catch (err) {
+      if (unmounted || seq !== tlogSeq) {
+        return;
+      }
+      const message = formatApiError(err);
+      tlogLoading = false;
+      tlogError = message;
+      if (silent && tlogState) {
+        showToast(message, 'error');
+      } else {
+        renderTrafficLogSection();
+      }
+    }
+  }
+
+  async function handleTrafficLogSubmit(event) {
+    event.preventDefault();
+    if (savingTlog || unmounted) {
+      return;
+    }
+
+    showTrafficLogFormError('');
+
+    if (typeof api.updateTrafficLogSettings !== 'function') {
+      const msg = 'API сохранения настроек журнала трафика недоступен.';
+      showTrafficLogFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const form = /** @type {HTMLFormElement | null} */ (
+      tlogBodyEl.querySelector('#diag-tlog-form')
+    );
+    const enabledInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#tlog-enabled')
+    );
+    const sniInput = /** @type {HTMLInputElement | null} */ (
+      form?.querySelector('#tlog-sni-enabled')
+    );
+    const saveBtn = /** @type {HTMLButtonElement | null} */ (
+      form?.querySelector('#btn-tlog-save')
+    );
+
+    const enabled = Boolean(enabledInput?.checked);
+    const sniEnabled = Boolean(sniInput?.checked);
+
+    savingTlog = true;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML =
+        '<span class="spinner" aria-hidden="true"></span><span>Сохранение…</span>';
+    }
+
+    try {
+      const res = await api.updateTrafficLogSettings({
+        enabled,
+        sni_enabled: sniEnabled,
+      });
+      if (unmounted) {
+        return;
+      }
+
+      tlogDirty = false;
+      if (res && typeof res === 'object') {
+        tlogState = extractTrafficLogPayload(res);
+      }
+
+      const applyErrors = Array.isArray(res?.apply?.errors)
+        ? res.apply.errors.filter(Boolean)
+        : [];
+      if (applyErrors.length > 0) {
+        showToast(
+          `Настройки журнала трафика сохранены, но применение завершилось с ошибкой: ${applyErrors[0]}`,
+          'warning',
+          7500
+        );
+      } else if (tlogState?.runtime?.last_error) {
+        showToast(
+          `Настройки журнала трафика сохранены, но возникла ошибка сборщика: ${tlogState.runtime.last_error}`,
+          'warning',
+          7500
+        );
+      } else {
+        showToast(
+          enabled
+            ? 'Настройки журнала трафика сохранены и применены.'
+            : 'Сбор журнала трафика отключён, настройки применены.',
+          'success'
+        );
+      }
+
+      renderTrafficLogSection();
+
+      await Promise.all([
+        loadTrafficLogSettings({ silent: true }),
+        loadDnsSettings({ silent: true }),
+        loadStatus({ silent: true }),
+        loadDiagnostics({ silent: true }),
+      ]);
+      if (typeof ctx.refreshStatus === 'function') {
+        ctx.refreshStatus().catch(() => {});
+      }
+    } catch (err) {
+      if (!unmounted) {
+        const msg = formatApiError(err);
+        showTrafficLogFormError(msg);
+        showToast(msg, 'error', 6500);
+      }
+    } finally {
+      savingTlog = false;
+      if (!unmounted) {
+        const currentBtn = /** @type {HTMLButtonElement | null} */ (
+          tlogBodyEl.querySelector('#btn-tlog-save')
+        );
+        if (currentBtn) {
+          currentBtn.disabled = false;
+          currentBtn.innerHTML = `${icon('check')}<span>Сохранить настройки журнала</span>`;
+        }
+      }
+    }
+  }
+
+  async function handleClearTrafficLog() {
+    if (clearingTlog || unmounted) {
+      return;
+    }
+
+    if (typeof api.clearTrafficLog !== 'function') {
+      showToast('API очистки журнала трафика недоступен.', 'error');
+      return;
+    }
+
+    const confirmed = await confirmModal({
+      title: 'Очистить историю посещения сайтов?',
+      message:
+        'Удалить всю накопленную историю посещения сайтов (почасовую за 48ч и дневную за 90д)? Остальные метрики трафика не будут затронуты.',
+      confirmText: 'Очистить историю',
+      cancelText: 'Отмена',
+      danger: true,
+    });
+
+    if (!confirmed || unmounted) {
+      return;
+    }
+
+    clearingTlog = true;
+    const clearBtn = /** @type {HTMLButtonElement | null} */ (
+      tlogBodyEl.querySelector('#btn-tlog-clear')
+    );
+    if (clearBtn) {
+      clearBtn.disabled = true;
+      clearBtn.innerHTML =
+        '<span class="spinner" aria-hidden="true"></span><span>Очистка…</span>';
+    }
+
+    try {
+      const res = await api.clearTrafficLog();
+      if (unmounted) {
+        return;
+      }
+
+      const counts = extractClearTrafficLogCounts(res);
+      if (counts.hourly !== null && counts.daily !== null && counts.total !== null) {
+        showToast(
+          `История посещения сайтов очищена (удалено строк: ${counts.total.toLocaleString('ru-RU')} — 48ч: ${counts.hourly.toLocaleString('ru-RU')}, 90д: ${counts.daily.toLocaleString('ru-RU')}).`,
+          'success'
+        );
+      } else if (counts.total !== null) {
+        showToast(
+          `История посещения сайтов очищена (удалено строк: ${counts.total.toLocaleString('ru-RU')}).`,
+          'success'
+        );
+      } else {
+        showToast('История посещения сайтов очищена.', 'success');
+      }
+
+      if (tlogState && tlogState.runtime) {
+        tlogState.runtime.hourly_rows = 0;
+        tlogState.runtime.daily_rows = 0;
+        renderTrafficLogSection({ preserveFormValues: true });
+      }
+
+      await loadTrafficLogSettings({ silent: true });
+    } catch (err) {
+      if (!unmounted) {
+        showToast(formatApiError(err), 'error', 6500);
+      }
+    } finally {
+      clearingTlog = false;
+      if (!unmounted) {
+        const currentBtn = /** @type {HTMLButtonElement | null} */ (
+          tlogBodyEl.querySelector('#btn-tlog-clear')
+        );
+        if (currentBtn) {
+          currentBtn.disabled = false;
+          currentBtn.innerHTML = `${icon('trash')}<span>Очистить историю</span>`;
+        }
+      }
+    }
+  }
+
   async function refreshAll({ silent = false } = {}) {
     if (refreshingAll || unmounted) {
       return;
@@ -1270,6 +1882,7 @@ export function mountDiagnostics(container, ctx = {}) {
       await Promise.all([
         loadStatus({ silent }),
         loadDnsSettings({ silent }),
+        loadTrafficLogSettings({ silent }),
         loadDiagnostics({ silent }),
       ]);
     } finally {
@@ -1308,6 +1921,7 @@ export function mountDiagnostics(container, ctx = {}) {
       await Promise.all([
         loadStatus({ silent: true }),
         loadDnsSettings({ silent: true }),
+        loadTrafficLogSettings({ silent: true }),
         loadDiagnostics({ silent: true }),
       ]);
       if (typeof ctx.refreshStatus === 'function') {
@@ -1498,6 +2112,41 @@ export function mountDiagnostics(container, ctx = {}) {
     showDnsFormError('');
   };
 
+  const onTlogBodySubmit = (event) => {
+    const target = event.target;
+    if (target instanceof HTMLFormElement && target.id === 'diag-tlog-form') {
+      handleTrafficLogSubmit(event);
+    }
+  };
+
+  const onTlogBodyClick = (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (target.closest('[data-action="reload-tlog"]')) {
+      loadTrafficLogSettings({ silent: false });
+      return;
+    }
+    if (target.closest('[data-action="open-traffic-log"]')) {
+      if (typeof ctx.navigate === 'function') {
+        ctx.navigate('traffic-log');
+      }
+      return;
+    }
+    if (target.closest('[data-action="clear-traffic-log"]')) {
+      handleClearTrafficLog();
+    }
+  };
+
+  const onTlogBodyChange = (event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.closest('#diag-tlog-form')) {
+      tlogDirty = true;
+      showTrafficLogFormError('');
+    }
+  };
+
   refreshAllBtn.addEventListener('click', onRefreshAllClick);
   applyBtn.addEventListener('click', handleApply);
   refreshTermBtn.addEventListener('click', onRefreshTerminalClick);
@@ -1507,6 +2156,9 @@ export function mountDiagnostics(container, ctx = {}) {
   dnsBodyEl.addEventListener('click', onDnsBodyClick);
   dnsBodyEl.addEventListener('input', onDnsBodyInput);
   dnsBodyEl.addEventListener('change', onDnsBodyInput);
+  tlogBodyEl.addEventListener('submit', onTlogBodySubmit);
+  tlogBodyEl.addEventListener('click', onTlogBodyClick);
+  tlogBodyEl.addEventListener('change', onTlogBodyChange);
   passwordForm.addEventListener('submit', handlePasswordSubmit);
   passwordForm.addEventListener('click', onPasswordFormClick);
   currentPasswordInput.addEventListener('input', onPasswordInput);
@@ -1516,6 +2168,7 @@ export function mountDiagnostics(container, ctx = {}) {
   // Первичная загрузка данных
   loadStatus({ silent: false });
   loadDnsSettings({ silent: false });
+  loadTrafficLogSettings({ silent: false });
   loadDiagnostics({ silent: false });
 
   return {
@@ -1531,6 +2184,9 @@ export function mountDiagnostics(container, ctx = {}) {
       dnsBodyEl.removeEventListener('click', onDnsBodyClick);
       dnsBodyEl.removeEventListener('input', onDnsBodyInput);
       dnsBodyEl.removeEventListener('change', onDnsBodyInput);
+      tlogBodyEl.removeEventListener('submit', onTlogBodySubmit);
+      tlogBodyEl.removeEventListener('click', onTlogBodyClick);
+      tlogBodyEl.removeEventListener('change', onTlogBodyChange);
       passwordForm.removeEventListener('submit', handlePasswordSubmit);
       passwordForm.removeEventListener('click', onPasswordFormClick);
       currentPasswordInput.removeEventListener('input', onPasswordInput);

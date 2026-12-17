@@ -22,6 +22,8 @@ from mynet.__main__ import _build_arg_parser, main as cli_main
 from mynet.app import AppPaths, MyNetApp
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
 from mynet.env import EnvConfig
+from mynet.metrics_db import MetricsDB
+from mynet.traffic_log import ConntrackEvent, DnsLogEvent, RoutingLookupContext, TrafficLogCollector
 
 
 def _valid_awg_key(seed_char: str) -> str:
@@ -117,6 +119,53 @@ class _FakeEventsProcess:
     def __init__(self, initial_lines: Sequence[str] = ()) -> None:
         self.stdout = _BlockingLineStream(initial_lines)
         self.stderr = io.StringIO("")
+        self.terminated: bool = False
+        self.killed: bool = False
+        self._returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._returncode = -15
+        self.stdout.close()
+
+    def kill(self) -> None:
+        self.killed = True
+        self._returncode = -9
+        self.stdout.close()
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._returncode is None:
+            self._returncode = 0
+        return self._returncode
+
+
+class _BlockingBinaryStream:
+    """Event-backed binary stream simulating a live pcap stdout pipe."""
+
+    def __init__(self) -> None:
+        self._closed = threading.Event()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
+    def read(self, size: int = -1) -> bytes:
+        self._closed.wait(timeout=5.0)
+        return b""
+
+    def close(self) -> None:
+        self._closed.set()
+
+
+class _FakeBinaryProcess:
+    """Mock binary `subprocess.Popen` for SNI tcpdump streams."""
+
+    def __init__(self) -> None:
+        self.stdout = _BlockingBinaryStream()
+        self.stderr = io.BytesIO(b"")
         self.terminated: bool = False
         self.killed: bool = False
         self._returncode: int | None = None
@@ -432,6 +481,8 @@ class TestMyNetAppIntegration(unittest.TestCase):
             self.assertIs(app.ipset_updater._dns_manager, app.dns_manager)
             self.assertIs(app.api_service.domain_group_manager, app.domain_group_manager)
             self.assertIs(app.api_service.dns_manager, app.dns_manager)
+            self.assertIsInstance(app.traffic_log_collector, TrafficLogCollector)
+            self.assertIs(app.api_service.traffic_log_collector, app.traffic_log_collector)
 
             try:
                 app.start()
@@ -708,6 +759,141 @@ class TestMyNetAppIntegration(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertFalse(app.is_running)
             self.assertIsNone(app.bound_port)
+
+    def test_traffic_log_collector_lifecycle_recovery_and_flush_on_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            paths = AppPaths.from_base_dir(base)
+            proc_root = _make_fake_proc(base)
+
+            runner = _MockDockerRunner(amnezia_running=True)
+            docker = AmneziaDockerClient(runner=runner)
+            fake_events_proc = _FakeEventsProcess()
+            spawned_tlog_cmds: list[list[str]] = []
+            spawned_tlog_procs: list[Any] = []
+            spawn_lock = threading.Lock()
+
+            def fake_tlog_factory(cmd: Sequence[str], *, binary: bool = False) -> Any:
+                proc: Any = _FakeBinaryProcess() if binary else _FakeEventsProcess()
+                with spawn_lock:
+                    spawned_tlog_cmds.append([str(part) for part in cmd])
+                    spawned_tlog_procs.append(proc)
+                return proc
+
+            # 1. With enable_watchers=False, traffic_log_collector must NOT be started
+            app_no_watchers = MyNetApp(
+                env=EnvConfig(healthcheck_interval=60, ipset_update_interval=3600),
+                paths=paths,
+                host="127.0.0.1",
+                port=0,
+                docker=docker,
+                events_process_factory=lambda _cmd: _FakeEventsProcess(),
+                traffic_log_process_factory=fake_tlog_factory,
+                proc_root=proc_root,
+                enable_watchers=False,
+                enable_healthcheck=False,
+            )
+            try:
+                app_no_watchers.store.update_traffic_log({"enabled": True, "sni_enabled": True})
+                app_no_watchers.start(run_initial_sync=False, run_initial_apply=False)
+                self.assertFalse(app_no_watchers.traffic_log_collector.get_runtime_status()["running"])
+                self.assertEqual(spawned_tlog_cmds, [])
+            finally:
+                app_no_watchers.stop(timeout=3.0)
+
+            # 2. With enable_watchers=True and traffic_log enabled, collector starts,
+            #    receives Amnezia restart notification, and flushes pending events BEFORE MetricsDB closes.
+            app = MyNetApp(
+                env=EnvConfig(healthcheck_interval=60, ipset_update_interval=3600),
+                paths=paths,
+                host="127.0.0.1",
+                port=0,
+                docker=docker,
+                events_process_factory=lambda _cmd: fake_events_proc,
+                traffic_log_process_factory=fake_tlog_factory,
+                proc_root=proc_root,
+                enable_watchers=True,
+                enable_healthcheck=False,
+            )
+
+            try:
+                app.start(run_initial_sync=True, run_initial_apply=True)
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not app.traffic_log_collector.get_runtime_status()["running"]:
+                    time.sleep(0.02)
+
+                status = app.traffic_log_collector.get_runtime_status()
+                self.assertTrue(status["running"])
+                self.assertTrue(status["enabled"])
+                self.assertTrue(status["sni_enabled"])
+                with spawn_lock:
+                    self.assertTrue(
+                        any("conntrack" in cmd for cmd in spawned_tlog_cmds),
+                        msg=f"Expected conntrack reader to start, got {spawned_tlog_cmds}",
+                    )
+
+                # _get_traffic_log_runtime_maps reads direction_marks populated by initial apply
+                dir_marks, _iface_map = app._get_traffic_log_runtime_maps()
+                self.assertIn("direct", dir_marks)
+                self.assertIn("local", dir_marks)
+
+                # Amnezia container recovery notifies traffic_log_collector.notify_amnezia_restarted
+                with mock.patch.object(
+                    app.traffic_log_collector,
+                    "notify_amnezia_restarted",
+                    wraps=app.traffic_log_collector.notify_amnezia_restarted,
+                ) as spy_restart:
+                    app.docker_watcher.recover_amnezia("amnezia-awg2")
+                    spy_restart.assert_called_once_with("amnezia-awg2")
+
+                # Push a synthetic completed flow into correlator buffer right before stop()
+                ctx = RoutingLookupContext.from_settings(
+                    app.store.get_snapshot(),
+                    direction_marks=dir_marks,
+                )
+                now_ts = float(int(time.time()))
+                app.traffic_log_collector.correlator.on_dns_event(
+                    DnsLogEvent(kind="query", domain="www.example.com", value="10.8.1.2"),
+                    now=now_ts,
+                )
+                app.traffic_log_collector.correlator.on_dns_event(
+                    DnsLogEvent(kind="reply", domain="www.example.com", value="93.184.216.34"),
+                    now=now_ts,
+                )
+                app.traffic_log_collector.correlator.on_conntrack_event(
+                    ConntrackEvent(
+                        event_type="DESTROY",
+                        proto="tcp",
+                        src_ip="10.8.1.2",
+                        dst_ip="93.184.216.34",
+                        sport=51000,
+                        dport=443,
+                        orig_bytes=1200,
+                        reply_bytes=8800,
+                        mark=dir_marks["direct"],
+                    ),
+                    context=ctx,
+                    now=now_ts,
+                )
+            finally:
+                app.stop(timeout=3.0)
+
+            # Collector stopped cleanly and terminated all child streams
+            self.assertFalse(app.traffic_log_collector.get_runtime_status()["running"])
+            with spawn_lock:
+                self.assertTrue(all(p.terminated or p.stdout.closed for p in spawned_tlog_procs))
+
+            # Verify final flush persisted the buffered record into SQLite before MetricsDB.close()
+            verify_db = MetricsDB(paths.metrics_db_path)
+            try:
+                res = verify_db.query_site_usage(hours=24)
+                self.assertEqual(res["total_count"], 1)
+                self.assertEqual(res["items"][0]["site"], "example.com")
+                self.assertEqual(res["items"][0]["total_bytes"], 10_000)
+                self.assertEqual(res["items"][0]["hits"], 1)
+            finally:
+                verify_db.close()
 
 
 class TestAppPathsAndCLI(unittest.TestCase):

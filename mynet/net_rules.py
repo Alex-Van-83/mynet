@@ -36,6 +36,7 @@ from mynet.constants import (
     IPTABLES_MANGLE_PREROUTING_CHAIN,
     IPTABLES_NAT_POSTROUTING_CHAIN,
     IPTABLES_NAT_PREROUTING_CHAIN,
+    IPTABLES_SNI_CHAIN,
     IPTABLES_STATS_CHAIN,
     IPTABLES_STATS_CLIENT_IN_PREFIX,
     IPTABLES_STATS_CLIENT_OUT_PREFIX,
@@ -51,6 +52,7 @@ from mynet.constants import (
     IP_RULE_OIF_OFFSET,
     MAX_INTERFACES,
     ROUTE_TABLE_MIN,
+    TRAFFIC_LOG_NFLOG_GROUP,
     TUNNEL_MARK_BASE,
     MyNetError,
 )
@@ -1467,10 +1469,79 @@ def build_network_plan(
     for chain_name in (IPTABLES_STATS_OTHER_OUT_CHAIN, IPTABLES_STATS_OTHER_IN_CHAIN):
         _append_stats_counter_rules(chain_name, other_entries)
 
+    # 4.5b Optional passive SNI / HTTP Host capture chain (MYNET_SNI)
+    raw_traffic_log = settings.get("traffic_log")
+    if isinstance(raw_traffic_log, Mapping):
+        tlog_enabled = bool(raw_traffic_log.get("enabled", False))
+        sni_enabled = bool(raw_traffic_log.get("sni_enabled", True))
+    else:
+        tlog_enabled = False
+        sni_enabled = True
+
+    sni_active = tlog_enabled and sni_enabled
+    if sni_active:
+        mangle_chains.append(IPTABLES_SNI_CHAIN)
+        mangle_rules.extend(
+            [
+                [
+                    "-A",
+                    IPTABLES_SNI_CHAIN,
+                    "-i",
+                    amz_iface,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    "443",
+                    "-m",
+                    "connbytes",
+                    "--connbytes",
+                    "1:6",
+                    "--connbytes-dir",
+                    "original",
+                    "--connbytes-mode",
+                    "packets",
+                    "-j",
+                    "NFLOG",
+                    "--nflog-group",
+                    str(TRAFFIC_LOG_NFLOG_GROUP),
+                    "--nflog-range",
+                    "1600",
+                ],
+                [
+                    "-A",
+                    IPTABLES_SNI_CHAIN,
+                    "-i",
+                    amz_iface,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    "80",
+                    "-m",
+                    "connbytes",
+                    "--connbytes",
+                    "1:4",
+                    "--connbytes-dir",
+                    "original",
+                    "--connbytes-mode",
+                    "packets",
+                    "-j",
+                    "NFLOG",
+                    "--nflog-group",
+                    str(TRAFFIC_LOG_NFLOG_GROUP),
+                    "--nflog-range",
+                    "1024",
+                ],
+            ]
+        )
+
     # 4.6 MYNET_MANGLE_FORWARD, MYNET_MANGLE_INPUT, MYNET_MANGLE_OUTPUT
+    mangle_rules.append(["-A", IPTABLES_MANGLE_FORWARD_CHAIN, "-j", IPTABLES_STATS_CHAIN])
+    if sni_active:
+        mangle_rules.append(
+            ["-A", IPTABLES_MANGLE_FORWARD_CHAIN, "-i", amz_iface, "-j", IPTABLES_SNI_CHAIN]
+        )
     mangle_rules.extend(
         [
-            ["-A", IPTABLES_MANGLE_FORWARD_CHAIN, "-j", IPTABLES_STATS_CHAIN],
             [
                 "-A",
                 IPTABLES_MANGLE_FORWARD_CHAIN,

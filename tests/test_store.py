@@ -98,6 +98,10 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                     "listen_port": 5353,
                     "block_doh_canaries": True,
                 },
+                "traffic_log": {
+                    "enabled": False,
+                    "sni_enabled": True,
+                },
                 "domain_groups": [],
                 "ipsets": [],
                 "routes": [],
@@ -278,6 +282,10 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                     "block_doh_canaries": True,
                 },
             )
+            self.assertEqual(
+                store.get_traffic_log(),
+                {"enabled": False, "sni_enabled": True},
+            )
             self.assertEqual(store.list_domain_groups(), [])
             self.assertEqual(
                 store.get_ipset("set_legacy"),
@@ -290,6 +298,79 @@ class SettingsStoreInitializationTests(unittest.TestCase):
                     "domain_group_ids": [],
                     "dynamic_ttl": 86400,
                 },
+            )
+
+            # Explicit traffic_log: null also falls back cleanly to defaults
+            legacy_doc["traffic_log"] = None
+            legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
+            store_null = SettingsStore(legacy_path)
+            self.assertEqual(
+                store_null.get_traffic_log(),
+                {"enabled": False, "sni_enabled": True},
+            )
+
+            # Explicit traffic_log section on disk is loaded and normalized
+            legacy_doc["traffic_log"] = {"enabled": True, "sni_enabled": False}
+            legacy_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
+            store_explicit = SettingsStore(legacy_path)
+            self.assertEqual(
+                store_explicit.get_traffic_log(),
+                {"enabled": True, "sni_enabled": False},
+            )
+
+    def test_traffic_log_get_and_update_persistence_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            settings_path = Path(tmp_dir) / "configs" / "settings.json"
+            store = SettingsStore(settings_path)
+
+            initial = store.get_traffic_log()
+            self.assertEqual(initial, {"enabled": False, "sni_enabled": True})
+
+            # Deepcopy isolation
+            initial["enabled"] = True
+            self.assertEqual(store.get_traffic_log(), {"enabled": False, "sni_enabled": True})
+
+            # Partial update: enable traffic log, preserve sni_enabled=True
+            updated_1 = store.update_traffic_log({"enabled": True})
+            self.assertEqual(updated_1, {"enabled": True, "sni_enabled": True})
+            updated_1["sni_enabled"] = False
+            self.assertEqual(store.get_traffic_log(), {"enabled": True, "sni_enabled": True})
+
+            # Partial update: disable SNI, preserve enabled=True
+            updated_2 = store.update_traffic_log({"sni_enabled": False})
+            self.assertEqual(updated_2, {"enabled": True, "sni_enabled": False})
+
+            # Persisted to disk and survives reload
+            on_disk = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["traffic_log"], {"enabled": True, "sni_enabled": False})
+            reloaded = SettingsStore(settings_path)
+            self.assertEqual(reloaded.get_traffic_log(), {"enabled": True, "sni_enabled": False})
+
+            # Full update
+            updated_3 = store.update_traffic_log({"enabled": False, "sni_enabled": True})
+            self.assertEqual(updated_3, {"enabled": False, "sni_enabled": True})
+
+            # Invalid payloads raise BadRequestError and leave state/disk untouched
+            before_err = store.get_snapshot()
+            for bad in (
+                {"enabled": "true"},
+                {"enabled": 1},
+                {"enabled": None},
+                {"sni_enabled": "false"},
+                {"sni_enabled": 0},
+                {"sni_enabled": None},
+                "not-a-dict",
+                None,
+            ):
+                with self.subTest(payload=bad):
+                    with self.assertRaises(BadRequestError) as ctx:
+                        store.update_traffic_log(bad)  # type: ignore[arg-type]
+                    self.assertEqual(ctx.exception.http_status, 400)
+
+            self.assertEqual(store.get_snapshot(), before_err)
+            self.assertEqual(
+                json.loads(settings_path.read_text(encoding="utf-8")),
+                before_err,
             )
 
 

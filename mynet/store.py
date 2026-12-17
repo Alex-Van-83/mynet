@@ -43,6 +43,7 @@ from mynet.validation import (
     validate_ipset_payload,
     validate_route_payload,
     validate_table_payload,
+    validate_traffic_log_payload,
 )
 
 __all__ = ["SettingsStore"]
@@ -79,6 +80,13 @@ def _make_default_dns() -> dict[str, Any]:
     }
 
 
+def _make_default_traffic_log() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "sni_enabled": True,
+    }
+
+
 def _make_default_settings() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -87,6 +95,7 @@ def _make_default_settings() -> dict[str, Any]:
         "interfaces": [],
         "tables": [],
         "dns": _make_default_dns(),
+        "traffic_log": _make_default_traffic_log(),
         "domain_groups": [],
         "ipsets": [],
         "routes": [],
@@ -408,6 +417,12 @@ class SettingsStore:
         else:
             dns = validate_dns_payload(raw_dns)
 
+        raw_traffic_log = parsed.get("traffic_log")
+        if raw_traffic_log is None:
+            traffic_log = _make_default_traffic_log()
+        else:
+            traffic_log = validate_traffic_log_payload(raw_traffic_log)
+
         try:
             raw_interfaces = parsed.get("interfaces", [])
             if not isinstance(raw_interfaces, list):
@@ -551,6 +566,7 @@ class SettingsStore:
             "interfaces": interfaces,
             "tables": tables,
             "dns": dns,
+            "traffic_log": traffic_log,
             "domain_groups": domain_groups,
             "ipsets": ipsets,
             "routes": routes,
@@ -961,6 +977,26 @@ class SettingsStore:
             self._atomic_write(next_data)
             self._data = next_data
             return copy.deepcopy(self._data["dns"])
+
+    # ------------------------------------------------------------------
+    # Traffic log settings
+    # ------------------------------------------------------------------
+
+    def get_traffic_log(self) -> dict[str, Any]:
+        """Return a deep copy of the ``traffic_log`` settings section."""
+        with self.lock:
+            return copy.deepcopy(self._data["traffic_log"])
+
+    def update_traffic_log(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and atomically update the ``traffic_log`` settings section."""
+        with self.lock:
+            current = self._data["traffic_log"]
+            normalized = validate_traffic_log_payload(payload, existing=current)
+            next_data = copy.deepcopy(self._data)
+            next_data["traffic_log"] = normalized
+            self._atomic_write(next_data)
+            self._data = next_data
+            return copy.deepcopy(self._data["traffic_log"])
 
     # ------------------------------------------------------------------
     # Domain groups (domain_groups) CRUD

@@ -34,8 +34,14 @@ from mynet.constants import (
     IPTABLES_MANGLE_PREROUTING_CHAIN,
     IPTABLES_NAT_POSTROUTING_CHAIN,
     IPTABLES_NAT_PREROUTING_CHAIN,
+    IPTABLES_SNI_CHAIN,
     IPTABLES_STATS_CHAIN,
     MAX_INTERFACES,
+    TRAFFIC_LOG_DNS_LOG_MAX_BYTES,
+    TRAFFIC_LOG_DNS_LOG_PATH,
+    TRAFFIC_LOG_DROP_INTERFACE_ID,
+    TRAFFIC_LOG_FLUSH_INTERVAL_SECONDS,
+    TRAFFIC_LOG_NFLOG_GROUP,
     TUNNEL_MARK_BASE,
     MyNetError,
 )
@@ -1002,6 +1008,169 @@ class TestStdinIpsetGatewayAndConstants(unittest.TestCase):
         self.assertEqual(ctx.exception.details["container"], "amnezia-awg2")
         self.assertEqual(ctx.exception.details["returncode"], 1)
 
+    def test_ensure_conntrack_installed_when_already_present(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v conntrack >/dev/null 2>&1",
+                ): CommandResult(returncode=0, stdout="", stderr="")
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_conntrack_installed("amnezia-awg2")
+        self.assertFalse(installed_now)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertNotIn("apk", [part for call in runner.calls for part in call[0]])
+
+    def test_ensure_conntrack_installed_installs_via_apk_when_missing(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v conntrack >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "conntrack-tools",
+                ): CommandResult(returncode=0, stdout="OK: 17 MiB in 22 packages\n", stderr=""),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_conntrack_installed("amnezia-awg2")
+        self.assertTrue(installed_now)
+        self.assertEqual(
+            runner.calls[1],
+            (
+                ("docker", "exec", "amnezia-awg2", "apk", "add", "--no-cache", "conntrack-tools"),
+                60.0,
+            ),
+        )
+
+    def test_ensure_conntrack_installed_raises_mynet_error_on_apk_failure(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v conntrack >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "conntrack-tools",
+                ): CommandResult(returncode=1, stdout="", stderr="ERROR: temporary error\n"),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        with self.assertRaises(MyNetError) as ctx:
+            client.ensure_conntrack_installed("amnezia-awg2")
+        self.assertEqual(ctx.exception.code, "CONNTRACK_INSTALL_FAILED")
+        self.assertEqual(ctx.exception.http_status, 500)
+        self.assertEqual(ctx.exception.details["container"], "amnezia-awg2")
+        self.assertEqual(ctx.exception.details["returncode"], 1)
+        self.assertEqual(ctx.exception.details["stderr"], "ERROR: temporary error")
+
+    def test_ensure_tcpdump_installed_when_already_present(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v tcpdump >/dev/null 2>&1",
+                ): CommandResult(returncode=0, stdout="", stderr="")
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_tcpdump_installed("amnezia-awg2")
+        self.assertFalse(installed_now)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertNotIn("apk", [part for call in runner.calls for part in call[0]])
+
+    def test_ensure_tcpdump_installed_installs_via_apk_when_missing(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v tcpdump >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "tcpdump",
+                ): CommandResult(returncode=0, stdout="OK: 18 MiB in 23 packages\n", stderr=""),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        installed_now = client.ensure_tcpdump_installed("amnezia-awg2")
+        self.assertTrue(installed_now)
+        self.assertEqual(
+            runner.calls[1],
+            (("docker", "exec", "amnezia-awg2", "apk", "add", "--no-cache", "tcpdump"), 60.0),
+        )
+
+    def test_ensure_tcpdump_installed_raises_mynet_error_on_apk_failure(self) -> None:
+        runner = FakeRunner(
+            {
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "sh",
+                    "-c",
+                    "command -v tcpdump >/dev/null 2>&1",
+                ): CommandResult(returncode=1, stdout="", stderr=""),
+                (
+                    "docker",
+                    "exec",
+                    "amnezia-awg2",
+                    "apk",
+                    "add",
+                    "--no-cache",
+                    "tcpdump",
+                ): CommandResult(returncode=1, stdout="", stderr="ERROR: network unreachable\n"),
+            }
+        )
+        client = AmneziaDockerClient(runner=runner)
+        with self.assertRaises(MyNetError) as ctx:
+            client.ensure_tcpdump_installed("amnezia-awg2")
+        self.assertEqual(ctx.exception.code, "TCPDUMP_INSTALL_FAILED")
+        self.assertEqual(ctx.exception.http_status, 500)
+        self.assertEqual(ctx.exception.details["container"], "amnezia-awg2")
+        self.assertEqual(ctx.exception.details["returncode"], 1)
+        self.assertEqual(ctx.exception.details["stderr"], "ERROR: network unreachable")
+
     def test_parse_default_route_variants_and_filtering(self) -> None:
         self.assertEqual(
             parse_default_route("default via 172.29.172.1 dev eth0\n"),
@@ -1098,11 +1267,19 @@ class TestStdinIpsetGatewayAndConstants(unittest.TestCase):
             IPTABLES_FILTER_FORWARD_CHAIN,
             IPTABLES_NAT_PREROUTING_CHAIN,
             IPTABLES_NAT_POSTROUTING_CHAIN,
+            IPTABLES_SNI_CHAIN,
         )
         for chain in chain_names:
             with self.subTest(chain=chain):
                 self.assertTrue(chain.startswith(IPTABLES_CHAIN_PREFIX))
         self.assertEqual(len(set(chain_names)), len(chain_names))
+
+        self.assertEqual(IPTABLES_SNI_CHAIN, "MYNET_SNI")
+        self.assertEqual(TRAFFIC_LOG_NFLOG_GROUP, 42)
+        self.assertEqual(TRAFFIC_LOG_DNS_LOG_PATH, "/tmp/mynet-dns.log")
+        self.assertEqual(TRAFFIC_LOG_DNS_LOG_MAX_BYTES, 2 * 1024 * 1024)
+        self.assertEqual(TRAFFIC_LOG_DROP_INTERFACE_ID, "__drop__")
+        self.assertEqual(TRAFFIC_LOG_FLUSH_INTERVAL_SECONDS, 10.0)
 
         self.assertTrue(DEFAULT_IPSETS_STATUS_PATH.startswith(f"{DEFAULT_DATA_DIR}/"))
         self.assertTrue(DEFAULT_RUNTIME_STATE_PATH.startswith(f"{DEFAULT_DATA_DIR}/"))

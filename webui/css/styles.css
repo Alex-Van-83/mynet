@@ -2818,6 +2818,345 @@ table.data-table.active-clients-table tbody tr:hover,
 }
 
 /* ============================================================================
+ * Журнал трафика (ADR-007)
+ * ============================================================================ */
+
+.traffic-log-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.traffic-log-banner {
+  align-items: center;
+}
+
+.traffic-log-banner .icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.traffic-log-banner-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.traffic-log-banner-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.traffic-log-filters {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.traffic-log-filters-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px 14px;
+  flex-wrap: wrap;
+}
+
+.traffic-log-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.traffic-log-filter-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.traffic-log-filters .time-range-tabs button:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.traffic-log-filters .time-range-tabs button:disabled:hover {
+  color: var(--text-secondary);
+}
+
+.traffic-log-filter-search {
+  flex: 1 1 240px;
+  min-width: 220px;
+}
+
+.traffic-log-search-box {
+  max-width: none;
+}
+
+.traffic-log-search-box input {
+  height: 34px;
+  background: var(--bg-input);
+  border-color: var(--border-strong);
+}
+
+.traffic-log-filters-selects {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  align-items: flex-end;
+}
+
+.traffic-log-select-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 150px;
+  flex: 1 1 165px;
+  max-width: 240px;
+}
+
+.traffic-log-select {
+  width: 100%;
+  max-width: none;
+  height: 34px;
+  background: var(--bg-input);
+  border-color: var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.traffic-log-filters-extras {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  min-height: 34px;
+}
+
+.traffic-log-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.traffic-log-checkbox:hover {
+  color: var(--text-primary);
+}
+
+.traffic-log-checkbox input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.traffic-log-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(240px, 1.5fr);
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.traffic-log-summary-item {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.traffic-log-summary-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.traffic-log-summary-value {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.traffic-log-summary-traffic {
+  display: flex;
+  align-items: baseline;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+}
+
+.traffic-log-summary-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+table.data-table th.th-sortable {
+  padding: 0;
+  user-select: none;
+}
+
+.th-sort-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 14px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  white-space: nowrap;
+  transition: color var(--transition), background-color var(--transition);
+}
+
+.th-sort-btn.is-right {
+  justify-content: flex-end;
+}
+
+.th-sort-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+th.th-sortable.is-sorted .th-sort-btn {
+  color: var(--accent);
+}
+
+.th-sort-indicator {
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.35;
+  transition: opacity var(--transition), color var(--transition);
+}
+
+.th-sort-btn:hover .th-sort-indicator {
+  opacity: 0.75;
+}
+
+th.th-sortable.is-sorted .th-sort-indicator {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.table-wrap.is-loading {
+  opacity: 0.65;
+  transition: opacity var(--transition);
+}
+
+table.data-table.traffic-log-table td {
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+table.data-table.traffic-log-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.traffic-log-date-cell,
+.traffic-log-hits-cell {
+  white-space: nowrap;
+}
+
+.traffic-log-bytes-cell {
+  white-space: nowrap;
+}
+
+.traffic-log-bytes-total {
+  justify-content: flex-end;
+}
+
+.traffic-log-site-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 280px;
+  min-width: 0;
+}
+
+.traffic-log-site {
+  color: var(--accent);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge-ip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--warning-soft);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: var(--warning);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.traffic-log-route-name {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.traffic-log-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: rgba(15, 21, 35, 0.55);
+}
+
+.traffic-log-pagination-info {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.traffic-log-pagination-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ============================================================================
  * Адаптивность (Tablet & Mobile)
  * ============================================================================ */
 
@@ -2828,6 +3167,10 @@ table.data-table.active-clients-table tbody tr:hover,
 
   .dashboard-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .traffic-log-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -2983,5 +3326,60 @@ table.data-table.active-clients-table tbody tr:hover,
 
   .active-client-name {
     max-width: 150px;
+  }
+
+  .traffic-log-filters {
+    padding: 12px;
+  }
+
+  .traffic-log-filter-group {
+    width: 100%;
+  }
+
+  .traffic-log-filters .time-range-tabs {
+    width: 100%;
+    overflow-x: auto;
+    max-width: 100%;
+  }
+
+  .traffic-log-select-field {
+    max-width: none;
+    flex: 1 1 100%;
+  }
+
+  .traffic-log-filters-extras {
+    margin-left: 0;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .traffic-log-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .traffic-log-summary-value {
+    font-size: 16px;
+  }
+
+  table.data-table.traffic-log-table .th-sort-btn {
+    padding: 10px 10px;
+  }
+
+  table.data-table.traffic-log-table td {
+    padding: 9px 10px;
+    font-size: 12.5px;
+  }
+
+  .traffic-log-site-cell {
+    max-width: 190px;
+  }
+
+  .traffic-log-pagination {
+    padding: 10px 12px;
+  }
+
+  .traffic-log-pagination-actions {
+    width: 100%;
+    justify-content: space-between;
   }
 }

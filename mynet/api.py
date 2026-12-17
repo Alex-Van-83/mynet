@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import copy
+import csv
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import logging
 import mimetypes
@@ -19,8 +22,10 @@ from mynet.apply_engine import ApplyEngine, ApplyResult
 from mynet.auth import AuthManager
 from mynet.awg_config import parse_awg_config, uses_awg2_features
 from mynet.constants import (
+    CLIENT_OTHER_ID,
     DEFAULT_DNS_LISTEN_PORT,
     DEFAULT_IPSET_MODE,
+    TRAFFIC_LOG_DROP_INTERFACE_ID,
     BadRequestError,
     MyNetError,
     NotFoundError,
@@ -37,19 +42,25 @@ from mynet.metrics_db import (
     DAILY_RETENTION_DAYS,
     DETAIL_RETENTION_HOURS,
     INCIDENT_RETENTION_DAYS,
+    SITE_USAGE_DAILY_RETENTION_DAYS,
+    SITE_USAGE_HOURLY_RETENTION_HOURS,
     VALID_CLIENT_ROUTE_GRANULARITIES,
     VALID_CLIENT_ROUTE_GROUP_BY,
     VALID_ENTITY_TYPES,
+    VALID_SITE_USAGE_GRANULARITIES,
+    VALID_SITE_USAGE_SORT_BY,
     MetricsDB,
     bytes_delta_to_mbps,
 )
 from mynet.store import SettingsStore
+from mynet.traffic_log import TrafficLogCollector
 
 logger = logging.getLogger(__name__)
 
 MAX_JSON_BODY_BYTES: int = 2 * 1024 * 1024
 
 __all__ = [
+    "APIResponse",
     "MAX_JSON_BODY_BYTES",
     "MyNetAPIService",
     "MyNetHTTPServer",
@@ -118,11 +129,13 @@ class RequestContext:
 
 @dataclass(frozen=True, slots=True)
 class APIResponse:
-    """Structured JSON response produced by an API route handler."""
+    """Structured JSON or raw binary/text response produced by an API route handler."""
 
     status: int = 200
     body: Any = None
     headers: tuple[tuple[str, str], ...] = ()
+    raw_body: bytes | None = None
+    content_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +217,7 @@ class MyNetAPIService:
         health_monitor: HealthMonitor,
         domain_group_manager: DomainGroupManager | None = None,
         dns_manager: DnsManager | None = None,
+        traffic_log_collector: TrafficLogCollector | None = None,
         env: EnvConfig | None = None,
         static_dir: str | Path | None = None,
     ) -> None:
@@ -222,6 +236,7 @@ class MyNetAPIService:
         self.dns_manager: DnsManager = (
             dns_manager if dns_manager is not None else apply_engine.dns_manager
         )
+        self.traffic_log_collector: TrafficLogCollector | None = traffic_log_collector
         self.env: EnvConfig = env if env is not None else apply_engine.env
         self.static_dir: Path | None = Path(static_dir) if static_dir is not None else None
 
@@ -319,6 +334,29 @@ class MyNetAPIService:
         # DNS interception settings & status endpoints
         self._register_route("GET", "/api/dns", self._handle_dns_get)
         self._register_route("PUT", "/api/dns", self._handle_dns_update)
+
+        # Traffic log (site usage) settings, query, CSV export & clear endpoints
+        self._register_route(
+            "GET",
+            "/api/traffic-log/settings",
+            self._handle_traffic_log_settings_get,
+        )
+        self._register_route(
+            "PUT",
+            "/api/traffic-log/settings",
+            self._handle_traffic_log_settings_update,
+        )
+        self._register_route("GET", "/api/traffic-log", self._handle_traffic_log_query)
+        self._register_route(
+            "GET",
+            "/api/traffic-log/export.csv",
+            self._handle_traffic_log_export_csv,
+        )
+        self._register_route(
+            "POST",
+            "/api/traffic-log/clear",
+            self._handle_traffic_log_clear,
+        )
 
         # IP-lists (ipsets) CRUD, manual refresh & dynamic flush endpoints
         self._register_route("GET", "/api/ipsets", self._handle_ipsets_list)
@@ -430,6 +468,30 @@ class MyNetAPIService:
                         seen.add(cleaned)
                         result.append(cleaned)
         return result
+
+    @staticmethod
+    def _parse_bool_query(
+        query: Mapping[str, Sequence[str]],
+        name: str,
+        default: bool = False,
+    ) -> bool:
+        """Parse a boolean query parameter (`1/true/yes/on` vs `0/false/no/off`)."""
+        values = query.get(name)
+        if not values:
+            return default
+        raw = str(values[0]).strip()
+        if not raw:
+            return default
+        lowered = raw.lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+        raise BadRequestError(
+            f"Параметр запроса «{name}» должен быть булевым значением (true/false/1/0).",
+            code="INVALID_QUERY_PARAM",
+            details={"param": name, "value": raw},
+        )
 
     @staticmethod
     def _require_str_field(
@@ -2006,12 +2068,388 @@ class MyNetAPIService:
                 container_name=apply_result.container_name,
             )
 
+        if self.traffic_log_collector is not None:
+            try:
+                self.traffic_log_collector.reconfigure()
+            except Exception as exc:
+                logger.warning(
+                    "Не удалось переконфигурировать TrafficLogCollector после обновления DNS: %s",
+                    exc,
+                )
+
         return APIResponse(
             status=200,
             body={
                 "dns": updated_dns,
                 "status": dns_status.to_dict(),
                 "apply": apply_result.to_dict(),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Traffic log (site usage) endpoints
+    # ------------------------------------------------------------------
+
+    def _read_traffic_log_runtime_status(
+        self,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return live TrafficLogCollector status or a safe fallback snapshot when detached."""
+        if self.traffic_log_collector is not None:
+            return self.traffic_log_collector.get_runtime_status()
+
+        tlog_cfg = cfg if cfg is not None else self.store.get_traffic_log()
+        dns_cfg = self.store.get_dns()
+        hourly_rows = 0
+        daily_rows = 0
+        try:
+            counts = self.metrics_db.get_site_usage_counts()
+            hourly_rows = int(counts.get("hourly_rows", 0))
+            daily_rows = int(counts.get("daily_rows", 0))
+        except Exception:
+            pass
+
+        return {
+            "enabled": bool(tlog_cfg.get("enabled", False)),
+            "sni_enabled": bool(tlog_cfg.get("sni_enabled", True)),
+            "running": False,
+            "conntrack_ok": False,
+            "dns_ok": False,
+            "dns_enabled": bool(dns_cfg.get("enabled", False)),
+            "sni_ok": False,
+            "sni_mode": "off",
+            "dns_cache_size": 0,
+            "active_flows": 0,
+            "hourly_rows": hourly_rows,
+            "daily_rows": daily_rows,
+            "last_error": None,
+        }
+
+    def _parse_traffic_log_query(
+        self,
+        query: Mapping[str, Sequence[str]],
+        *,
+        include_pagination: bool,
+    ) -> dict[str, Any]:
+        """Parse and validate query parameters shared by `/api/traffic-log` and CSV export."""
+        hours_opt: int | None = None
+        if self._parse_optional_str_query(query, "hours") is not None:
+            hours_opt = self._parse_int_query(
+                query,
+                "hours",
+                24,
+                min_value=1,
+                max_value=SITE_USAGE_HOURLY_RETENTION_HOURS,
+            )
+
+        days_opt: int | None = None
+        if self._parse_optional_str_query(query, "days") is not None:
+            days_opt = self._parse_int_query(
+                query,
+                "days",
+                7,
+                min_value=1,
+                max_value=SITE_USAGE_DAILY_RETENTION_DAYS,
+            )
+
+        granularity_raw = self._parse_optional_str_query(query, "granularity") or "auto"
+        granularity = granularity_raw.lower()
+        if granularity not in VALID_SITE_USAGE_GRANULARITIES:
+            raise BadRequestError(
+                f"Неподдерживаемый параметр granularity: {granularity_raw!r}.",
+                code="INVALID_QUERY_PARAM",
+                details={
+                    "param": "granularity",
+                    "value": granularity_raw,
+                    "allowed": list(VALID_SITE_USAGE_GRANULARITIES),
+                },
+            )
+
+        client_ids = self._parse_str_list_query(query, "client_id", "client_ids")
+        site_query = self._parse_optional_str_query(query, "site")
+        direction_ids = self._parse_str_list_query(query, "direction_id", "direction_ids")
+        table_id = self._parse_optional_str_query(query, "table_id")
+        interface_id = self._parse_optional_str_query(query, "interface_id")
+        hide_ip_only = self._parse_bool_query(query, "hide_ip_only", default=False)
+
+        sort_by_raw = self._parse_optional_str_query(query, "sort_by") or "date"
+        sort_by = sort_by_raw.lower()
+        if sort_by not in VALID_SITE_USAGE_SORT_BY:
+            raise BadRequestError(
+                f"Неподдерживаемый параметр sort_by: {sort_by_raw!r}.",
+                code="INVALID_QUERY_PARAM",
+                details={
+                    "param": "sort_by",
+                    "value": sort_by_raw,
+                    "allowed": list(VALID_SITE_USAGE_SORT_BY),
+                },
+            )
+
+        sort_dir_raw = self._parse_optional_str_query(query, "sort_dir") or "desc"
+        sort_dir = sort_dir_raw.lower()
+        if sort_dir not in ("asc", "desc"):
+            raise BadRequestError(
+                f"Неподдерживаемый параметр sort_dir: {sort_dir_raw!r}.",
+                code="INVALID_QUERY_PARAM",
+                details={
+                    "param": "sort_dir",
+                    "value": sort_dir_raw,
+                    "allowed": ["asc", "desc"],
+                },
+            )
+
+        params: dict[str, Any] = {
+            "hours": hours_opt,
+            "days": days_opt,
+            "granularity": granularity,
+            "client_ids": client_ids or None,
+            "site_query": site_query,
+            "direction_ids": direction_ids or None,
+            "table_id": table_id,
+            "interface_id": interface_id,
+            "hide_ip_only": hide_ip_only,
+            "sort_by": sort_by,
+            "sort_dir": sort_dir,
+        }
+        if include_pagination:
+            params["limit"] = self._parse_int_query(
+                query,
+                "limit",
+                100,
+                min_value=1,
+                max_value=500,
+            )
+            params["offset"] = self._parse_int_query(
+                query,
+                "offset",
+                0,
+                min_value=0,
+            )
+        else:
+            params["limit"] = 10000
+            params["offset"] = 0
+
+        return params
+
+    @staticmethod
+    def _enrich_traffic_log_items(
+        items: Sequence[Mapping[str, Any]],
+        settings: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Enrich site-usage rows with human-readable client/route/table/tunnel labels."""
+        clients_by_id: dict[str, Mapping[str, Any]] = {
+            str(client["id"]): client
+            for client in (settings.get("clients") or ())
+            if isinstance(client, Mapping) and isinstance(client.get("id"), str)
+        }
+        routes_by_id: dict[str, Mapping[str, Any]] = {
+            str(route["id"]): route
+            for route in (settings.get("routes") or ())
+            if isinstance(route, Mapping) and isinstance(route.get("id"), str)
+        }
+        tables_by_id: dict[str, Mapping[str, Any]] = {
+            str(table["id"]): table
+            for table in (settings.get("tables") or ())
+            if isinstance(table, Mapping) and isinstance(table.get("id"), str)
+        }
+        interfaces_by_id: dict[str, Mapping[str, Any]] = {
+            str(iface["id"]): iface
+            for iface in (settings.get("interfaces") or ())
+            if isinstance(iface, Mapping) and isinstance(iface.get("id"), str)
+        }
+
+        enriched: list[dict[str, Any]] = []
+        for row in items:
+            cid = str(row.get("client_id") or "")
+            if cid == CLIENT_OTHER_ID:
+                client_name = "Прочие клиенты"
+                client_ip = ""
+            else:
+                client_rec = clients_by_id.get(cid)
+                if client_rec is not None:
+                    client_name = str(client_rec.get("name") or cid)
+                    client_ip = str(client_rec.get("ip") or "")
+                else:
+                    client_name = cid
+                    client_ip = ""
+
+            did = str(row.get("direction_id") or "")
+            if did == "direct":
+                route_name = "По умолчанию (direct)"
+            elif did == "local":
+                route_name = "Локальный (VPN)"
+            else:
+                route_rec = routes_by_id.get(did)
+                route_name = str(route_rec.get("name") or did) if route_rec is not None else did
+
+            tid = str(row.get("table_id") or "")
+            if not tid:
+                table_name = "—"
+            else:
+                table_rec = tables_by_id.get(tid)
+                table_name = str(table_rec.get("name") or tid) if table_rec is not None else tid
+
+            iid = str(row.get("interface_id") or "")
+            if not iid:
+                interface_name = "direct"
+                linux_iface = "direct"
+            elif iid == TRAFFIC_LOG_DROP_INTERFACE_ID:
+                interface_name = "drop"
+                linux_iface = "drop"
+            else:
+                iface_rec = interfaces_by_id.get(iid)
+                if iface_rec is not None:
+                    interface_name = str(iface_rec.get("name") or iid)
+                    linux_iface = str(iface_rec.get("linux_iface") or "")
+                else:
+                    interface_name = iid
+                    linux_iface = ""
+
+            enriched.append(
+                {
+                    **row,
+                    "client_name": client_name,
+                    "client_ip": client_ip,
+                    "route_name": route_name,
+                    "table_name": table_name,
+                    "interface_name": interface_name,
+                    "linux_iface": linux_iface,
+                }
+            )
+        return enriched
+
+    def _handle_traffic_log_settings_get(self, ctx: RequestContext) -> APIResponse:
+        cfg = self.store.get_traffic_log()
+        runtime = self._read_traffic_log_runtime_status(cfg)
+        return APIResponse(
+            status=200,
+            body={
+                "traffic_log": cfg,
+                "runtime": runtime,
+            },
+        )
+
+    def _handle_traffic_log_settings_update(self, ctx: RequestContext) -> APIResponse:
+        apply_res: ApplyResult | None = None
+        apply_warning: str | None = None
+
+        with self.apply_engine.lock:
+            updated = self.store.update_traffic_log(ctx.body)
+            try:
+                apply_res = self._run_apply_locked(routing_only=False)
+            except (MyNetError, OSError) as exc:
+                apply_warning = exc.message if isinstance(exc, MyNetError) else str(exc)
+                logger.warning(
+                    "Настройки журнала трафика сохранены, но применение правил пропущено: %s",
+                    apply_warning,
+                )
+
+        if self.traffic_log_collector is not None:
+            try:
+                self.traffic_log_collector.reconfigure()
+            except Exception as exc:
+                logger.warning(
+                    "Не удалось переконфигурировать TrafficLogCollector: %s",
+                    exc,
+                )
+
+        runtime = self._read_traffic_log_runtime_status(updated)
+        if apply_warning is not None and not runtime.get("last_error"):
+            runtime = {**runtime, "last_error": apply_warning}
+
+        body: dict[str, Any] = {
+            "traffic_log": updated,
+            "runtime": runtime,
+            "apply": apply_res.to_dict() if apply_res is not None else None,
+        }
+        if apply_warning is not None:
+            body["apply_warning"] = apply_warning
+
+        return APIResponse(status=200, body=body)
+
+    def _handle_traffic_log_query(self, ctx: RequestContext) -> APIResponse:
+        params = self._parse_traffic_log_query(ctx.query, include_pagination=True)
+        result = self.metrics_db.query_site_usage(**params)
+        settings = self.store.get_snapshot()
+        enriched_items = self._enrich_traffic_log_items(result["items"], settings)
+        return APIResponse(
+            status=200,
+            body={
+                "granularity": result["granularity"],
+                "total_count": result["total_count"],
+                "limit": result["limit"],
+                "offset": result["offset"],
+                "summary": result["summary"],
+                "items": enriched_items,
+            },
+        )
+
+    def _handle_traffic_log_export_csv(self, ctx: RequestContext) -> APIResponse:
+        params = self._parse_traffic_log_query(ctx.query, include_pagination=False)
+        result = self.metrics_db.query_site_usage(**params)
+        settings = self.store.get_snapshot()
+        enriched_items = self._enrich_traffic_log_items(result["items"], settings)
+        effective_granularity = str(result["granularity"])
+
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "Дата",
+                "Клиент",
+                "Сайт",
+                "Количество обращений",
+                "Объём трафика (байт)",
+                "Маршрут",
+                "Таблица",
+                "Тоннель",
+            ]
+        )
+        for item in enriched_items:
+            if effective_granularity == "hourly" and item.get("hour_ts") is not None:
+                date_cell = datetime.fromtimestamp(
+                    int(item["hour_ts"]),
+                    tz=timezone.utc,
+                ).strftime("%Y-%m-%d %H:00 UTC")
+            else:
+                date_cell = str(item.get("date") or "")
+
+            writer.writerow(
+                [
+                    date_cell,
+                    item["client_name"],
+                    item["site"],
+                    item["hits"],
+                    item["total_bytes"],
+                    item["route_name"],
+                    item["table_name"],
+                    item["interface_name"],
+                ]
+            )
+
+        csv_bytes = buf.getvalue().encode("utf-8-sig")
+        return APIResponse(
+            status=200,
+            raw_body=csv_bytes,
+            content_type="text/csv; charset=utf-8",
+            headers=(
+                (
+                    "Content-Disposition",
+                    'attachment; filename="mynet-traffic-log.csv"',
+                ),
+            ),
+        )
+
+    def _handle_traffic_log_clear(self, ctx: RequestContext) -> APIResponse:
+        if self.traffic_log_collector is not None:
+            self.traffic_log_collector.clear_buffer()
+        res = self.metrics_db.clear_site_usage()
+        return APIResponse(
+            status=200,
+            body={
+                "ok": True,
+                "deleted_hourly": res["deleted_hourly"],
+                "deleted_daily": res["deleted_daily"],
             },
         )
 
@@ -2542,21 +2980,34 @@ class MyNetRequestHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 logger.debug("Соединение закрыто клиентом при отправке ответа (%s)", self.path)
 
+    def _send_api_response(
+        self,
+        response: APIResponse,
+        *,
+        send_body: bool = True,
+    ) -> None:
+        if response.raw_body is not None:
+            payload = response.raw_body
+            content_type = response.content_type or "application/octet-stream"
+        else:
+            payload = json.dumps(response.body, ensure_ascii=False).encode("utf-8")
+            content_type = response.content_type or "application/json; charset=utf-8"
+        self._send_raw_response(
+            response.status,
+            content_type=content_type,
+            payload=payload,
+            extra_headers=response.headers,
+            cache_control="no-store",
+            send_body=send_body,
+        )
+
     def _send_json_response(
         self,
         response: APIResponse,
         *,
         send_body: bool = True,
     ) -> None:
-        payload = json.dumps(response.body, ensure_ascii=False).encode("utf-8")
-        self._send_raw_response(
-            response.status,
-            content_type="application/json; charset=utf-8",
-            payload=payload,
-            extra_headers=response.headers,
-            cache_control="no-store",
-            send_body=send_body,
-        )
+        self._send_api_response(response, send_body=send_body)
 
     def _handle_request(self, method: str) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -2573,7 +3024,7 @@ class MyNetRequestHandler(BaseHTTPRequestHandler):
                 body_reader=self._read_json_body,
                 cookie_header=cookie_header,
             )
-            self._send_json_response(response, send_body=(method != "HEAD"))
+            self._send_api_response(response, send_body=(method != "HEAD"))
             return
 
         # Non-/api/* requests serve static Web-UI assets (GET / HEAD only)

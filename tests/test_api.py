@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Sequence
+import csv
+from datetime import datetime, timezone
 from http.client import HTTPConnection
+import io
 import json
 from pathlib import Path
 import struct
@@ -27,14 +30,21 @@ from mynet.api import (
 )
 from mynet.apply_engine import ApplyEngine
 from mynet.auth import AuthManager
-from mynet.constants import DIR_DIRECT_MARK, DIR_LOCAL_MARK, DNSMASQ_CONF_PATH, DNSMASQ_PID_PATH
+from mynet.constants import (
+    CLIENT_OTHER_ID,
+    DIR_DIRECT_MARK,
+    DIR_LOCAL_MARK,
+    DNSMASQ_CONF_PATH,
+    DNSMASQ_PID_PATH,
+    TRAFFIC_LOG_DROP_INTERFACE_ID,
+)
 from mynet.dns_manager import DnsManager
 from mynet.docker_amnezia import AmneziaDockerClient, CommandResult
 from mynet.domain_groups import DomainGroupManager
 from mynet.env import EnvConfig
 from mynet.healthcheck import HealthMonitor
 from mynet.ipset_manager import IPSetManager
-from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps
+from mynet.metrics_db import MetricsDB, bytes_delta_to_mbps, utc_day_from_ts, utc_hour_ts
 from mynet.store import SettingsStore
 
 
@@ -3317,6 +3327,539 @@ class TestMyNetAPI(unittest.TestCase):
         cr_bad = self._request("GET", "/api/metrics/client-routes?hours=bad", cookie=cookie)
         self.assertEqual(cr_bad.status, 400)
         self.assertEqual(cr_bad.json()["code"], "INVALID_QUERY_PARAM")
+
+    # ------------------------------------------------------------------
+    # Sprint 18: Traffic Log (site usage) REST API & CSV export
+    # ------------------------------------------------------------------
+
+    def test_traffic_log_endpoints_require_auth(self) -> None:
+        self.assertEqual(self._request("GET", "/api/traffic-log/settings").status, 401)
+        self.assertEqual(
+            self._request("PUT", "/api/traffic-log/settings", json_body={"enabled": True}).status,
+            401,
+        )
+        self.assertEqual(self._request("GET", "/api/traffic-log").status, 401)
+        self.assertEqual(self._request("GET", "/api/traffic-log/export.csv").status, 401)
+        self.assertEqual(self._request("POST", "/api/traffic-log/clear").status, 401)
+
+    def test_traffic_log_settings_get_put_and_dns_reconfigure(self) -> None:
+        _, cookie = self._login()
+
+        # 1. Default GET /api/traffic-log/settings without attached collector
+        self.metrics_db.record_site_usage_batch(
+            [
+                {
+                    "ts": self.now_ts - 60,
+                    "client_id": "cli_alice",
+                    "site": "example.com",
+                    "hits": 2,
+                    "rx_bytes": 1000,
+                    "tx_bytes": 200,
+                    "direction_id": "direct",
+                }
+            ]
+        )
+        get_default = self._request("GET", "/api/traffic-log/settings", cookie=cookie)
+        self.assertEqual(get_default.status, 200)
+        body_default = get_default.json()
+        self.assertEqual(body_default["traffic_log"], {"enabled": False, "sni_enabled": True})
+        self.assertFalse(body_default["runtime"]["enabled"])
+        self.assertTrue(body_default["runtime"]["sni_enabled"])
+        self.assertFalse(body_default["runtime"]["running"])
+        self.assertFalse(body_default["runtime"]["dns_enabled"])
+        self.assertEqual(body_default["runtime"]["sni_mode"], "off")
+        self.assertEqual(body_default["runtime"]["hourly_rows"], 1)
+        self.assertEqual(body_default["runtime"]["daily_rows"], 1)
+
+        # 2. Attach mock collector to verify get_runtime_status() and reconfigure() calls
+        fake_collector = mock.MagicMock()
+        fake_collector.get_runtime_status.side_effect = lambda: {
+            "enabled": bool(self.store.get_traffic_log()["enabled"]),
+            "sni_enabled": bool(self.store.get_traffic_log()["sni_enabled"]),
+            "running": bool(self.store.get_traffic_log()["enabled"]),
+            "conntrack_ok": bool(self.store.get_traffic_log()["enabled"]),
+            "dns_ok": bool(
+                self.store.get_traffic_log()["enabled"] and self.store.get_dns()["enabled"]
+            ),
+            "dns_enabled": bool(self.store.get_dns()["enabled"]),
+            "sni_ok": bool(
+                self.store.get_traffic_log()["enabled"]
+                and self.store.get_traffic_log()["sni_enabled"]
+            ),
+            "sni_mode": (
+                "nflog"
+                if (
+                    self.store.get_traffic_log()["enabled"]
+                    and self.store.get_traffic_log()["sni_enabled"]
+                )
+                else "off"
+            ),
+            "dns_cache_size": 7,
+            "active_flows": 3,
+            "hourly_rows": 1,
+            "daily_rows": 1,
+            "last_error": None,
+        }
+        self.api_service.traffic_log_collector = fake_collector
+
+        # Validation error -> 400, reconfigure not called
+        bad_put = self._request(
+            "PUT",
+            "/api/traffic-log/settings",
+            json_body={"enabled": "yes"},
+            cookie=cookie,
+        )
+        self.assertEqual(bad_put.status, 400)
+        fake_collector.reconfigure.assert_not_called()
+
+        # Enable traffic_log + sni -> runs apply and calls collector.reconfigure()
+        self.runner.commands.clear()
+        put_on = self._request(
+            "PUT",
+            "/api/traffic-log/settings",
+            json_body={"enabled": True, "sni_enabled": True},
+            cookie=cookie,
+        )
+        self.assertEqual(put_on.status, 200)
+        body_on = put_on.json()
+        self.assertEqual(body_on["traffic_log"], {"enabled": True, "sni_enabled": True})
+        self.assertTrue(body_on["runtime"]["running"])
+        self.assertEqual(body_on["runtime"]["sni_mode"], "nflog")
+        self.assertEqual(body_on["runtime"]["dns_cache_size"], 7)
+        self.assertIsNotNone(body_on["apply"])
+        self.assertTrue(body_on["apply"]["ok"])
+        fake_collector.reconfigure.assert_called_once()
+        # Verify apply prepared nf_conntrack_acct inside Amnezia container
+        self.assertTrue(
+            any("nf_conntrack_acct=1" in " ".join(cmd) for cmd in self.runner.commands),
+            msg="ApplyEngine must enable nf_conntrack_acct=1 when traffic_log is enabled",
+        )
+
+        # Partial update (toggle only sni_enabled=False) keeps enabled=True
+        put_no_sni = self._request(
+            "PUT",
+            "/api/traffic-log/settings",
+            json_body={"sni_enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(put_no_sni.status, 200)
+        self.assertEqual(
+            put_no_sni.json()["traffic_log"],
+            {"enabled": True, "sni_enabled": False},
+        )
+        self.assertEqual(put_no_sni.json()["runtime"]["sni_mode"], "off")
+        self.assertEqual(fake_collector.reconfigure.call_count, 2)
+
+        # PUT /api/dns also triggers traffic_log_collector.reconfigure()
+        dns_on = self._request(
+            "PUT",
+            "/api/dns",
+            json_body={"enabled": True},
+            cookie=cookie,
+        )
+        self.assertEqual(dns_on.status, 200)
+        self.assertEqual(fake_collector.reconfigure.call_count, 3)
+        self.assertIn("log-queries", self.runner.dnsmasq_conf)
+
+        # Graceful behavior when Amnezia container is unreachable during PUT /api/traffic-log/settings
+        self.runner.reachable = False
+        put_offline = self._request(
+            "PUT",
+            "/api/traffic-log/settings",
+            json_body={"enabled": False},
+            cookie=cookie,
+        )
+        self.assertEqual(put_offline.status, 200)
+        body_offline = put_offline.json()
+        self.assertEqual(body_offline["traffic_log"], {"enabled": False, "sni_enabled": False})
+        self.assertIsNone(body_offline["apply"])
+        self.assertIn("apply_warning", body_offline)
+        self.assertTrue(bool(body_offline["runtime"]["last_error"]))
+        self.assertEqual(fake_collector.reconfigure.call_count, 4)
+
+    def test_traffic_log_query_filters_enrichment_sorting_csv_and_clear(self) -> None:
+        _, cookie = self._login()
+
+        # Configure table & routes for rich name enrichment
+        tbl = self.store.create_table(
+            name="EU Pool",
+            interface_ids=[self.iface_online["id"]],
+        )
+        ipset_yt = self.store.create_ipset(
+            name="YouTube IPs",
+            manual_entries=["203.0.113.10/32"],
+        )
+        route_yt, _ = self.store.create_route(
+            name="YouTube, EU",
+            priority=10,
+            action="table",
+            table_id=tbl["id"],
+            client_ids=[],
+            ipset_ids=[ipset_yt["id"]],
+        )
+        route_drop, _ = self.store.create_route(
+            name="Block Ads",
+            priority=20,
+            action="drop",
+            client_ids=[],
+            ipset_ids=[ipset_yt["id"]],
+        )
+
+        # Seed hourly & daily rows across multiple clients, routes, tables, tunnels, and IP-only flag
+        base_hour = utc_hour_ts(self.now_ts) - 3600
+        prev_hour = base_hour - 3600
+        old_day_ts = self.now_ts - 5 * 86400
+
+        self.metrics_db.record_site_usage_batch(
+            [
+                {
+                    "ts": base_hour + 120,
+                    "client_id": "cli_alice",
+                    "site": "googlevideo.com",
+                    "is_ip": False,
+                    "direction_id": route_yt["id"],
+                    "table_id": tbl["id"],
+                    "interface_id": self.iface_online["id"],
+                    "hits": 15,
+                    "rx_bytes": 500_000,
+                    "tx_bytes": 50_000,
+                },
+                {
+                    "ts": base_hour + 180,
+                    "client_id": CLIENT_OTHER_ID,
+                    "site": "1.1.1.1",
+                    "is_ip": True,
+                    "direction_id": "direct",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 5,
+                    "rx_bytes": 4_000,
+                    "tx_bytes": 1_000,
+                },
+                {
+                    "ts": prev_hour + 300,
+                    "client_id": "cli_deleted_unknown",
+                    "site": "ads.tracker.example",
+                    "is_ip": False,
+                    "direction_id": route_drop["id"],
+                    "table_id": "",
+                    "interface_id": TRAFFIC_LOG_DROP_INTERFACE_ID,
+                    "hits": 30,
+                    "rx_bytes": 0,
+                    "tx_bytes": 2_000,
+                },
+                {
+                    "ts": prev_hour + 400,
+                    "client_id": "cli_removed",
+                    "site": "ghost.example",
+                    "is_ip": False,
+                    "direction_id": "route_ghost",
+                    "table_id": "tbl_ghost",
+                    "interface_id": "if_ghost",
+                    "hits": 3,
+                    "rx_bytes": 8_000,
+                    "tx_bytes": 2_000,
+                },
+                {
+                    "ts": prev_hour + 500,
+                    "client_id": "cli_alice",
+                    "site": "vpn.local.example",
+                    "is_ip": False,
+                    "direction_id": "local",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 1,
+                    "rx_bytes": 1_000,
+                    "tx_bytes": 500,
+                },
+                {
+                    "ts": old_day_ts,
+                    "client_id": "cli_alice",
+                    "site": "archive.org",
+                    "is_ip": False,
+                    "direction_id": "direct",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 7,
+                    "rx_bytes": 100_000,
+                    "tx_bytes": 20_000,
+                },
+            ]
+        )
+
+        # 1. GET /api/traffic-log?hours=24 -> auto selects hourly, excludes 5-day-old row
+        r_hourly = self._request("GET", "/api/traffic-log?hours=24", cookie=cookie)
+        self.assertEqual(r_hourly.status, 200)
+        b_hourly = r_hourly.json()
+        self.assertEqual(b_hourly["granularity"], "hourly")
+        self.assertEqual(b_hourly["total_count"], 5)
+        self.assertEqual(b_hourly["limit"], 100)
+        self.assertEqual(b_hourly["offset"], 0)
+        self.assertEqual(b_hourly["summary"]["total_hits"], 54)
+        self.assertEqual(b_hourly["summary"]["total_bytes"], 568_500)
+        self.assertEqual(b_hourly["summary"]["unique_sites"], 5)
+
+        by_site = {item["site"]: item for item in b_hourly["items"]}
+        # Check enrichment for known client/route/table/tunnel
+        yt_row = by_site["googlevideo.com"]
+        self.assertEqual(yt_row["client_name"], "Phone Alice")
+        self.assertEqual(yt_row["client_ip"], "10.8.1.2")
+        self.assertEqual(yt_row["route_name"], "YouTube, EU")
+        self.assertEqual(yt_row["table_name"], "EU Pool")
+        self.assertEqual(yt_row["interface_name"], "EU Tunnel")
+        self.assertEqual(yt_row["linux_iface"], self.iface_online["linux_iface"])
+        self.assertEqual(yt_row["hour_ts"], base_hour)
+
+        # Check enrichment for __other__, direct, empty table/interface
+        ip_row = by_site["1.1.1.1"]
+        self.assertTrue(ip_row["is_ip"])
+        self.assertEqual(ip_row["client_name"], "Прочие клиенты")
+        self.assertEqual(ip_row["client_ip"], "")
+        self.assertEqual(ip_row["route_name"], "По умолчанию (direct)")
+        self.assertEqual(ip_row["table_name"], "—")
+        self.assertEqual(ip_row["interface_name"], "direct")
+        self.assertEqual(ip_row["linux_iface"], "direct")
+
+        # Check enrichment for deleted client + drop interface
+        drop_row = by_site["ads.tracker.example"]
+        self.assertEqual(drop_row["client_name"], "cli_deleted_unknown")
+        self.assertEqual(drop_row["client_ip"], "")
+        self.assertEqual(drop_row["route_name"], "Block Ads")
+        self.assertEqual(drop_row["table_name"], "—")
+        self.assertEqual(drop_row["interface_name"], "drop")
+        self.assertEqual(drop_row["linux_iface"], "drop")
+
+        # Check enrichment for deleted route/table/tunnel fallbacks + removed-in-amnezia client
+        ghost_row = by_site["ghost.example"]
+        self.assertEqual(ghost_row["client_name"], "Old Tablet")
+        self.assertEqual(ghost_row["client_ip"], "10.8.1.3")
+        self.assertEqual(ghost_row["route_name"], "route_ghost")
+        self.assertEqual(ghost_row["table_name"], "tbl_ghost")
+        self.assertEqual(ghost_row["interface_name"], "if_ghost")
+        self.assertEqual(ghost_row["linux_iface"], "")
+
+        # Check enrichment for local direction
+        local_row = by_site["vpn.local.example"]
+        self.assertEqual(local_row["route_name"], "Локальный (VPN)")
+
+        # 2. Filters: client_id (comma-separated), site, direction_id, table_id, interface_id, hide_ip_only
+        r_hide_ip = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&hide_ip_only=true",
+            cookie=cookie,
+        )
+        self.assertEqual(r_hide_ip.status, 200)
+        self.assertEqual(r_hide_ip.json()["total_count"], 4)
+        self.assertNotIn("1.1.1.1", [i["site"] for i in r_hide_ip.json()["items"]])
+
+        r_clients = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&client_id=cli_alice,{CLIENT_OTHER_ID}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_clients.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_clients.json()["items"]},
+            {"googlevideo.com", "1.1.1.1", "vpn.local.example"},
+        )
+
+        r_site = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&site=GOOGLEVIDEO",
+            cookie=cookie,
+        )
+        self.assertEqual(r_site.status, 200)
+        self.assertEqual([i["site"] for i in r_site.json()["items"]], ["googlevideo.com"])
+
+        r_dirs = self._request(
+            "GET",
+            f"/api/traffic-log?hours=24&direction_id={route_yt['id']}&direction_id={route_drop['id']}",
+            cookie=cookie,
+        )
+        self.assertEqual(r_dirs.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_dirs.json()["items"]},
+            {"googlevideo.com", "ads.tracker.example"},
+        )
+
+        r_tbl_none = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&table_id=__none__",
+            cookie=cookie,
+        )
+        self.assertEqual(r_tbl_none.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_tbl_none.json()["items"]},
+            {"1.1.1.1", "ads.tracker.example", "vpn.local.example"},
+        )
+
+        r_iface_direct = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&interface_id=__direct__",
+            cookie=cookie,
+        )
+        self.assertEqual(r_iface_direct.status, 200)
+        self.assertEqual(
+            {i["site"] for i in r_iface_direct.json()["items"]},
+            {"1.1.1.1", "vpn.local.example"},
+        )
+
+        r_iface_drop = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&interface_id=__drop__",
+            cookie=cookie,
+        )
+        self.assertEqual(r_iface_drop.status, 200)
+        self.assertEqual([i["site"] for i in r_iface_drop.json()["items"]], ["ads.tracker.example"])
+
+        # 3. Sorting & pagination
+        r_sorted = self._request(
+            "GET",
+            "/api/traffic-log?hours=24&sort_by=hits&sort_dir=desc&limit=2&offset=1",
+            cookie=cookie,
+        )
+        self.assertEqual(r_sorted.status, 200)
+        b_sorted = r_sorted.json()
+        self.assertEqual(b_sorted["total_count"], 5)
+        self.assertEqual(b_sorted["limit"], 2)
+        self.assertEqual(b_sorted["offset"], 1)
+        self.assertEqual(
+            [i["site"] for i in b_sorted["items"]],
+            ["googlevideo.com", "1.1.1.1"],
+        )
+
+        # 4. Daily granularity via days=7
+        r_daily = self._request(
+            "GET",
+            "/api/traffic-log?days=7&sort_by=bytes&sort_dir=desc",
+            cookie=cookie,
+        )
+        self.assertEqual(r_daily.status, 200)
+        b_daily = r_daily.json()
+        self.assertEqual(b_daily["granularity"], "daily")
+        self.assertEqual(b_daily["total_count"], 6)
+        self.assertIsNone(b_daily["items"][0]["hour_ts"])
+        self.assertEqual(b_daily["items"][0]["site"], "googlevideo.com")
+        self.assertEqual(b_daily["items"][1]["site"], "archive.org")
+
+        # 5. Query parameter validation -> 400 Bad Request
+        for bad_qs in (
+            "hours=abc",
+            "days=xyz",
+            "granularity=weekly",
+            "sort_by=nonexistent",
+            "sort_dir=sideways",
+            "hide_ip_only=maybe",
+            "limit=abc",
+            "offset=abc",
+        ):
+            with self.subTest(bad_qs=bad_qs):
+                bad_resp = self._request("GET", f"/api/traffic-log?{bad_qs}", cookie=cookie)
+                self.assertEqual(bad_resp.status, 400)
+                self.assertEqual(bad_resp.json()["code"], "INVALID_QUERY_PARAM")
+
+        # 6. GET /api/traffic-log/export.csv (hourly with BOM, headers, quoting, filters)
+        csv_hourly = self._request(
+            "GET",
+            "/api/traffic-log/export.csv?hours=24&hide_ip_only=1&sort_by=bytes&sort_dir=desc",
+            cookie=cookie,
+        )
+        self.assertEqual(csv_hourly.status, 200)
+        self.assertEqual(csv_hourly.headers.get("content-type"), "text/csv; charset=utf-8")
+        self.assertEqual(
+            csv_hourly.headers.get("content-disposition"),
+            'attachment; filename="mynet-traffic-log.csv"',
+        )
+        self.assertTrue(csv_hourly.body.startswith(b"\xef\xbb\xbf"))
+
+        rows_hourly = list(csv.reader(io.StringIO(csv_hourly.body.decode("utf-8-sig"))))
+        self.assertEqual(
+            rows_hourly[0],
+            [
+                "Дата",
+                "Клиент",
+                "Сайт",
+                "Количество обращений",
+                "Объём трафика (байт)",
+                "Маршрут",
+                "Таблица",
+                "Тоннель",
+            ],
+        )
+        self.assertEqual(len(rows_hourly), 5)  # header + 4 non-IP rows
+        expected_hour_str = datetime.fromtimestamp(base_hour, tz=timezone.utc).strftime(
+            "%Y-%m-%d %H:00 UTC"
+        )
+        self.assertEqual(
+            rows_hourly[1],
+            [
+                expected_hour_str,
+                "Phone Alice",
+                "googlevideo.com",
+                "15",
+                "550000",
+                "YouTube, EU",
+                "EU Pool",
+                "EU Tunnel",
+            ],
+        )
+
+        # Daily CSV export -> YYYY-MM-DD in Date column
+        csv_daily = self._request(
+            "GET",
+            "/api/traffic-log/export.csv?days=7&site=archive.org",
+            cookie=cookie,
+        )
+        self.assertEqual(csv_daily.status, 200)
+        self.assertTrue(csv_daily.body.startswith(b"\xef\xbb\xbf"))
+        rows_daily = list(csv.reader(io.StringIO(csv_daily.body.decode("utf-8-sig"))))
+        self.assertEqual(len(rows_daily), 2)
+        self.assertEqual(
+            rows_daily[1],
+            [
+                utc_day_from_ts(old_day_ts),
+                "Phone Alice",
+                "archive.org",
+                "7",
+                "120000",
+                "По умолчанию (direct)",
+                "—",
+                "direct",
+            ],
+        )
+
+        # Invalid query parameter on CSV export -> 400 JSON
+        bad_csv = self._request(
+            "GET",
+            "/api/traffic-log/export.csv?granularity=bad",
+            cookie=cookie,
+        )
+        self.assertEqual(bad_csv.status, 400)
+        self.assertEqual(bad_csv.json()["code"], "INVALID_QUERY_PARAM")
+
+        # 7. POST /api/traffic-log/clear calls collector.clear_buffer() and clears only site_usage_*
+        self.metrics_db.open_tunnel_incident(
+            self.iface_online["id"],
+            started_at=self.now_ts - 60,
+            reason="ping_loss",
+        )
+        fake_collector = mock.MagicMock()
+        self.api_service.traffic_log_collector = fake_collector
+
+        clear_resp = self._request("POST", "/api/traffic-log/clear", cookie=cookie)
+        self.assertEqual(clear_resp.status, 200)
+        clear_body = clear_resp.json()
+        self.assertTrue(clear_body["ok"])
+        self.assertEqual(clear_body["deleted_hourly"], 6)
+        self.assertEqual(clear_body["deleted_daily"], 6)
+        fake_collector.clear_buffer.assert_called_once()
+
+        after_clear = self._request("GET", "/api/traffic-log?days=90", cookie=cookie)
+        self.assertEqual(after_clear.status, 200)
+        self.assertEqual(after_clear.json()["total_count"], 0)
+        self.assertEqual(after_clear.json()["items"], [])
+        # Other MetricsDB tables remain untouched
+        self.assertEqual(len(self.metrics_db.get_incidents()), 1)
 
 
 if __name__ == "__main__":

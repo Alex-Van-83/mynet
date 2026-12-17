@@ -22,6 +22,7 @@ import { mountDomainGroups } from './views/domain_groups.js';
 import { mountIpsets } from './views/ipsets.js';
 import { mountRoutes } from './views/routes.js';
 import { mountClients } from './views/clients.js';
+import { mountTrafficLog } from './views/traffic_log.js';
 import { mountDiagnostics } from './views/diagnostics.js';
 
 const DEFAULT_TAB = 'dashboard';
@@ -66,6 +67,11 @@ const ROUTES = {
     title: 'Клиенты',
     mount: mountClients,
     autoRefreshMs: 15000,
+  },
+  'traffic-log': {
+    title: 'Журнал трафика',
+    mount: mountTrafficLog,
+    autoRefreshMs: 30000,
   },
   diagnostics: {
     title: 'Диагностика и настройки',

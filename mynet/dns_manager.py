@@ -20,6 +20,7 @@ from mynet.constants import (
     IPSET_PREFIX,
     MAX_DNS_LISTEN_PORT,
     MIN_DNS_LISTEN_PORT,
+    TRAFFIC_LOG_DNS_LOG_PATH,
     MyNetError,
 )
 from mynet.docker_amnezia import AmneziaDockerClient
@@ -116,6 +117,8 @@ def render_dnsmasq_config(
     listen_interfaces: Sequence[str] = (),
     ipsets: Sequence[Mapping[str, Any]],
     domains_by_group: Mapping[str, Sequence[str]],
+    log_queries: bool = False,
+    log_facility_path: str | None = None,
 ) -> tuple[str, int, int]:
     """Render `/tmp/mynet-dnsmasq.conf` and return `(config_text, bound_domains_count, dynamic_ipsets_count)`."""
     listen_port = _resolve_listen_port(dns_cfg)
@@ -168,6 +171,11 @@ def render_dnsmasq_config(
             f"cache-size={_DNSMASQ_CACHE_SIZE}",
         ]
     )
+
+    if log_queries:
+        lines.append("log-queries")
+        if isinstance(log_facility_path, str) and log_facility_path.strip():
+            lines.append(f"log-facility={log_facility_path.strip()}")
 
     for upstream in upstream_ips:
         lines.append(f"server={upstream}")
@@ -230,10 +238,12 @@ class DnsManager:
         *,
         conf_path: str = DNSMASQ_CONF_PATH,
         pid_path: str = DNSMASQ_PID_PATH,
+        dns_log_path: str = TRAFFIC_LOG_DNS_LOG_PATH,
     ) -> None:
         self._docker: AmneziaDockerClient = docker
         self._conf_path: str = conf_path
         self._pid_path: str = pid_path
+        self._dns_log_path: str = dns_log_path
         self._last_error: str | None = None
 
     @property
@@ -245,6 +255,11 @@ class DnsManager:
     def pid_path(self) -> str:
         """Path to the `dnsmasq` PID file inside the container."""
         return self._pid_path
+
+    @property
+    def dns_log_path(self) -> str:
+        """Path to the `dnsmasq` query log file inside the container."""
+        return self._dns_log_path
 
     def _read_running_pid(self, container_name: str) -> int | None:
         quoted_pid = shlex.quote(self._pid_path)
@@ -276,6 +291,7 @@ class DnsManager:
         """Stop running `dnsmasq` process by PID file and remove its temporary files."""
         quoted_pid = shlex.quote(self._pid_path)
         quoted_conf = shlex.quote(self._conf_path)
+        quoted_log = shlex.quote(self._dns_log_path)
         cmd = (
             f"if [ -f {quoted_pid} ]; then "
             f"pid=$(cat {quoted_pid} 2>/dev/null); "
@@ -290,7 +306,7 @@ class DnsManager:
             f"fi; "
             f"fi; "
             f"fi; "
-            f"rm -f {quoted_pid} {quoted_conf}"
+            f"rm -f {quoted_pid} {quoted_conf} {quoted_log}"
         )
         self._docker.exec_in_container(
             container_name,
@@ -318,12 +334,21 @@ class DnsManager:
         listen_port = _resolve_listen_port(dns_cfg)
         enabled = bool(dns_cfg.get("enabled", False))
 
+        raw_tlog = settings.get("traffic_log")
+        log_queries = (
+            bool(raw_tlog.get("enabled", False))
+            if isinstance(raw_tlog, Mapping)
+            else False
+        )
+
         config_text, bound_domains_count, dynamic_ipsets_count = render_dnsmasq_config(
             dns_cfg,
             listen_ips=("127.0.0.1",),
             listen_interfaces=listen_interfaces,
             ipsets=ipsets,
             domains_by_group=domains_by_group,
+            log_queries=log_queries,
+            log_facility_path=self._dns_log_path if log_queries else None,
         )
 
         if not enabled:

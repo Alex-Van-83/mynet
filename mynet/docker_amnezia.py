@@ -650,6 +650,76 @@ class AmneziaDockerClient:
             )
         return True
 
+    def ensure_conntrack_installed(self, container_name: str) -> bool:
+        """Ensure `conntrack` is installed inside `container_name`, installing via `apk` if missing."""
+        probe = self.exec_in_container(
+            container_name,
+            ["sh", "-c", "command -v conntrack >/dev/null 2>&1"],
+            check=False,
+        )
+        if probe.returncode == 0:
+            return False
+
+        install_res = self.exec_in_container(
+            container_name,
+            ["apk", "add", "--no-cache", "conntrack-tools"],
+            timeout=60.0,
+            check=False,
+        )
+        if install_res.returncode != 0:
+            stderr_msg = install_res.stderr.strip() or install_res.stdout.strip()
+            detail_suffix = (
+                f": {stderr_msg}"
+                if stderr_msg
+                else f" (код {install_res.returncode})"
+            )
+            raise MyNetError(
+                f"Не удалось установить conntrack-tools в контейнере {container_name}{detail_suffix}",
+                code="CONNTRACK_INSTALL_FAILED",
+                http_status=500,
+                details={
+                    "container": container_name,
+                    "returncode": install_res.returncode,
+                    "stderr": install_res.stderr.strip(),
+                },
+            )
+        return True
+
+    def ensure_tcpdump_installed(self, container_name: str) -> bool:
+        """Ensure `tcpdump` is installed inside `container_name`, installing via `apk` if missing."""
+        probe = self.exec_in_container(
+            container_name,
+            ["sh", "-c", "command -v tcpdump >/dev/null 2>&1"],
+            check=False,
+        )
+        if probe.returncode == 0:
+            return False
+
+        install_res = self.exec_in_container(
+            container_name,
+            ["apk", "add", "--no-cache", "tcpdump"],
+            timeout=60.0,
+            check=False,
+        )
+        if install_res.returncode != 0:
+            stderr_msg = install_res.stderr.strip() or install_res.stdout.strip()
+            detail_suffix = (
+                f": {stderr_msg}"
+                if stderr_msg
+                else f" (код {install_res.returncode})"
+            )
+            raise MyNetError(
+                f"Не удалось установить tcpdump в контейнере {container_name}{detail_suffix}",
+                code="TCPDUMP_INSTALL_FAILED",
+                http_status=500,
+                details={
+                    "container": container_name,
+                    "returncode": install_res.returncode,
+                    "stderr": install_res.stderr.strip(),
+                },
+            )
+        return True
+
     def get_default_gateway(self, container: str) -> tuple[str, str] | None:
         """Return `(gateway_ip, dev)` for the container's default IPv4 route, if available."""
         res = self.exec_in_container(

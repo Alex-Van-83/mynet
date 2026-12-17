@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import csv
 from http.client import HTTPConnection
+import io
 import json
 from pathlib import Path
 import re
@@ -46,6 +48,7 @@ REQUIRED_WEBUI_FILES: tuple[str, ...] = (
     "js/views/ipsets.js",
     "js/views/routes.js",
     "js/views/clients.js",
+    "js/views/traffic_log.js",
     "js/views/diagnostics.js",
 )
 
@@ -1372,6 +1375,150 @@ singleHandle.destroy();
             f"Ошибка smoke-теста renderStackedAreaChart:\n{res.stderr or res.stdout}",
         )
 
+    def test_traffic_log_ui_contract(self) -> None:
+        index_html = (WEBUI_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn(
+            'data-nav="traffic-log"',
+            index_html,
+            'В webui/index.html должна быть кнопка навигации data-nav="traffic-log"',
+        )
+        self.assertIn(
+            "Журнал трафика",
+            index_html,
+            'В webui/index.html должна присутствовать подпись «Журнал трафика»',
+        )
+        self.assertRegex(
+            index_html,
+            r'<button\b[^>]*data-nav="traffic-log"[^>]*>[\s\S]*?Журнал трафика[\s\S]*?</button>',
+            'Кнопка data-nav="traffic-log" в webui/index.html должна содержать текст «Журнал трафика»',
+        )
+
+        main_js = _strip_js_comments(
+            (WEBUI_DIR / "js" / "main.js").read_text(encoding="utf-8")
+        )
+        self.assertRegex(
+            main_js,
+            r"""import\s*\{[^}]*\bmountTrafficLog\b[^}]*\}\s*from\s*['"]\./views/traffic_log\.js['"]""",
+            "webui/js/main.js должен импортировать mountTrafficLog из ./views/traffic_log.js",
+        )
+        self.assertRegex(
+            main_js,
+            r"""['"]traffic-log['"]\s*:\s*\{[^}]*\bmount\s*:\s*mountTrafficLog\b""",
+            "webui/js/main.js должен регистрировать 'traffic-log' -> mountTrafficLog",
+        )
+
+        api_js = (WEBUI_DIR / "js" / "api.js").read_text(encoding="utf-8")
+        for method_name in (
+            "getTrafficLogSettings",
+            "updateTrafficLogSettings",
+            "getTrafficLog",
+            "getTrafficLogExportUrl",
+            "clearTrafficLog",
+        ):
+            self.assertIn(
+                method_name,
+                api_js,
+                f"В webui/js/api.js отсутствует метод {method_name}",
+            )
+        for endpoint in (
+            "/api/traffic-log/settings",
+            "/api/traffic-log",
+            "/api/traffic-log/export.csv",
+            "/api/traffic-log/clear",
+        ):
+            self.assertIn(
+                endpoint,
+                api_js,
+                f"В webui/js/api.js отсутствует эндпоинт {endpoint}",
+            )
+
+        traffic_log_js = (WEBUI_DIR / "js" / "views" / "traffic_log.js").read_text(
+            encoding="utf-8"
+        )
+        tlog_exports = _extract_js_exports(traffic_log_js)
+        self.assertIn(
+            "mountTrafficLog",
+            tlog_exports,
+            "webui/js/views/traffic_log.js должен экспортировать mountTrafficLog",
+        )
+        for column_label in (
+            "Дата",
+            "Клиент",
+            "Сайт",
+            "Количество обращений",
+            "Объём трафика",
+            "Маршрут",
+            "Таблица",
+            "Тоннель",
+        ):
+            self.assertIn(
+                column_label,
+                traffic_log_js,
+                f"В webui/js/views/traffic_log.js отсутствует заголовок колонки '{column_label}'",
+            )
+        for marker in (
+            "data-filter-hide-ip",
+            "Скрывать соединения без домена",
+            'data-action="export-csv"',
+            "Экспорт CSV",
+            "getTrafficLogExportUrl",
+            "getTrafficLogSettings",
+            "getTrafficLog",
+            "data-period",
+            "data-granularity",
+            "data-filter-site",
+            "data-filter-client",
+            "data-filter-direction",
+            "data-filter-table",
+            "data-filter-interface",
+            "page-prev",
+            "page-next",
+        ):
+            self.assertIn(
+                marker,
+                traffic_log_js,
+                f"В webui/js/views/traffic_log.js отсутствует '{marker}'",
+            )
+
+        diagnostics_js = (WEBUI_DIR / "js" / "views" / "diagnostics.js").read_text(
+            encoding="utf-8"
+        )
+        for marker in (
+            "Журнал трафика",
+            "diag-tlog-form",
+            "tlog-enabled",
+            'name="enabled"',
+            "tlog-sni-enabled",
+            'name="sni_enabled"',
+            "getTrafficLogSettings",
+            "updateTrafficLogSettings",
+            "clearTrafficLog",
+            'data-action="clear-traffic-log"',
+            "Очистить историю",
+            'data-action="open-traffic-log"',
+        ):
+            self.assertIn(
+                marker,
+                diagnostics_js,
+                f"В webui/js/views/diagnostics.js отсутствует '{marker}'",
+            )
+
+        styles_css = (WEBUI_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+        for marker in (
+            ".traffic-log-filters",
+            ".traffic-log-summary",
+            ".traffic-log-table",
+            ".traffic-log-checkbox",
+            ".traffic-log-pagination",
+            ".badge-ip",
+            ".th-sort-btn",
+        ):
+            self.assertIn(
+                marker,
+                styles_css,
+                f"В webui/css/styles.css отсутствует стиль '{marker}'",
+            )
+
 
 class TestWebUIHTTPServing(unittest.TestCase):
     """Integration tests serving the real webui/ directory through MyNetHTTPServer."""
@@ -1519,12 +1666,45 @@ class TestWebUIHTTPServing(unittest.TestCase):
 
     def test_spa_fallback_serves_index_html(self) -> None:
         index_bytes = (WEBUI_DIR / "index.html").read_bytes()
-        for spa_path in ("/tunnels", "/dashboard", "/domain-groups", "/routes"):
+        for spa_path in ("/tunnels", "/dashboard", "/domain-groups", "/routes", "/traffic-log"):
             with self.subTest(path=spa_path):
                 status, headers, body = self._raw_get(spa_path)
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
                 self.assertEqual(body, index_bytes)
+
+    def test_serve_traffic_log_static_and_navigation(self) -> None:
+        # GET / содержит пункт навигации «Журнал трафика»
+        status, headers, body = self._raw_get("/")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
+        html = body.decode("utf-8")
+        self.assertIn('data-nav="traffic-log"', html)
+        self.assertIn("Журнал трафика", html)
+
+        # GET /js/views/traffic_log.js отдаётся с 200 OK и application/javascript
+        status, headers, body = self._raw_get("/js/views/traffic_log.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            headers.get("content-type"),
+            "application/javascript; charset=utf-8",
+        )
+        tlog_js = body.decode("utf-8")
+        self.assertIn("mountTrafficLog", _extract_js_exports(tlog_js))
+        for column_label in (
+            "Дата",
+            "Клиент",
+            "Сайт",
+            "Количество обращений",
+            "Объём трафика",
+            "Маршрут",
+            "Таблица",
+            "Тоннель",
+        ):
+            self.assertIn(column_label, tlog_js)
+        self.assertIn("Скрывать соединения без домена", tlog_js)
+        self.assertIn('data-action="export-csv"', tlog_js)
+        self.assertIn("Экспорт CSV", tlog_js)
 
     def test_path_traversal_returns_403(self) -> None:
         for attack_path in (
@@ -2117,6 +2297,344 @@ class TestWebUIHTTPServing(unittest.TestCase):
                 self.assertEqual(status, 400)
                 err_payload = json.loads(body.decode("utf-8"))
                 self.assertEqual(err_payload.get("code"), "INVALID_QUERY_PARAM")
+
+    def test_api_traffic_log_endpoints_smoke(self) -> None:
+        # 1. Без авторизации все эндпоинты журнала трафика возвращают 401
+        for method, path in (
+            ("GET", "/api/traffic-log/settings"),
+            ("PUT", "/api/traffic-log/settings"),
+            ("GET", "/api/traffic-log"),
+            ("GET", "/api/traffic-log/export.csv"),
+            ("POST", "/api/traffic-log/clear"),
+        ):
+            with self.subTest(unauth=f"{method} {path}"):
+                unauth_status, _, _ = self._raw_request(method, path)
+                self.assertEqual(unauth_status, 401)
+
+        # Авторизация через первичную установку пароля
+        setup_body = json.dumps({"password": "smoke-test-password"}).encode("utf-8")
+        setup_status, setup_headers, _ = self._raw_request(
+            "POST",
+            "/api/auth/setup",
+            body=setup_body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(setup_status, 200)
+        cookie_pair = setup_headers.get("set-cookie", "").split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair, "POST /api/auth/setup должен вернуть Set-Cookie")
+        auth_headers = {"Cookie": cookie_pair}
+
+        # 2. GET /api/traffic-log/settings по умолчанию: enabled=False
+        status, headers, body = self._raw_get(
+            "/api/traffic-log/settings",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        settings_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(
+            settings_payload.get("traffic_log"),
+            {"enabled": False, "sni_enabled": True},
+        )
+        self.assertIsInstance(settings_payload.get("runtime"), dict)
+        self.assertFalse(settings_payload["runtime"].get("enabled"))
+
+        # 3. PUT /api/traffic-log/settings -> включение и сохранение в settings.json
+        put_body = json.dumps({"enabled": True, "sni_enabled": True}).encode("utf-8")
+        put_status, put_headers, put_resp_body = self._raw_request(
+            "PUT",
+            "/api/traffic-log/settings",
+            body=put_body,
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        self.assertEqual(put_status, 200)
+        self.assertEqual(
+            put_headers.get("content-type"),
+            "application/json; charset=utf-8",
+        )
+        put_payload = json.loads(put_resp_body.decode("utf-8"))
+        self.assertEqual(
+            put_payload.get("traffic_log"),
+            {"enabled": True, "sni_enabled": True},
+        )
+        self.assertEqual(
+            self.store.get_traffic_log(),
+            {"enabled": True, "sni_enabled": True},
+        )
+        persisted_settings = json.loads(
+            (self.tmp_dir / "configs" / "settings.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            persisted_settings.get("traffic_log"),
+            {"enabled": True, "sni_enabled": True},
+        )
+
+        # 4. Настраиваем сущности для обогащения строк и записываем синтетический батч
+        self.store.update_amnezia_and_clients(
+            {},
+            [
+                {
+                    "id": "c_tlog",
+                    "name": "Laptop Alice",
+                    "ip": "10.8.1.42",
+                    "public_key": "F" * 43 + "=",
+                    "present_in_amnezia": True,
+                }
+            ],
+        )
+        sample_awg_params = {
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 0,
+            "s4": 0,
+            "h1": "100001",
+            "h2": "100002",
+            "h3": "100003",
+            "h4": "100004",
+            "i1": "",
+            "i2": "",
+            "i3": "",
+            "i4": "",
+            "i5": "",
+        }
+        iface, _ = self.store.create_interface(
+            name="DE Frankfurt",
+            protocol="awg1",
+            config={
+                "private_key": "A" * 43 + "=",
+                "public_key": "B" * 43 + "=",
+                "preshared_key": "",
+                "address": "10.9.20.2/32",
+                "endpoint_host": "198.51.100.30",
+                "endpoint_port": 51820,
+                "allowed_ips": "0.0.0.0/0",
+                "persistent_keepalive": 25,
+                "mtu": 1280,
+                "awg_params": dict(sample_awg_params),
+            },
+            enabled=True,
+        )
+        tbl = self.store.create_table(
+            name="Германия",
+            interface_ids=[iface["id"]],
+        )
+        route, _ = self.store.create_route(
+            name="Видео",
+            priority=110.0,
+            action="table",
+            table_id=tbl["id"],
+        )
+
+        now_ts = int(time.time())
+        written = self.metrics_db.record_site_usage_batch(
+            [
+                {
+                    "ts": now_ts - 600,
+                    "client_id": "c_tlog",
+                    "site": "youtube.com",
+                    "is_ip": False,
+                    "direction_id": route["id"],
+                    "table_id": tbl["id"],
+                    "interface_id": iface["id"],
+                    "hits": 12,
+                    "rx_bytes": 500_000,
+                    "tx_bytes": 50_000,
+                },
+                {
+                    "ts": now_ts - 300,
+                    "client_id": "c_tlog",
+                    "site": "198.51.100.77",
+                    "is_ip": True,
+                    "direction_id": "direct",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 3,
+                    "rx_bytes": 20_000,
+                    "tx_bytes": 5_000,
+                },
+                {
+                    "ts": now_ts - 3 * 86400,
+                    "client_id": "c_tlog",
+                    "site": "github.com",
+                    "is_ip": False,
+                    "direction_id": "direct",
+                    "table_id": "",
+                    "interface_id": "",
+                    "hits": 5,
+                    "rx_bytes": 80_000,
+                    "tx_bytes": 10_000,
+                },
+            ]
+        )
+        self.assertEqual(written, 3)
+
+        # 5. GET /api/traffic-log?hours=24 -> почасовые обогащённые строки и summary
+        status, headers, body = self._raw_get(
+            "/api/traffic-log?hours=24",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        hourly_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(hourly_payload.get("granularity"), "hourly")
+        self.assertEqual(hourly_payload.get("total_count"), 2)
+        self.assertEqual(
+            hourly_payload.get("summary"),
+            {
+                "total_hits": 15,
+                "rx_bytes": 520_000,
+                "tx_bytes": 55_000,
+                "total_bytes": 575_000,
+                "unique_sites": 2,
+            },
+        )
+        hourly_items = hourly_payload.get("items")
+        self.assertIsInstance(hourly_items, list)
+        self.assertEqual(len(hourly_items), 2)
+
+        by_site = {item["site"]: item for item in hourly_items}
+        self.assertEqual(set(by_site.keys()), {"youtube.com", "198.51.100.77"})
+
+        yt_row = by_site["youtube.com"]
+        self.assertEqual(yt_row["client_name"], "Laptop Alice")
+        self.assertEqual(yt_row["client_ip"], "10.8.1.42")
+        self.assertEqual(yt_row["route_name"], "Видео")
+        self.assertEqual(yt_row["table_name"], "Германия")
+        self.assertEqual(yt_row["interface_name"], "DE Frankfurt")
+        self.assertEqual(yt_row["linux_iface"], iface["linux_iface"])
+        self.assertFalse(yt_row["is_ip"])
+        self.assertEqual(yt_row["hits"], 12)
+        self.assertEqual(yt_row["total_bytes"], 550_000)
+        self.assertIsInstance(yt_row["hour_ts"], int)
+
+        ip_row = by_site["198.51.100.77"]
+        self.assertEqual(ip_row["client_name"], "Laptop Alice")
+        self.assertEqual(ip_row["route_name"], "По умолчанию (direct)")
+        self.assertEqual(ip_row["table_name"], "—")
+        self.assertEqual(ip_row["interface_name"], "direct")
+        self.assertTrue(ip_row["is_ip"])
+
+        # 6. Фильтр hide_ip_only=1 скрывает записи с is_ip=True
+        status, _, body = self._raw_get(
+            "/api/traffic-log?hours=24&hide_ip_only=1",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        no_ip_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(no_ip_payload.get("total_count"), 1)
+        self.assertEqual(
+            [item["site"] for item in no_ip_payload["items"]],
+            ["youtube.com"],
+        )
+        self.assertEqual(no_ip_payload["summary"]["unique_sites"], 1)
+        self.assertEqual(no_ip_payload["summary"]["total_hits"], 12)
+
+        # 7. Фильтр site= по подстроке
+        status, _, body = self._raw_get(
+            "/api/traffic-log?hours=24&site=tube",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        site_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(site_payload.get("total_count"), 1)
+        self.assertEqual(
+            [item["site"] for item in site_payload["items"]],
+            ["youtube.com"],
+        )
+
+        # 8. granularity=daily (включает 3-дневную запись github.com и обнуляет hour_ts)
+        status, _, body = self._raw_get(
+            "/api/traffic-log?days=7&granularity=daily",
+            headers=auth_headers,
+        )
+        self.assertEqual(status, 200)
+        daily_payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(daily_payload.get("granularity"), "daily")
+        self.assertEqual(daily_payload.get("total_count"), 3)
+        daily_sites = {item["site"] for item in daily_payload["items"]}
+        self.assertEqual(daily_sites, {"youtube.com", "198.51.100.77", "github.com"})
+        for item in daily_payload["items"]:
+            self.assertIsNone(item.get("hour_ts"))
+            self.assertRegex(str(item.get("date")), r"^\d{4}-\d{2}-\d{2}$")
+
+        # 9. GET /api/traffic-log/export.csv?hours=24 -> 200 OK, text/csv, UTF-8 BOM и 8 колонок
+        csv_status, csv_headers, csv_body = self._raw_get(
+            "/api/traffic-log/export.csv?hours=24",
+            headers=auth_headers,
+        )
+        self.assertEqual(csv_status, 200)
+        self.assertEqual(csv_headers.get("content-type"), "text/csv; charset=utf-8")
+        self.assertIn(
+            "mynet-traffic-log.csv",
+            csv_headers.get("content-disposition", ""),
+        )
+        self.assertTrue(
+            csv_body.startswith(b"\xef\xbb\xbf"),
+            "CSV-экспорт должен начинаться с UTF-8 BOM",
+        )
+        parsed_rows = list(csv.reader(io.StringIO(csv_body.decode("utf-8-sig"))))
+        self.assertEqual(len(parsed_rows), 3)  # 1 заголовок + 2 строки за 24ч
+        self.assertEqual(
+            parsed_rows[0],
+            [
+                "Дата",
+                "Клиент",
+                "Сайт",
+                "Количество обращений",
+                "Объём трафика (байт)",
+                "Маршрут",
+                "Таблица",
+                "Тоннель",
+            ],
+        )
+        csv_by_site = {row[2]: row for row in parsed_rows[1:]}
+        self.assertEqual(set(csv_by_site.keys()), {"youtube.com", "198.51.100.77"})
+        for row in parsed_rows[1:]:
+            self.assertEqual(len(row), 8)
+        yt_csv = csv_by_site["youtube.com"]
+        self.assertEqual(yt_csv[1], "Laptop Alice")
+        self.assertEqual(yt_csv[3], "12")
+        self.assertEqual(yt_csv[4], "550000")
+        self.assertEqual(yt_csv[5], "Видео")
+        self.assertEqual(yt_csv[6], "Германия")
+        self.assertEqual(yt_csv[7], "DE Frankfurt")
+
+        # 10. POST /api/traffic-log/clear очищает накопленную историю
+        clear_status, clear_headers, clear_body = self._raw_request(
+            "POST",
+            "/api/traffic-log/clear",
+            headers=auth_headers,
+        )
+        self.assertEqual(clear_status, 200)
+        self.assertEqual(
+            clear_headers.get("content-type"),
+            "application/json; charset=utf-8",
+        )
+        clear_payload = json.loads(clear_body.decode("utf-8"))
+        self.assertTrue(clear_payload.get("ok"))
+        self.assertEqual(clear_payload.get("deleted_hourly"), 3)
+        self.assertEqual(clear_payload.get("deleted_daily"), 3)
+
+        after_status, _, after_body = self._raw_get(
+            "/api/traffic-log?hours=24",
+            headers=auth_headers,
+        )
+        self.assertEqual(after_status, 200)
+        after_payload = json.loads(after_body.decode("utf-8"))
+        self.assertEqual(after_payload.get("total_count"), 0)
+        self.assertEqual(after_payload.get("items"), [])
+
+        after_daily_status, _, after_daily_body = self._raw_get(
+            "/api/traffic-log?days=90&granularity=daily",
+            headers=auth_headers,
+        )
+        self.assertEqual(after_daily_status, 200)
+        after_daily_payload = json.loads(after_daily_body.decode("utf-8"))
+        self.assertEqual(after_daily_payload.get("total_count"), 0)
+        self.assertEqual(after_daily_payload.get("items"), [])
 
 
 if __name__ == "__main__":

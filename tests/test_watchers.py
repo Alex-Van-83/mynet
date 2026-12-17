@@ -952,6 +952,49 @@ class TestDockerEventsWatcher(unittest.TestCase):
                     interface_ready_poll_interval=bad_poll,  # type: ignore[arg-type]
                 )
 
+    def test_recover_amnezia_invokes_composite_recovery_callback_with_container_name(self) -> None:
+        docker = mock.MagicMock()
+        docker.sync_with_amnezia.return_value = (
+            {
+                "container_name": "amnezia-awg2",
+                "interface": "awg0",
+                "gateway_ip": "10.8.1.1",
+                "subnet": "10.8.1.0/24",
+                "dns_ip": "10.8.1.1",
+                "config_dir": "/opt/amnezia/awg2",
+                "last_sync_at": "2026-01-01T02:00:00Z",
+            },
+            [],
+        )
+        apply_engine = mock.MagicMock()
+        apply_engine.lock = threading.RLock()
+        apply_engine.apply.return_value = _make_apply_result("amnezia-awg2")
+
+        notified: list[tuple[str, str]] = []
+
+        def composite_on_recovered(container_name: str) -> None:
+            notified.append(("health_monitor", container_name))
+            notified.append(("traffic_log_collector", container_name))
+
+        watcher = DockerEventsWatcher(
+            self.store,
+            docker,
+            apply_engine,
+            on_amnezia_recovered=composite_on_recovered,
+            interface_ready_timeout=0.0,
+        )
+
+        result = watcher.recover_amnezia("amnezia-awg2")
+        self.assertTrue(result.ok)
+        self.assertEqual(
+            notified,
+            [
+                ("health_monitor", "amnezia-awg2"),
+                ("traffic_log_collector", "amnezia-awg2"),
+            ],
+        )
+        apply_engine.apply.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

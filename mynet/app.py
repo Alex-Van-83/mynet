@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
 import logging
@@ -34,6 +34,7 @@ from mynet.ipset_manager import IPSetManager, UrlFetcher, default_url_fetcher
 from mynet.metrics_db import MetricsDB
 from mynet.net_rules import NetRulesExecutor
 from mynet.store import SettingsStore
+from mynet.traffic_log import TrafficLogCollector
 from mynet.tunnels import TunnelManager
 from mynet.watchers import DockerEventsWatcher, IPSetUpdater
 
@@ -90,6 +91,7 @@ class MyNetApp:
         docker: AmneziaDockerClient | None = None,
         ipset_fetcher: UrlFetcher | None = None,
         events_process_factory: Callable[[Sequence[str]], Any] | None = None,
+        traffic_log_process_factory: Callable[..., Any] | None = None,
         proc_root: str | Path = "/proc",
         enable_watchers: bool = True,
         enable_healthcheck: bool = True,
@@ -160,6 +162,13 @@ class MyNetApp:
             dns_manager=self.dns_manager,
             env=self.env,
         )
+        self.traffic_log_collector: TrafficLogCollector = TrafficLogCollector(
+            self.store,
+            self.docker,
+            self.metrics_db,
+            get_runtime_maps=self._get_traffic_log_runtime_maps,
+            process_factory=traffic_log_process_factory,
+        )
         self.docker_watcher: DockerEventsWatcher = DockerEventsWatcher(
             self.store,
             self.docker,
@@ -167,7 +176,7 @@ class MyNetApp:
             self_container=self.self_container,
             get_tunnel_online_map=self.health_monitor.get_tunnel_online_map,
             on_before_iptables_flush=self.health_monitor.handle_pre_flush_stats,
-            on_amnezia_recovered=lambda _c: self.health_monitor.notify_tunnels_started(),
+            on_amnezia_recovered=self._handle_amnezia_recovered,
             process_factory=events_process_factory,
         )
         self.api_service: MyNetAPIService = MyNetAPIService(
@@ -180,6 +189,7 @@ class MyNetApp:
             health_monitor=self.health_monitor,
             domain_group_manager=self.domain_group_manager,
             dns_manager=self.dns_manager,
+            traffic_log_collector=self.traffic_log_collector,
             env=self.env,
             static_dir=self.paths.static_dir,
         )
@@ -197,6 +207,61 @@ class MyNetApp:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.stop()
+
+    def _get_traffic_log_runtime_maps(self) -> tuple[dict[str, int], dict[str, str]]:
+        """Read current ``(direction_marks, interface_stats_map)`` safely from ``ApplyEngine``."""
+        with self.apply_engine.lock:
+            state = getattr(self.apply_engine, "_state", None)
+            direction_marks: dict[str, int] = {}
+            interface_stats_map: dict[str, str] = {}
+
+            raw_state_marks = getattr(state, "direction_marks", None)
+            if isinstance(raw_state_marks, Mapping):
+                for key, val in raw_state_marks.items():
+                    if isinstance(val, int) and not isinstance(val, bool) and str(key).strip():
+                        direction_marks[str(key).strip()] = val
+
+            raw_state_ifaces = getattr(state, "interface_stats_map", None)
+            if isinstance(raw_state_ifaces, Mapping):
+                for key, val in raw_state_ifaces.items():
+                    key_str = str(key).strip()
+                    val_str = str(val).strip()
+                    if key_str and val_str:
+                        interface_stats_map[key_str] = val_str
+
+            if not direction_marks or not interface_stats_map:
+                last_apply = self.apply_engine.get_last_apply_result()
+                if isinstance(last_apply, Mapping):
+                    raw_last_marks = last_apply.get("direction_marks")
+                    if not direction_marks and isinstance(raw_last_marks, Mapping):
+                        for key, val in raw_last_marks.items():
+                            if (
+                                isinstance(val, int)
+                                and not isinstance(val, bool)
+                                and str(key).strip()
+                            ):
+                                direction_marks[str(key).strip()] = val
+                    raw_last_ifaces = last_apply.get("interface_stats_map")
+                    if not interface_stats_map and isinstance(raw_last_ifaces, Mapping):
+                        for key, val in raw_last_ifaces.items():
+                            key_str = str(key).strip()
+                            val_str = str(val).strip()
+                            if key_str and val_str:
+                                interface_stats_map[key_str] = val_str
+
+            return direction_marks, interface_stats_map
+
+    def _handle_amnezia_recovered(self, container_name: str) -> None:
+        """Notify health monitor and traffic log collector after Amnezia recovery."""
+        self.health_monitor.notify_tunnels_started()
+        try:
+            self.traffic_log_collector.notify_amnezia_restarted(container_name)
+        except Exception as exc:
+            logger.warning(
+                "Ошибка уведомления TrafficLogCollector о перезапуске '%s': %s",
+                container_name,
+                exc,
+            )
 
     @property
     def bound_port(self) -> int | None:
@@ -356,6 +421,7 @@ class MyNetApp:
                 if self.enable_watchers:
                     self.ipset_updater.start()
                     self.docker_watcher.start()
+                    self.traffic_log_collector.start()
             except Exception:
                 self.stop()
                 raise
@@ -395,7 +461,13 @@ class MyNetApp:
         except Exception:
             logger.exception("Ошибка при остановке HealthMonitor")
 
-        # 4. Shutdown HTTP server and join its thread
+        # 4. Stop Traffic Log collector (flushes remaining batch before MetricsDB closes)
+        try:
+            self.traffic_log_collector.stop(timeout=timeout)
+        except Exception:
+            logger.exception("Ошибка при остановке TrafficLogCollector")
+
+        # 5. Shutdown HTTP server and join its thread
         with self._lifecycle_lock:
             http_server = self._http_server
             http_thread = self._http_thread
@@ -420,7 +492,7 @@ class MyNetApp:
             except Exception:
                 logger.exception("Ошибка при ожидании завершения потока MyNetHTTPServer")
 
-        # 5. Close SQLite metrics connection
+        # 6. Close SQLite metrics connection
         try:
             self.metrics_db.close()
         except Exception:

@@ -10,6 +10,7 @@ from mynet.constants import (
     DNSMASQ_CONF_PATH,
     DNSMASQ_PID_PATH,
     DOH_CANARY_DOMAINS,
+    TRAFFIC_LOG_DNS_LOG_PATH,
     MyNetError,
 )
 from mynet.dns_manager import DnsManager, DnsRuntimeStatus, render_dnsmasq_config
@@ -186,6 +187,48 @@ class TestRenderDnsmasqConfig(unittest.TestCase):
         self.assertIn("bind-dynamic", lines)
         self.assertNotIn("bind-interfaces", lines)
 
+    def test_log_queries_disabled_by_default_and_when_false(self) -> None:
+        cfg_default, _, _ = render_dnsmasq_config(
+            {"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353},
+            ipsets=[],
+            domains_by_group={},
+        )
+        self.assertNotIn("log-queries", cfg_default)
+        self.assertNotIn("log-facility=", cfg_default)
+
+        cfg_false, _, _ = render_dnsmasq_config(
+            {"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353},
+            ipsets=[],
+            domains_by_group={},
+            log_queries=False,
+            log_facility_path=TRAFFIC_LOG_DNS_LOG_PATH,
+        )
+        self.assertNotIn("log-queries", cfg_false)
+        self.assertNotIn("log-facility=", cfg_false)
+
+    def test_log_queries_enabled_writes_directives(self) -> None:
+        cfg_with_path, _, _ = render_dnsmasq_config(
+            {"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353},
+            ipsets=[],
+            domains_by_group={},
+            log_queries=True,
+            log_facility_path=TRAFFIC_LOG_DNS_LOG_PATH,
+        )
+        lines = cfg_with_path.splitlines()
+        self.assertIn("log-queries", lines)
+        self.assertIn(f"log-facility={TRAFFIC_LOG_DNS_LOG_PATH}", lines)
+
+        cfg_no_path, _, _ = render_dnsmasq_config(
+            {"enabled": True, "upstream_servers": ["1.1.1.1"], "listen_port": 5353},
+            ipsets=[],
+            domains_by_group={},
+            log_queries=True,
+            log_facility_path=None,
+        )
+        lines_no_path = cfg_no_path.splitlines()
+        self.assertIn("log-queries", lines_no_path)
+        self.assertFalse(any(line.startswith("log-facility=") for line in lines_no_path))
+
 
 class TestDnsManager(unittest.TestCase):
     """Tests for `DnsManager.apply_dns`, `stop_dns`, and `get_status`."""
@@ -359,6 +402,61 @@ class TestDnsManager(unittest.TestCase):
         self.assertIn("rm -f", stop_shell_cmd)
         self.assertIn(DNSMASQ_PID_PATH, stop_shell_cmd)
         self.assertIn(DNSMASQ_CONF_PATH, stop_shell_cmd)
+        self.assertIn(TRAFFIC_LOG_DNS_LOG_PATH, stop_shell_cmd)
+
+    def test_apply_dns_traffic_log_enables_log_queries_and_stop_cleans_log_file(self) -> None:
+        written_configs: list[str] = []
+
+        def handler(cmd: tuple[str, ...], input_text: str | None) -> CommandResult:
+            if cmd == ("docker", "exec", "amnezia-awg2", "sh", "-c", "command -v dnsmasq >/dev/null 2>&1"):
+                return CommandResult(0, "", "")
+            if cmd[:4] == ("docker", "exec", "-i", "amnezia-awg2") and f"cat > {DNSMASQ_CONF_PATH}" in cmd[-1]:
+                assert input_text is not None
+                written_configs.append(input_text)
+                return CommandResult(0, "", "")
+            if len(cmd) >= 4 and cmd[3] == "dnsmasq":
+                return CommandResult(0, "", "")
+            if 'echo "$pid"' in cmd[-1]:
+                return CommandResult(0, "7777\n", "")
+            return CommandResult(0, "", "")
+
+        runner = RecordingRunner(handler)
+        mgr = DnsManager(AmneziaDockerClient(runner=runner))
+        self.assertEqual(mgr.dns_log_path, TRAFFIC_LOG_DNS_LOG_PATH)
+
+        # 1. dns.enabled=True + traffic_log.enabled=True -> log-queries + log-facility written
+        settings_on = self._base_settings(enabled=True)
+        settings_on["traffic_log"] = {"enabled": True, "sni_enabled": True}
+        status_on = mgr.apply_dns("amnezia-awg2", settings_on, {"dg_yt": ["youtube.com"]})
+        self.assertTrue(status_on.running)
+        self.assertEqual(len(written_configs), 1)
+        lines_on = written_configs[0].splitlines()
+        self.assertIn("log-queries", lines_on)
+        self.assertIn(f"log-facility={TRAFFIC_LOG_DNS_LOG_PATH}", lines_on)
+
+        # 2. dns.enabled=True + traffic_log.enabled=False -> log-queries omitted, old log cleaned by stop_dns
+        runner.calls.clear()
+        settings_off = self._base_settings(enabled=True)
+        settings_off["traffic_log"] = {"enabled": False, "sni_enabled": True}
+        status_off = mgr.apply_dns("amnezia-awg2", settings_off, {"dg_yt": ["youtube.com"]})
+        self.assertTrue(status_off.running)
+        self.assertEqual(len(written_configs), 2)
+        lines_off = written_configs[1].splitlines()
+        self.assertNotIn("log-queries", lines_off)
+        self.assertFalse(any(line.startswith("log-facility=") for line in lines_off))
+        stop_calls = [c[0][-1] for c in runner.calls if "rm -f" in c[0][-1]]
+        self.assertEqual(len(stop_calls), 1)
+        self.assertIn(TRAFFIC_LOG_DNS_LOG_PATH, stop_calls[0])
+
+        # 3. Direct stop_dns with custom dns_log_path removes that log path
+        custom_runner = RecordingRunner(handler)
+        custom_mgr = DnsManager(
+            AmneziaDockerClient(runner=custom_runner),
+            dns_log_path="/tmp/custom-dns.log",
+        )
+        self.assertEqual(custom_mgr.dns_log_path, "/tmp/custom-dns.log")
+        custom_mgr.stop_dns("amnezia-awg2")
+        self.assertIn("/tmp/custom-dns.log", custom_runner.calls[0][0][-1])
 
     def test_apply_dns_raises_on_start_failure_and_get_status_reports_last_error(self) -> None:
         def handler(cmd: tuple[str, ...], input_text: str | None) -> CommandResult:

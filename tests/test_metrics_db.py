@@ -16,8 +16,12 @@ from mynet.metrics_db import (
     DAILY_RETENTION_DAYS,
     DETAIL_RETENTION_HOURS,
     INCIDENT_RETENTION_DAYS,
+    SITE_USAGE_DAILY_RETENTION_DAYS,
+    SITE_USAGE_HOURLY_RETENTION_HOURS,
     VALID_CLIENT_ROUTE_GRANULARITIES,
     VALID_CLIENT_ROUTE_GROUP_BY,
+    VALID_SITE_USAGE_GRANULARITIES,
+    VALID_SITE_USAGE_SORT_BY,
     MetricsDB,
     bytes_delta_to_mbps,
     compute_counter_delta,
@@ -2373,6 +2377,740 @@ class MetricsDBTests(unittest.TestCase):
             self.assertEqual(d30_map[("route_yt", "if_eu_1")]["rx_bytes"], 6450)
             self.assertEqual(d30_map[("route_yt", "if_eu_1")]["total_bytes"], 7095)
             self.assertAlmostEqual(d30_map[("route_yt", "if_eu_1")]["max_rx_mbps"], 22.0)
+
+
+class SiteUsageMetricsDBTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base_ts = int(datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    def test_constants_schema_and_idempotent_reinit(self) -> None:
+        self.assertEqual(SITE_USAGE_HOURLY_RETENTION_HOURS, 48)
+        self.assertEqual(SITE_USAGE_DAILY_RETENTION_DAYS, 90)
+        self.assertEqual(VALID_SITE_USAGE_GRANULARITIES, ("auto", "hourly", "daily"))
+        self.assertEqual(
+            VALID_SITE_USAGE_SORT_BY,
+            ("date", "client", "site", "hits", "bytes", "route", "table", "tunnel"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "site_usage.db"
+            with MetricsDB(db_path) as db:
+                tables = {
+                    row["name"]
+                    for row in db._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                self.assertIn("site_usage_hourly", tables)
+                self.assertIn("site_usage_daily", tables)
+
+                indexes = {
+                    row["name"]
+                    for row in db._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    ).fetchall()
+                }
+                self.assertTrue(
+                    {
+                        "idx_site_usage_hourly_hour",
+                        "idx_site_usage_hourly_client_hour",
+                        "idx_site_usage_hourly_site_hour",
+                        "idx_site_usage_daily_day",
+                        "idx_site_usage_daily_client_day",
+                        "idx_site_usage_daily_site_day",
+                    }.issubset(indexes)
+                )
+
+                written = db.record_site_usage_batch(
+                    [
+                        {
+                            "ts": self.base_ts + 120,
+                            "client_id": "cli_1",
+                            "site": "Example.COM",
+                            "direction_id": "route_eu",
+                            "table_id": "tbl_eu",
+                            "interface_id": "mynet1",
+                            "hits": 3,
+                            "rx_bytes": 1000,
+                            "tx_bytes": 250,
+                        }
+                    ]
+                )
+                self.assertEqual(written, 1)
+
+            # Re-opening DB must be idempotent and preserve site usage data
+            with MetricsDB(db_path) as db2:
+                counts = db2.get_site_usage_counts()
+                self.assertEqual(counts, {"hourly_rows": 1, "daily_rows": 1})
+                res = db2.query_site_usage(hours=24, now_ts=self.base_ts + 600)
+                self.assertEqual(res["total_count"], 1)
+                self.assertEqual(res["items"][0]["site"], "example.com")
+
+    def test_record_site_usage_batch_upsert_validation_and_defaults(self) -> None:
+        with MetricsDB(":memory:") as db:
+            h0 = utc_hour_ts(self.base_ts)
+            h1 = h0 + 3600
+
+            # Empty batch and invalid/zero rows must be skipped
+            self.assertEqual(db.record_site_usage_batch([]), 0)
+            skipped = db.record_site_usage_batch(
+                [
+                    {"ts": h0 + 10, "client_id": "", "site": "youtube.com", "hits": 1},
+                    {"ts": h0 + 10, "client_id": "   ", "site": "youtube.com", "hits": 1},
+                    {"ts": h0 + 10, "client_id": "cli_1", "site": "", "hits": 1},
+                    {"ts": h0 + 10, "client_id": "cli_1", "site": "   ", "hits": 1},
+                    {
+                        "ts": h0 + 10,
+                        "client_id": "cli_1",
+                        "site": "youtube.com",
+                        "hits": 0,
+                        "rx_bytes": 0,
+                        "tx_bytes": 0,
+                    },
+                    {
+                        "ts": h0 + 10,
+                        "client_id": "cli_1",
+                        "site": "youtube.com",
+                        "hits": -2,
+                        "rx_bytes": -100,
+                        "tx_bytes": -50,
+                    },
+                ]
+            )
+            self.assertEqual(skipped, 0)
+            self.assertEqual(db.get_site_usage_counts(), {"hourly_rows": 0, "daily_rows": 0})
+
+            # First write (is_ip=1, defaults for direction_id/table_id/interface_id)
+            written1 = db.record_site_usage_batch(
+                [
+                    {
+                        "ts": h0 + 300,
+                        "client_id": " cli_1 ",
+                        "site": "  YouTube.COM  ",
+                        "is_ip": 1,
+                        "hits": 2,
+                        "rx_bytes": 1000,
+                        "tx_bytes": 200,
+                    },
+                    # Hit-only entry (0 bytes, e.g. dropped connection) must be accepted
+                    {
+                        "ts": h0 + 400,
+                        "client_id": "cli_2",
+                        "site": "blocked.example",
+                        "direction_id": "drop_ads",
+                        "interface_id": "__drop__",
+                        "hits": 1,
+                        "rx_bytes": 0,
+                        "tx_bytes": 0,
+                    },
+                ]
+            )
+            self.assertEqual(written1, 2)
+
+            # Second batch: same PK in same hour with newer last_seen_ts and is_ip=0,
+            # plus out-of-order older timestamp to verify MAX(last_seen_ts),
+            # plus another hour on the same day to verify daily rollup merges hours.
+            written2 = db.record_site_usage_batch(
+                [
+                    {
+                        "ts": h0 + 900,
+                        "client_id": "cli_1",
+                        "site": "youtube.com",
+                        "is_ip": False,
+                        "direction_id": "direct",
+                        "table_id": "",
+                        "interface_id": "",
+                        "hits": 3,
+                        "rx_bytes": 2500,
+                        "tx_bytes": 500,
+                    },
+                    {
+                        "ts": h0 + 100,
+                        "client_id": "cli_1",
+                        "site": "youtube.com",
+                        "is_ip": True,
+                        "hits": 1,
+                        "rx_bytes": 400,
+                        "tx_bytes": 100,
+                        "last_seen_ts": h0 + 150,
+                    },
+                    {
+                        "ts": h1 + 50,
+                        "client_id": "cli_1",
+                        "site": "youtube.com",
+                        "is_ip": 0,
+                        "hits": 4,
+                        "rx_bytes": 1000,
+                        "tx_bytes": 500,
+                        "total_bytes": 1600,
+                    },
+                ]
+            )
+            self.assertEqual(written2, 3)
+
+            # Explicit hour_ts / day override test
+            explicit_day = "2026-06-14"
+            explicit_hour = h0 - 24 * 3600
+            written3 = db.record_site_usage_batch(
+                [
+                    {
+                        "ts": h0 + 10,
+                        "hour_ts": explicit_hour,
+                        "day": explicit_day,
+                        "client_id": "cli_explicit",
+                        "site": "explicit.org",
+                        "hits": 1,
+                        "rx_bytes": 100,
+                        "tx_bytes": 50,
+                    }
+                ]
+            )
+            self.assertEqual(written3, 1)
+
+            # Verify hourly UPSERT results for h0/cli_1/youtube.com
+            res_hourly = db.query_site_usage(
+                hours=24,
+                client_ids=["cli_1"],
+                site_query="youtube.com",
+                sort_by="date",
+                sort_dir="asc",
+                now_ts=h1 + 600,
+            )
+            self.assertEqual(res_hourly["granularity"], "hourly")
+            self.assertEqual(res_hourly["total_count"], 2)
+            row_h0, row_h1 = res_hourly["items"]
+
+            self.assertEqual(row_h0["hour_ts"], h0)
+            self.assertEqual(row_h0["date"], utc_day_from_ts(h0))
+            self.assertEqual(row_h0["hits"], 6)
+            self.assertEqual(row_h0["rx_bytes"], 3900)
+            self.assertEqual(row_h0["tx_bytes"], 800)
+            self.assertEqual(row_h0["total_bytes"], 4700)
+            self.assertEqual(row_h0["last_seen_ts"], h0 + 900)
+            self.assertIs(row_h0["is_ip"], False)  # MIN(1, 0) -> 0
+            self.assertEqual(row_h0["direction_id"], "direct")
+            self.assertEqual(row_h0["table_id"], "")
+            self.assertEqual(row_h0["interface_id"], "")
+
+            self.assertEqual(row_h1["hour_ts"], h1)
+            self.assertEqual(row_h1["hits"], 4)
+            self.assertEqual(row_h1["total_bytes"], 1600)
+
+            # Verify daily rollup combined h0 and h1 into a single day row
+            res_daily = db.query_site_usage(
+                days=7,
+                client_ids=["cli_1"],
+                site_query="youtube.com",
+                now_ts=h1 + 600,
+            )
+            self.assertEqual(res_daily["granularity"], "daily")
+            self.assertEqual(res_daily["total_count"], 1)
+            d_row = res_daily["items"][0]
+            self.assertEqual(d_row["date"], utc_day_from_ts(h0))
+            self.assertIsNone(d_row["hour_ts"])
+            self.assertEqual(d_row["hits"], 10)
+            self.assertEqual(d_row["rx_bytes"], 4900)
+            self.assertEqual(d_row["tx_bytes"], 1300)
+            self.assertEqual(d_row["total_bytes"], 6300)
+            self.assertEqual(d_row["last_seen_ts"], h1 + 50)
+            self.assertIs(d_row["is_ip"], False)
+
+            # Verify explicit hour_ts/day row was stored on explicit_day/explicit_hour
+            res_exp = db.query_site_usage(
+                days=7,
+                client_ids=["cli_explicit"],
+                now_ts=h1 + 600,
+            )
+            self.assertEqual(res_exp["total_count"], 1)
+            self.assertEqual(res_exp["items"][0]["date"], explicit_day)
+            self.assertEqual(res_exp["items"][0]["last_seen_ts"], h0 + 10)
+
+            res_exp_h = db.query_site_usage(
+                hours=48,
+                client_ids=["cli_explicit"],
+                now_ts=h1 + 600,
+            )
+            self.assertEqual(res_exp_h["items"][0]["hour_ts"], explicit_hour)
+
+    def test_query_site_usage_granularities_and_windows(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            t_1h = now - 3600
+            t_10h = now - 10 * 3600
+            t_36h = now - 36 * 3600
+            t_50h = now - 50 * 3600
+            t_10d = now - 10 * 86400
+            t_45d = now - 45 * 86400
+            t_100d = now - 100 * 86400
+
+            db.record_site_usage_batch(
+                [
+                    {"ts": t_1h, "client_id": "c1", "site": "s1h.com", "hits": 1, "rx_bytes": 100, "tx_bytes": 10},
+                    {"ts": t_10h, "client_id": "c1", "site": "s10h.com", "hits": 1, "rx_bytes": 200, "tx_bytes": 20},
+                    {"ts": t_36h, "client_id": "c1", "site": "s36h.com", "hits": 1, "rx_bytes": 300, "tx_bytes": 30},
+                    {"ts": t_50h, "client_id": "c1", "site": "s50h.com", "hits": 1, "rx_bytes": 400, "tx_bytes": 40},
+                    {"ts": t_10d, "client_id": "c1", "site": "s10d.com", "hits": 1, "rx_bytes": 500, "tx_bytes": 50},
+                    {"ts": t_45d, "client_id": "c1", "site": "s45d.com", "hits": 1, "rx_bytes": 600, "tx_bytes": 60},
+                    {"ts": t_100d, "client_id": "c1", "site": "s100d.com", "hits": 1, "rx_bytes": 700, "tx_bytes": 70},
+                ]
+            )
+
+            with self.assertRaises(ValueError):
+                db.query_site_usage(granularity="raw", now_ts=now)
+
+            # hours=1 -> auto selects hourly, only t_1h
+            r_1h = db.query_site_usage(hours=1, now_ts=now)
+            self.assertEqual(r_1h["granularity"], "hourly")
+            self.assertEqual({x["site"] for x in r_1h["items"]}, {"s1h.com"})
+
+            # hours=48 -> auto selects hourly, includes t_1h, t_10h, t_36h (excludes t_50h)
+            r_48h = db.query_site_usage(hours=48, now_ts=now)
+            self.assertEqual(r_48h["granularity"], "hourly")
+            self.assertEqual({x["site"] for x in r_48h["items"]}, {"s1h.com", "s10h.com", "s36h.com"})
+
+            # hours=100 -> clamped to 48h, still excludes t_50h
+            r_100h = db.query_site_usage(hours=100, now_ts=now)
+            self.assertEqual(r_100h["granularity"], "hourly")
+            self.assertEqual({x["site"] for x in r_100h["items"]}, {"s1h.com", "s10h.com", "s36h.com"})
+
+            # Forced granularity="daily" with hours=48 -> 2 days (now and yesterday: 2026-06-14, 2026-06-15)
+            r_48h_daily = db.query_site_usage(hours=48, granularity="daily", now_ts=now)
+            self.assertEqual(r_48h_daily["granularity"], "daily")
+            self.assertTrue(all(x["hour_ts"] is None for x in r_48h_daily["items"]))
+            # t_1h (Jun 15 11:00), t_10h (Jun 15 02:00), t_36h (Jun 14 00:00) are in [Jun 14, Jun 15]
+            # t_50h (Jun 13 10:00) is outside 2 calendar days
+            self.assertEqual(
+                {x["site"] for x in r_48h_daily["items"]},
+                {"s1h.com", "s10h.com", "s36h.com"},
+            )
+
+            # Forced granularity="hourly" with days=1 -> 24h window
+            r_1d_hourly = db.query_site_usage(days=1, granularity="hourly", now_ts=now)
+            self.assertEqual(r_1d_hourly["granularity"], "hourly")
+            self.assertEqual({x["site"] for x in r_1d_hourly["items"]}, {"s1h.com", "s10h.com"})
+
+            # Default (hours=None, days=None, granularity="auto") -> daily 7d
+            r_default = db.query_site_usage(now_ts=now)
+            self.assertEqual(r_default["granularity"], "daily")
+            self.assertEqual(
+                {x["site"] for x in r_default["items"]},
+                {"s1h.com", "s10h.com", "s36h.com", "s50h.com"},
+            )
+
+            # days=7 / days=30 / days=90 / days=999 (clamped to 90)
+            r_7d = db.query_site_usage(days=7, now_ts=now)
+            self.assertEqual(
+                {x["site"] for x in r_7d["items"]},
+                {"s1h.com", "s10h.com", "s36h.com", "s50h.com"},
+            )
+
+            r_30d = db.query_site_usage(days=30, now_ts=now)
+            self.assertEqual(
+                {x["site"] for x in r_30d["items"]},
+                {"s1h.com", "s10h.com", "s36h.com", "s50h.com", "s10d.com"},
+            )
+
+            r_90d = db.query_site_usage(days=90, now_ts=now)
+            self.assertEqual(
+                {x["site"] for x in r_90d["items"]},
+                {"s1h.com", "s10h.com", "s36h.com", "s50h.com", "s10d.com", "s45d.com"},
+            )
+
+            r_999d = db.query_site_usage(days=999, now_ts=now)
+            self.assertEqual(
+                {x["site"] for x in r_999d["items"]},
+                {"s1h.com", "s10h.com", "s36h.com", "s50h.com", "s10d.com", "s45d.com"},
+            )
+
+    def test_query_site_usage_all_filters_and_like_escaping(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            t0 = now - 3600
+
+            db.record_site_usage_batch(
+                [
+                    {
+                        "ts": t0,
+                        "client_id": "cli_alice",
+                        "site": "youtube.com",
+                        "is_ip": 0,
+                        "direction_id": "route_eu",
+                        "table_id": "tbl_eu",
+                        "interface_id": "mynet1",
+                        "hits": 10,
+                        "rx_bytes": 5000,
+                        "tx_bytes": 1000,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_bob",
+                        "site": "1.1.1.1",
+                        "is_ip": 1,
+                        "direction_id": "direct",
+                        "table_id": "",
+                        "interface_id": "",
+                        "hits": 2,
+                        "rx_bytes": 200,
+                        "tx_bytes": 100,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_bob",
+                        "site": "ads.bad.com",
+                        "is_ip": 0,
+                        "direction_id": "route_drop",
+                        "table_id": "",
+                        "interface_id": "__drop__",
+                        "hits": 5,
+                        "rx_bytes": 0,
+                        "tx_bytes": 0,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_charlie",
+                        "site": "a_b%100.example.com",
+                        "is_ip": 0,
+                        "direction_id": "route_us",
+                        "table_id": "tbl_us",
+                        "interface_id": "mynet2",
+                        "hits": 3,
+                        "rx_bytes": 900,
+                        "tx_bytes": 300,
+                    },
+                    {
+                        "ts": t0,
+                        "client_id": "cli_charlie",
+                        "site": "axb99100.example.com",
+                        "is_ip": 0,
+                        "direction_id": "route_us",
+                        "table_id": "tbl_us",
+                        "interface_id": "mynet2",
+                        "hits": 4,
+                        "rx_bytes": 800,
+                        "tx_bytes": 200,
+                    },
+                ]
+            )
+
+            # client_ids filter (multiple)
+            r_clients = db.query_site_usage(
+                hours=24,
+                client_ids=["cli_alice", "cli_bob"],
+                now_ts=now,
+            )
+            self.assertEqual(r_clients["total_count"], 3)
+            self.assertEqual({x["client_id"] for x in r_clients["items"]}, {"cli_alice", "cli_bob"})
+
+            # direction_ids filter
+            r_dirs = db.query_site_usage(
+                hours=24,
+                direction_ids=["route_eu", "route_drop"],
+                now_ts=now,
+            )
+            self.assertEqual({x["site"] for x in r_dirs["items"]}, {"youtube.com", "ads.bad.com"})
+
+            # site_query escaping %, _, and \ (must match literal a_b%100, NOT axb99100)
+            r_like = db.query_site_usage(hours=24, site_query="A_B%100", now_ts=now)
+            self.assertEqual(r_like["total_count"], 1)
+            self.assertEqual(r_like["items"][0]["site"], "a_b%100.example.com")
+
+            r_like_backslash = db.query_site_usage(hours=24, site_query="a_b\\", now_ts=now)
+            self.assertEqual(r_like_backslash["total_count"], 0)
+            self.assertEqual(
+                r_like_backslash["summary"],
+                {
+                    "total_hits": 0,
+                    "rx_bytes": 0,
+                    "tx_bytes": 0,
+                    "total_bytes": 0,
+                    "unique_sites": 0,
+                },
+            )
+            self.assertEqual(r_like_backslash["items"], [])
+
+            # table_id specific and "__none__"
+            r_tbl = db.query_site_usage(hours=24, table_id="tbl_eu", now_ts=now)
+            self.assertEqual([x["site"] for x in r_tbl["items"]], ["youtube.com"])
+
+            r_tbl_none = db.query_site_usage(hours=24, table_id="__none__", now_ts=now)
+            self.assertEqual({x["site"] for x in r_tbl_none["items"]}, {"1.1.1.1", "ads.bad.com"})
+
+            # interface_id specific, "__direct__", and "__drop__"
+            r_iface = db.query_site_usage(hours=24, interface_id="mynet1", now_ts=now)
+            self.assertEqual([x["site"] for x in r_iface["items"]], ["youtube.com"])
+
+            r_direct = db.query_site_usage(hours=24, interface_id="__direct__", now_ts=now)
+            self.assertEqual([x["site"] for x in r_direct["items"]], ["1.1.1.1"])
+
+            r_drop = db.query_site_usage(hours=24, interface_id="__drop__", now_ts=now)
+            self.assertEqual([x["site"] for x in r_drop["items"]], ["ads.bad.com"])
+
+            # hide_ip_only
+            r_no_ip = db.query_site_usage(hours=24, hide_ip_only=True, now_ts=now)
+            self.assertEqual(r_no_ip["total_count"], 4)
+            self.assertNotIn("1.1.1.1", {x["site"] for x in r_no_ip["items"]})
+            self.assertTrue(all(x["is_ip"] is False for x in r_no_ip["items"]))
+
+    def test_query_site_usage_sorting_pagination_and_summary(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            h_old = now - 2 * 3600
+            h_new = now - 3600
+
+            db.record_site_usage_batch(
+                [
+                    {
+                        "ts": h_old,
+                        "client_id": "cli_b",
+                        "site": "gamma.com",
+                        "direction_id": "r_2",
+                        "table_id": "t_b",
+                        "interface_id": "mynet2",
+                        "hits": 5,
+                        "rx_bytes": 1000,
+                        "tx_bytes": 200,
+                    },
+                    {
+                        "ts": h_new,
+                        "client_id": "cli_a",
+                        "site": "alpha.com",
+                        "direction_id": "r_1",
+                        "table_id": "t_a",
+                        "interface_id": "mynet1",
+                        "hits": 20,
+                        "rx_bytes": 300,
+                        "tx_bytes": 100,
+                    },
+                    {
+                        "ts": h_new,
+                        "client_id": "cli_c",
+                        "site": "beta.com",
+                        "direction_id": "r_3",
+                        "table_id": "t_c",
+                        "interface_id": "mynet3",
+                        "hits": 2,
+                        "rx_bytes": 5000,
+                        "tx_bytes": 500,
+                    },
+                    {
+                        # Duplicate site name on another client to verify unique_sites count
+                        "ts": h_old,
+                        "client_id": "cli_a",
+                        "site": "alpha.com",
+                        "direction_id": "r_1",
+                        "table_id": "t_a",
+                        "interface_id": "mynet1",
+                        "hits": 8,
+                        "rx_bytes": 2000,
+                        "tx_bytes": 400,
+                    },
+                ]
+            )
+
+            # Default sort: date DESC, secondary total_bytes DESC
+            r_date = db.query_site_usage(hours=24, sort_by="date", sort_dir="desc", now_ts=now)
+            self.assertEqual(
+                [(x["hour_ts"], x["site"]) for x in r_date["items"]],
+                [
+                    (h_new, "beta.com"),   # 5500 bytes
+                    (h_new, "alpha.com"),  # 400 bytes
+                    (h_old, "alpha.com"),  # 2400 bytes
+                    (h_old, "gamma.com"),  # 1200 bytes
+                ],
+            )
+
+            # Sort by every whitelisted column
+            r_hits_asc = db.query_site_usage(hours=24, sort_by="hits", sort_dir="asc", now_ts=now)
+            self.assertEqual([x["hits"] for x in r_hits_asc["items"]], [2, 5, 8, 20])
+
+            r_bytes_desc = db.query_site_usage(hours=24, sort_by="bytes", sort_dir="desc", now_ts=now)
+            self.assertEqual([x["total_bytes"] for x in r_bytes_desc["items"]], [5500, 2400, 1200, 400])
+
+            r_site_asc = db.query_site_usage(hours=24, sort_by="site", sort_dir="asc", now_ts=now)
+            self.assertEqual(
+                [x["site"] for x in r_site_asc["items"]],
+                ["alpha.com", "alpha.com", "beta.com", "gamma.com"],
+            )
+
+            r_client_desc = db.query_site_usage(hours=24, sort_by="client", sort_dir="desc", now_ts=now)
+            self.assertEqual(
+                [x["client_id"] for x in r_client_desc["items"]],
+                ["cli_c", "cli_b", "cli_a", "cli_a"],
+            )
+
+            r_route_asc = db.query_site_usage(hours=24, sort_by="route", sort_dir="asc", now_ts=now)
+            self.assertEqual(
+                [x["direction_id"] for x in r_route_asc["items"]],
+                ["r_1", "r_1", "r_2", "r_3"],
+            )
+
+            r_table_desc = db.query_site_usage(hours=24, sort_by="table", sort_dir="desc", now_ts=now)
+            self.assertEqual(
+                [x["table_id"] for x in r_table_desc["items"]],
+                ["t_c", "t_b", "t_a", "t_a"],
+            )
+
+            r_tunnel_asc = db.query_site_usage(hours=24, sort_by="tunnel", sort_dir="asc", now_ts=now)
+            self.assertEqual(
+                [x["interface_id"] for x in r_tunnel_asc["items"]],
+                ["mynet1", "mynet1", "mynet2", "mynet3"],
+            )
+
+            # Unknown sort_by / sort_dir fall back safely to date DESC (SQL injection safe)
+            r_fallback = db.query_site_usage(
+                hours=24,
+                sort_by="site; DROP TABLE site_usage_hourly; --",
+                sort_dir="SIDEWAYS",
+                now_ts=now,
+            )
+            self.assertEqual(
+                [(x["hour_ts"], x["site"]) for x in r_fallback["items"]],
+                [(x["hour_ts"], x["site"]) for x in r_date["items"]],
+            )
+
+            # Pagination: summary and total_count reflect ALL filtered rows before LIMIT/OFFSET
+            expected_summary = {
+                "total_hits": 35,
+                "rx_bytes": 8300,
+                "tx_bytes": 1200,
+                "total_bytes": 9500,
+                "unique_sites": 3,  # alpha.com, beta.com, gamma.com
+            }
+            page1 = db.query_site_usage(
+                hours=24,
+                sort_by="bytes",
+                sort_dir="desc",
+                limit=2,
+                offset=0,
+                now_ts=now,
+            )
+            self.assertEqual(page1["total_count"], 4)
+            self.assertEqual(page1["limit"], 2)
+            self.assertEqual(page1["offset"], 0)
+            self.assertEqual(page1["summary"], expected_summary)
+            self.assertEqual([x["total_bytes"] for x in page1["items"]], [5500, 2400])
+
+            page2 = db.query_site_usage(
+                hours=24,
+                sort_by="bytes",
+                sort_dir="desc",
+                limit=2,
+                offset=2,
+                now_ts=now,
+            )
+            self.assertEqual(page2["total_count"], 4)
+            self.assertEqual(page2["summary"], expected_summary)
+            self.assertEqual([x["total_bytes"] for x in page2["items"]], [1200, 400])
+
+            # Limit/offset clamping and empty page beyond offset
+            page_end = db.query_site_usage(
+                hours=24,
+                limit=0,
+                offset=50,
+                now_ts=now,
+            )
+            self.assertEqual(page_end["limit"], 1)
+            self.assertEqual(page_end["offset"], 50)
+            self.assertEqual(page_end["total_count"], 4)
+            self.assertEqual(page_end["summary"], expected_summary)
+            self.assertEqual(page_end["items"], [])
+
+            page_neg = db.query_site_usage(hours=24, limit=999999, offset=-10, now_ts=now)
+            self.assertEqual(page_neg["limit"], 10000)
+            self.assertEqual(page_neg["offset"], 0)
+
+    def test_prune_old_data_site_usage_48h_and_90d(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+            h_cutoff = now - SITE_USAGE_HOURLY_RETENTION_HOURS * 3600
+            d_keep_ts = now - (SITE_USAGE_DAILY_RETENTION_DAYS - 2) * 86400
+            d_old_ts = now - (SITE_USAGE_DAILY_RETENTION_DAYS + 2) * 86400
+
+            db.record_site_usage_batch(
+                [
+                    # Hourly boundary: h_cutoff - 3600 deleted from hourly, kept in daily
+                    {"ts": h_cutoff - 3600, "client_id": "c1", "site": "h_old.com", "hits": 1, "rx_bytes": 100},
+                    # Hourly boundary: exact h_cutoff kept in both hourly and daily
+                    {"ts": h_cutoff, "client_id": "c1", "site": "h_keep.com", "hits": 1, "rx_bytes": 200},
+                    # 88 days ago: deleted from hourly, kept in daily
+                    {"ts": d_keep_ts, "client_id": "c1", "site": "d_keep.com", "hits": 1, "rx_bytes": 300},
+                    # 92 days ago: deleted from both hourly and daily
+                    {"ts": d_old_ts, "client_id": "c1", "site": "d_old.com", "hits": 1, "rx_bytes": 400},
+                ]
+            )
+
+            self.assertEqual(db.get_site_usage_counts(), {"hourly_rows": 4, "daily_rows": 4})
+
+            deleted = db.prune_old_data(now_ts=now)
+            self.assertEqual(deleted["site_usage_hourly"], 3)  # h_old, d_keep, d_old
+            self.assertEqual(deleted["site_usage_daily"], 1)   # d_old only
+            # Existing keys remain intact
+            self.assertIn("daily_traffic", deleted)
+            self.assertIn("client_route_daily", deleted)
+
+            self.assertEqual(db.get_site_usage_counts(), {"hourly_rows": 1, "daily_rows": 3})
+
+            rem_hourly = db.query_site_usage(hours=48, now_ts=now)
+            self.assertEqual([x["site"] for x in rem_hourly["items"]], ["h_keep.com"])
+
+            rem_daily = db.query_site_usage(days=90, now_ts=now)
+            self.assertEqual(
+                {x["site"] for x in rem_daily["items"]},
+                {"h_old.com", "h_keep.com", "d_keep.com"},
+            )
+
+    def test_get_site_usage_counts_and_clear_site_usage_isolated(self) -> None:
+        with MetricsDB(":memory:") as db:
+            now = utc_hour_ts(self.base_ts)
+
+            # Seed other tables to verify clear_site_usage does not touch them
+            db.record_tunnel_sample(
+                now,
+                "mynet1",
+                status="ONLINE",
+                handshake_age_sec=5,
+                rtt_ms=12.0,
+                packet_loss_pct=0.0,
+                rx_bytes_delta=1000,
+                tx_bytes_delta=500,
+            )
+            db.record_client_route_sample(
+                now,
+                "cli_1",
+                "route_eu",
+                interface_id="mynet1",
+                rx_bytes_delta=2000,
+                tx_bytes_delta=400,
+                rx_mbps=1.0,
+                tx_mbps=0.2,
+            )
+
+            # Seed site usage across 2 hours on the same day -> 2 hourly rows, 1 daily row
+            db.record_site_usage_batch(
+                [
+                    {"ts": now - 3600, "client_id": "cli_1", "site": "ozon.ru", "hits": 2, "rx_bytes": 500},
+                    {"ts": now, "client_id": "cli_1", "site": "ozon.ru", "hits": 3, "rx_bytes": 700},
+                ]
+            )
+            self.assertEqual(db.get_site_usage_counts(), {"hourly_rows": 2, "daily_rows": 1})
+
+            cleared = db.clear_site_usage()
+            self.assertEqual(cleared, {"deleted_hourly": 2, "deleted_daily": 1})
+            self.assertEqual(db.get_site_usage_counts(), {"hourly_rows": 0, "daily_rows": 0})
+            self.assertEqual(db.query_site_usage(hours=24, now_ts=now)["total_count"], 0)
+            self.assertEqual(db.query_site_usage(days=7, now_ts=now)["total_count"], 0)
+
+            # Idempotent second clear
+            self.assertEqual(db.clear_site_usage(), {"deleted_hourly": 0, "deleted_daily": 0})
+
+            # daily_traffic and client_route_daily must remain untouched
+            self.assertEqual(
+                db.get_totals_by_entity("tunnel", days=1, now_ts=now)["mynet1"]["total_bytes"],
+                1500,
+            )
+            cr_totals = db.get_client_route_totals(days=1, now_ts=now)
+            self.assertEqual(len(cr_totals), 1)
+            self.assertEqual(cr_totals[0]["total_bytes"], 2400)
 
 
 if __name__ == "__main__":

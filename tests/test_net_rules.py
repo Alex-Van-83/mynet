@@ -30,6 +30,7 @@ from mynet.constants import (
     IPTABLES_MANGLE_PREROUTING_CHAIN,
     IPTABLES_NAT_POSTROUTING_CHAIN,
     IPTABLES_NAT_PREROUTING_CHAIN,
+    IPTABLES_SNI_CHAIN,
     IPTABLES_STATS_CHAIN,
     IPTABLES_STATS_CLIENT_IN_PREFIX,
     IPTABLES_STATS_CLIENT_OUT_PREFIX,
@@ -39,6 +40,7 @@ from mynet.constants import (
     IPTABLES_STATS_OUT_CHAIN,
     IPTABLES_WAIT_SECONDS,
     ROUTE_TABLE_MIN,
+    TRAFFIC_LOG_NFLOG_GROUP,
     TUNNEL_MARK_BASE,
     MyNetError,
 )
@@ -69,6 +71,7 @@ def _sample_settings(
     clients: list[dict[str, Any]] | None = None,
     amnezia: dict[str, Any] | None = None,
     dns: dict[str, Any] | None = None,
+    traffic_log: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "schema_version": 1,
@@ -128,6 +131,8 @@ def _sample_settings(
     }
     if dns is not None:
         cfg["dns"] = dns
+    if traffic_log is not None:
+        cfg["traffic_log"] = traffic_log
     return cfg
 
 
@@ -1050,6 +1055,138 @@ class BuildNetworkPlanTests(unittest.TestCase):
         )
         self.assertFalse(any("REDIRECT" in r for r in plan_disabled.iptables_nat))
 
+    def test_sni_chain_absent_when_traffic_log_missing_or_disabled(self) -> None:
+        for settings in (
+            _sample_settings(interfaces=[]),
+            _sample_settings(interfaces=[], traffic_log={"enabled": False, "sni_enabled": True}),
+            _sample_settings(interfaces=[], traffic_log={"enabled": False, "sni_enabled": False}),
+        ):
+            plan = build_network_plan(settings)
+            self.assertNotIn(IPTABLES_SNI_CHAIN, plan.custom_chains["mangle"])
+            self.assertFalse(
+                any(IPTABLES_SNI_CHAIN in r for r in plan.iptables_mangle),
+                f"Unexpected {IPTABLES_SNI_CHAIN} rule in plan: {plan.iptables_mangle}",
+            )
+
+    def test_sni_chain_absent_when_sni_disabled(self) -> None:
+        plan = build_network_plan(
+            _sample_settings(interfaces=[], traffic_log={"enabled": True, "sni_enabled": False})
+        )
+        self.assertNotIn(IPTABLES_SNI_CHAIN, plan.custom_chains["mangle"])
+        self.assertFalse(any(IPTABLES_SNI_CHAIN in r for r in plan.iptables_mangle))
+
+    def test_sni_chain_created_when_traffic_log_and_sni_enabled(self) -> None:
+        for tlog_cfg in (
+            {"enabled": True, "sni_enabled": True},
+            {"enabled": True},  # sni_enabled defaults to True
+        ):
+            plan = build_network_plan(
+                _sample_settings(interfaces=[], traffic_log=tlog_cfg)
+            )
+            self.assertIn(IPTABLES_SNI_CHAIN, plan.custom_chains["mangle"])
+
+            sni_rules = [r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_SNI_CHAIN]]
+            self.assertEqual(
+                sni_rules,
+                [
+                    [
+                        "-A",
+                        IPTABLES_SNI_CHAIN,
+                        "-i",
+                        "awg0",
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        "443",
+                        "-m",
+                        "connbytes",
+                        "--connbytes",
+                        "1:6",
+                        "--connbytes-dir",
+                        "original",
+                        "--connbytes-mode",
+                        "packets",
+                        "-j",
+                        "NFLOG",
+                        "--nflog-group",
+                        str(TRAFFIC_LOG_NFLOG_GROUP),
+                        "--nflog-range",
+                        "1600",
+                    ],
+                    [
+                        "-A",
+                        IPTABLES_SNI_CHAIN,
+                        "-i",
+                        "awg0",
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        "80",
+                        "-m",
+                        "connbytes",
+                        "--connbytes",
+                        "1:4",
+                        "--connbytes-dir",
+                        "original",
+                        "--connbytes-mode",
+                        "packets",
+                        "-j",
+                        "NFLOG",
+                        "--nflog-group",
+                        str(TRAFFIC_LOG_NFLOG_GROUP),
+                        "--nflog-range",
+                        "1024",
+                    ],
+                ],
+            )
+
+            fwd_rules = [
+                r for r in plan.iptables_mangle if r[:2] == ["-A", IPTABLES_MANGLE_FORWARD_CHAIN]
+            ]
+            sni_jump = [
+                "-A",
+                IPTABLES_MANGLE_FORWARD_CHAIN,
+                "-i",
+                "awg0",
+                "-j",
+                IPTABLES_SNI_CHAIN,
+            ]
+            stats_jump = ["-A", IPTABLES_MANGLE_FORWARD_CHAIN, "-j", IPTABLES_STATS_CHAIN]
+            self.assertIn(sni_jump, fwd_rules)
+            self.assertLess(fwd_rules.index(stats_jump), fwd_rules.index(sni_jump))
+
+            # Built-in -I hooks remain strictly at the end of mangle rules
+            self.assertEqual(
+                plan.iptables_mangle[-4:],
+                [
+                    ["-I", "PREROUTING", "1", "-j", IPTABLES_MANGLE_PREROUTING_CHAIN],
+                    ["-I", "FORWARD", "1", "-j", IPTABLES_MANGLE_FORWARD_CHAIN],
+                    ["-I", "INPUT", "1", "-j", IPTABLES_MANGLE_INPUT_CHAIN],
+                    ["-I", "OUTPUT", "1", "-j", IPTABLES_MANGLE_OUTPUT_CHAIN],
+                ],
+            )
+
+        # Custom Amnezia interface is respected in MYNET_SNI and MYNET_MANGLE_FORWARD
+        custom_plan = build_network_plan(
+            _sample_settings(
+                interfaces=[],
+                amnezia={
+                    "interface": "awg1",
+                    "gateway_ip": "10.8.2.1",
+                    "subnet": "10.8.2.0/24",
+                    "dns_ip": "10.8.2.1",
+                },
+                traffic_log={"enabled": True, "sni_enabled": True},
+            )
+        )
+        self.assertIn(
+            ["-A", IPTABLES_MANGLE_FORWARD_CHAIN, "-i", "awg1", "-j", IPTABLES_SNI_CHAIN],
+            custom_plan.iptables_mangle,
+        )
+        custom_sni = [r for r in custom_plan.iptables_mangle if r[:2] == ["-A", IPTABLES_SNI_CHAIN]]
+        self.assertEqual(len(custom_sni), 2)
+        self.assertTrue(all(r[2:4] == ["-i", "awg1"] for r in custom_sni))
+
     def test_two_level_stats_tree_structure_route_scoping_and_stable_indices(self) -> None:
         settings = _sample_settings(
             routes=[
@@ -1664,6 +1801,45 @@ class ParseMynetStatsTests(unittest.TestCase):
             },
         )
 
+    def test_parse_mynet_mangle_stats_output_ignores_mynet_sni_chain(self) -> None:
+        raw = "\n".join(
+            [
+                "Chain MYNET_MANGLE_FORWARD (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "     100     100000 MYNET_STATS  all  --  *      *       0.0.0.0/0            0.0.0.0/0",
+                "      12       9600 MYNET_SNI    all  --  awg0   *       0.0.0.0/0            0.0.0.0/0",
+                "",
+                "Chain MYNET_SNI (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      10       8000 NFLOG      tcp  --  awg0   *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 connbytes 1:6 connbytes mode packets connbytes direction original nflog-range 1600 nflog-group 42",
+                "       2       1600 NFLOG      tcp  --  awg0   *       0.0.0.0/0            0.0.0.0/0            tcp dpt:80 connbytes 1:4 connbytes mode packets connbytes direction original nflog-range 1024 nflog-group 42",
+                "",
+                "Chain MYNET_STATS (3 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      20      10000 MYNET_SC_OUT  all  --  awg0   *       0.0.0.0/0            0.0.0.0/0",
+                "      80      90000 MYNET_SC_IN   all  --  *      awg0    0.0.0.0/0            0.0.0.0/0",
+                "",
+                "Chain MYNET_SCI_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      80      90000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "",
+                "Chain MYNET_SCO_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      20      10000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+            ]
+        )
+        snapshot = parse_mynet_mangle_stats_output(
+            raw,
+            {"local": DIR_LOCAL_MARK, "direct": DIR_DIRECT_MARK},
+            client_stats_map={"0": "cli_1"},
+        )
+        self.assertEqual(
+            snapshot.client_routes[("cli_1", "direct")],
+            ClientRouteCounter(rx_packets=80, rx_bytes=90000, tx_packets=20, tx_bytes=10000),
+        )
+        self.assertEqual(snapshot["direct"], TrafficCounter(packets=100, bytes=100000))
+        self.assertEqual(set(snapshot.keys()), {"direct"})
+
 
 class NetRulesExecutorTests(unittest.TestCase):
     def _make_fake_runner(
@@ -1728,9 +1904,11 @@ class NetRulesExecutorTests(unittest.TestCase):
                         "-P FORWARD ACCEPT",
                         "-N MYNET_PREROUTING",
                         "-N MYNET_STATS",
+                        "-N MYNET_SNI",
                         "-A PREROUTING -j MYNET_PREROUTING",
                         "-A FORWARD -j MYNET_MANGLE_FORWARD",
                         "-A MYNET_PREROUTING -i awg0 -j MYNET_STATS",
+                        "-A MYNET_SNI -i awg0 -p tcp --dport 443 -j NFLOG --nflog-group 42 --nflog-range 1600",
                     ]
                 ),
                 "",
@@ -1790,10 +1968,16 @@ class NetRulesExecutorTests(unittest.TestCase):
             ["iptables", "-w", "5", "-t", "filter", "-X", "MYNET_FILTER_FORWARD"],
             inner_cmds,
         )
-        # Flush precedes delete for mangle chains
+        # Flush precedes delete for mangle chains (including MYNET_SNI)
         flush_idx = inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-F", "MYNET_STATS"])
         delete_idx = inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-X", "MYNET_PREROUTING"])
         self.assertLess(flush_idx, delete_idx)
+        self.assertIn(["iptables", "-w", "5", "-t", "mangle", "-F", IPTABLES_SNI_CHAIN], inner_cmds)
+        self.assertIn(["iptables", "-w", "5", "-t", "mangle", "-X", IPTABLES_SNI_CHAIN], inner_cmds)
+        self.assertLess(
+            inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-F", IPTABLES_SNI_CHAIN]),
+            inner_cmds.index(["iptables", "-w", "5", "-t", "mangle", "-X", IPTABLES_SNI_CHAIN]),
+        )
 
     def test_cleanup_ip_rules_and_routes_preserves_system_and_foreign(self) -> None:
         recorded: list[list[str]] = []

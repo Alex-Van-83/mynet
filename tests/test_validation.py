@@ -34,6 +34,7 @@ from mynet.validation import (
     validate_ipset_payload,
     validate_route_payload,
     validate_table_payload,
+    validate_traffic_log_payload,
 )
 
 KEY_A: str = base64.b64encode(b"\x11" * 32).decode("ascii")
@@ -1225,6 +1226,73 @@ class DomainGroupAndDnsValidationTests(unittest.TestCase):
             with self.subTest(payload=bad):
                 with self.assertRaises(BadRequestError):
                     validate_dns_payload(bad)
+
+    def test_validate_traffic_log_payload(self) -> None:
+        # Empty payload -> defaults
+        self.assertEqual(
+            validate_traffic_log_payload({}),
+            {"enabled": False, "sni_enabled": True},
+        )
+
+        # Full explicit payload + extra fields stripped
+        self.assertEqual(
+            validate_traffic_log_payload(
+                {"enabled": True, "sni_enabled": False, "extra_key": "ignored"}
+            ),
+            {"enabled": True, "sni_enabled": False},
+        )
+
+        # Partial update preserving existing values
+        existing = {"enabled": True, "sni_enabled": False}
+        self.assertEqual(
+            validate_traffic_log_payload({}, existing=existing),
+            {"enabled": True, "sni_enabled": False},
+        )
+        self.assertEqual(
+            validate_traffic_log_payload({"enabled": False}, existing=existing),
+            {"enabled": False, "sni_enabled": False},
+        )
+        self.assertEqual(
+            validate_traffic_log_payload({"sni_enabled": True}, existing=existing),
+            {"enabled": True, "sni_enabled": True},
+        )
+        # Partial existing falls back to defaults for missing keys
+        self.assertEqual(
+            validate_traffic_log_payload({}, existing={"enabled": True}),
+            {"enabled": True, "sni_enabled": True},
+        )
+        self.assertEqual(
+            validate_traffic_log_payload({}, existing={"sni_enabled": False}),
+            {"enabled": False, "sni_enabled": False},
+        )
+
+        # Non-mapping payload rejected
+        for bad_payload in (None, [], "true", 123, True):
+            with self.subTest(bad_payload=bad_payload):
+                with self.assertRaises(BadRequestError) as ctx:
+                    validate_traffic_log_payload(bad_payload)  # type: ignore[arg-type]
+                self.assertEqual(ctx.exception.http_status, 400)
+
+        # Invalid types for enabled / sni_enabled rejected (including int, str, None)
+        invalid_field_payloads: list[dict[str, Any]] = [
+            {"enabled": "true"},
+            {"enabled": "false"},
+            {"enabled": 1},
+            {"enabled": 0},
+            {"enabled": None},
+            {"enabled": []},
+            {"sni_enabled": "true"},
+            {"sni_enabled": 1},
+            {"sni_enabled": 0},
+            {"sni_enabled": None},
+            {"sni_enabled": {}},
+        ]
+        for bad in invalid_field_payloads:
+            with self.subTest(payload=bad):
+                with self.assertRaises(BadRequestError) as ctx:
+                    validate_traffic_log_payload(bad, existing=existing)
+                self.assertEqual(ctx.exception.http_status, 400)
+                self.assertTrue(ctx.exception.message)
 
 
 if __name__ == "__main__":

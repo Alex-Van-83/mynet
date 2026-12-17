@@ -275,6 +275,16 @@ export const api = {
   updateDnsSettings: (payload) =>
     apiRequest('PUT', '/api/dns', { body: payload }),
 
+  // Журнал трафика (посещение сайтов)
+  getTrafficLogSettings: () => apiRequest('GET', '/api/traffic-log/settings'),
+  updateTrafficLogSettings: (payload) =>
+    apiRequest('PUT', '/api/traffic-log/settings', { body: payload }),
+  getTrafficLog: (params) =>
+    apiRequest('GET', '/api/traffic-log', { query: params }),
+  getTrafficLogExportUrl: (params) =>
+    `/api/traffic-log/export.csv${buildQueryString(params)}`,
+  clearTrafficLog: () => apiRequest('POST', '/api/traffic-log/clear'),
+
   // Статус, применение и диагностика
   getStatus: () => apiRequest('GET', '/api/status'),
   apply: () => apiRequest('POST', '/api/apply'),

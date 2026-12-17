@@ -61,6 +61,7 @@ __all__ = [
     "validate_ipset_payload",
     "validate_route_payload",
     "validate_table_payload",
+    "validate_traffic_log_payload",
 ]
 
 _IPSET_ID_PATTERN: re.Pattern[str] = re.compile(IPSET_ID_REGEX, re.ASCII)
@@ -1078,6 +1079,46 @@ def validate_dns_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         "upstream_servers": upstream_servers,
         "listen_port": listen_port,
         "block_doh_canaries": block_doh_canaries,
+    }
+
+
+def validate_traffic_log_payload(
+    payload: Mapping[str, Any],
+    *,
+    existing: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize traffic log settings (``traffic_log``)."""
+    if not isinstance(payload, Mapping):
+        raise BadRequestError(
+            "Настройки журнала трафика должны быть JSON-объектом",
+            details={"field": "traffic_log"},
+        )
+
+    if existing is not None and not isinstance(existing, Mapping):
+        raise BadRequestError(
+            "Текущие настройки журнала трафика должны быть JSON-объектом",
+            details={"field": "traffic_log"},
+        )
+
+    if "enabled" in payload:
+        raw_enabled = payload["enabled"]
+    elif existing is not None and "enabled" in existing:
+        raw_enabled = existing["enabled"]
+    else:
+        raw_enabled = False
+    enabled = _require_bool(raw_enabled, "enabled")
+
+    if "sni_enabled" in payload:
+        raw_sni_enabled = payload["sni_enabled"]
+    elif existing is not None and "sni_enabled" in existing:
+        raw_sni_enabled = existing["sni_enabled"]
+    else:
+        raw_sni_enabled = True
+    sni_enabled = _require_bool(raw_sni_enabled, "sni_enabled")
+
+    return {
+        "enabled": enabled,
+        "sni_enabled": sni_enabled,
     }
 
 

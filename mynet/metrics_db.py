@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
@@ -18,10 +18,23 @@ INCIDENT_RETENTION_DAYS: int = 90
 CLIENT_ROUTE_DETAIL_RETENTION_HOURS: int = 48
 CLIENT_ROUTE_HOURLY_RETENTION_DAYS: int = 90
 CLIENT_ROUTE_DAILY_RETENTION_DAYS: int = 90
+SITE_USAGE_HOURLY_RETENTION_HOURS: int = 48
+SITE_USAGE_DAILY_RETENTION_DAYS: int = 90
 VALID_ENTITY_TYPES: tuple[str, ...] = ("tunnel", "client", "route")
 VALID_INCIDENT_REASONS: tuple[str, ...] = ("handshake_timeout", "ping_loss")
 VALID_CLIENT_ROUTE_GRANULARITIES: tuple[str, ...] = ("auto", "raw", "hourly", "daily")
 VALID_CLIENT_ROUTE_GROUP_BY: tuple[str, ...] = ("route", "client", "interface")
+VALID_SITE_USAGE_GRANULARITIES: tuple[str, ...] = ("auto", "hourly", "daily")
+VALID_SITE_USAGE_SORT_BY: tuple[str, ...] = (
+    "date",
+    "client",
+    "site",
+    "hits",
+    "bytes",
+    "route",
+    "table",
+    "tunnel",
+)
 
 __all__ = [
     "DETAIL_RETENTION_HOURS",
@@ -30,10 +43,14 @@ __all__ = [
     "CLIENT_ROUTE_DETAIL_RETENTION_HOURS",
     "CLIENT_ROUTE_HOURLY_RETENTION_DAYS",
     "CLIENT_ROUTE_DAILY_RETENTION_DAYS",
+    "SITE_USAGE_HOURLY_RETENTION_HOURS",
+    "SITE_USAGE_DAILY_RETENTION_DAYS",
     "VALID_ENTITY_TYPES",
     "VALID_INCIDENT_REASONS",
     "VALID_CLIENT_ROUTE_GRANULARITIES",
     "VALID_CLIENT_ROUTE_GROUP_BY",
+    "VALID_SITE_USAGE_GRANULARITIES",
+    "VALID_SITE_USAGE_SORT_BY",
     "MetricsDB",
     "compute_counter_delta",
     "bytes_delta_to_mbps",
@@ -303,6 +320,50 @@ class MetricsDB:
                     ON client_route_daily (client_id, day);
                 CREATE INDEX IF NOT EXISTS idx_cr_daily_day
                     ON client_route_daily (day);
+
+                CREATE TABLE IF NOT EXISTS site_usage_hourly (
+                    hour_ts INTEGER NOT NULL,
+                    client_id TEXT NOT NULL,
+                    site TEXT NOT NULL,
+                    is_ip INTEGER NOT NULL DEFAULT 0,
+                    direction_id TEXT NOT NULL,
+                    table_id TEXT NOT NULL DEFAULT '',
+                    interface_id TEXT NOT NULL DEFAULT '',
+                    hits INTEGER NOT NULL DEFAULT 0,
+                    rx_bytes INTEGER NOT NULL DEFAULT 0,
+                    tx_bytes INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0,
+                    last_seen_ts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (hour_ts, client_id, site, direction_id, table_id, interface_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_usage_hourly_hour
+                    ON site_usage_hourly (hour_ts);
+                CREATE INDEX IF NOT EXISTS idx_site_usage_hourly_client_hour
+                    ON site_usage_hourly (client_id, hour_ts);
+                CREATE INDEX IF NOT EXISTS idx_site_usage_hourly_site_hour
+                    ON site_usage_hourly (site, hour_ts);
+
+                CREATE TABLE IF NOT EXISTS site_usage_daily (
+                    day TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    site TEXT NOT NULL,
+                    is_ip INTEGER NOT NULL DEFAULT 0,
+                    direction_id TEXT NOT NULL,
+                    table_id TEXT NOT NULL DEFAULT '',
+                    interface_id TEXT NOT NULL DEFAULT '',
+                    hits INTEGER NOT NULL DEFAULT 0,
+                    rx_bytes INTEGER NOT NULL DEFAULT 0,
+                    tx_bytes INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0,
+                    last_seen_ts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, client_id, site, direction_id, table_id, interface_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_usage_daily_day
+                    ON site_usage_daily (day);
+                CREATE INDEX IF NOT EXISTS idx_site_usage_daily_client_day
+                    ON site_usage_daily (client_id, day);
+                CREATE INDEX IF NOT EXISTS idx_site_usage_daily_site_day
+                    ON site_usage_daily (site, day);
                 """
             )
             self._migrate_client_route_tables_to_3d()
@@ -996,6 +1057,8 @@ class MetricsDB:
         cr_detail_cutoff = now - CLIENT_ROUTE_DETAIL_RETENTION_HOURS * 3600
         cr_hourly_cutoff = now - CLIENT_ROUTE_HOURLY_RETENTION_DAYS * 86400
         cr_daily_cutoff_day = utc_day_from_ts(now - CLIENT_ROUTE_DAILY_RETENTION_DAYS * 86400)
+        site_hourly_cutoff = now - SITE_USAGE_HOURLY_RETENTION_HOURS * 3600
+        site_daily_cutoff_day = utc_day_from_ts(now - SITE_USAGE_DAILY_RETENTION_DAYS * 86400)
 
         with self._lock, self._conn:
             deleted_tunnel = self._conn.execute(
@@ -1037,6 +1100,14 @@ class MetricsDB:
                 "DELETE FROM client_route_daily WHERE day < ?",
                 (cr_daily_cutoff_day,),
             ).rowcount
+            deleted_site_hourly = self._conn.execute(
+                "DELETE FROM site_usage_hourly WHERE hour_ts < ?",
+                (site_hourly_cutoff,),
+            ).rowcount
+            deleted_site_daily = self._conn.execute(
+                "DELETE FROM site_usage_daily WHERE day < ?",
+                (site_daily_cutoff_day,),
+            ).rowcount
 
         return {
             "tunnel_points": max(0, int(deleted_tunnel)),
@@ -1048,6 +1119,8 @@ class MetricsDB:
             "client_route_points": max(0, int(deleted_cr_points)),
             "client_route_hourly": max(0, int(deleted_cr_hourly)),
             "client_route_daily": max(0, int(deleted_cr_daily)),
+            "site_usage_hourly": max(0, int(deleted_site_hourly)),
+            "site_usage_daily": max(0, int(deleted_site_daily)),
         }
 
     def get_tunnel_outage_counts_24h(
@@ -2056,3 +2129,408 @@ class MetricsDB:
                 )
 
         return effective, items
+
+    def record_site_usage_batch(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Record a batch of site usage events into hourly and daily tables in one transaction."""
+        hourly_rows: list[tuple[Any, ...]] = []
+        daily_rows: list[tuple[Any, ...]] = []
+
+        for entry in entries:
+            raw_client = entry.get("client_id")
+            client_id = (
+                raw_client.strip()
+                if isinstance(raw_client, str)
+                else (str(raw_client).strip() if raw_client is not None else "")
+            )
+            raw_site = entry.get("site")
+            site = (
+                raw_site.strip().lower()
+                if isinstance(raw_site, str)
+                else (str(raw_site).strip().lower() if raw_site is not None else "")
+            )
+            if not client_id or not site:
+                continue
+
+            hits = max(0, int(entry.get("hits", 0) or 0))
+            rx_bytes = max(0, int(entry.get("rx_bytes", 0) or 0))
+            tx_bytes = max(0, int(entry.get("tx_bytes", 0) or 0))
+            if hits == 0 and rx_bytes == 0 and tx_bytes == 0:
+                continue
+
+            raw_total = entry.get("total_bytes")
+            total_bytes = (
+                max(0, int(raw_total))
+                if raw_total is not None
+                else (rx_bytes + tx_bytes)
+            )
+
+            raw_ts = entry.get("ts")
+            raw_hour_ts = entry.get("hour_ts")
+            raw_day = entry.get("day")
+
+            ts_int: int | None = None if raw_ts is None else int(raw_ts)
+
+            if raw_hour_ts is not None:
+                hour_ts = int(raw_hour_ts)
+            elif ts_int is not None:
+                hour_ts = utc_hour_ts(ts_int)
+            elif raw_day is not None and str(raw_day).strip():
+                hour_ts = _utc_day_to_ts(str(raw_day).strip())
+            else:
+                ts_int = int(time.time())
+                hour_ts = utc_hour_ts(ts_int)
+
+            if raw_day is not None and str(raw_day).strip():
+                day = str(raw_day).strip()
+            elif ts_int is not None:
+                day = utc_day_from_ts(ts_int)
+            else:
+                day = utc_day_from_ts(hour_ts)
+
+            raw_last_seen = entry.get("last_seen_ts")
+            if raw_last_seen is not None:
+                last_seen_ts = max(0, int(raw_last_seen))
+            elif ts_int is not None:
+                last_seen_ts = max(0, ts_int)
+            else:
+                last_seen_ts = max(0, hour_ts)
+
+            raw_is_ip = entry.get("is_ip", 0)
+            if isinstance(raw_is_ip, bool):
+                is_ip = 1 if raw_is_ip else 0
+            else:
+                is_ip = 1 if int(raw_is_ip or 0) else 0
+
+            raw_dir = entry.get("direction_id")
+            direction_id = str(raw_dir).strip() if raw_dir is not None else ""
+            if not direction_id:
+                direction_id = "direct"
+
+            raw_table = entry.get("table_id")
+            table_id = str(raw_table).strip() if raw_table is not None else ""
+
+            raw_iface = entry.get("interface_id")
+            interface_id = str(raw_iface).strip() if raw_iface is not None else ""
+
+            hourly_rows.append(
+                (
+                    hour_ts,
+                    client_id,
+                    site,
+                    is_ip,
+                    direction_id,
+                    table_id,
+                    interface_id,
+                    hits,
+                    rx_bytes,
+                    tx_bytes,
+                    total_bytes,
+                    last_seen_ts,
+                )
+            )
+            daily_rows.append(
+                (
+                    day,
+                    client_id,
+                    site,
+                    is_ip,
+                    direction_id,
+                    table_id,
+                    interface_id,
+                    hits,
+                    rx_bytes,
+                    tx_bytes,
+                    total_bytes,
+                    last_seen_ts,
+                )
+            )
+
+        if not hourly_rows:
+            return 0
+
+        with self._lock, self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO site_usage_hourly (
+                    hour_ts, client_id, site, is_ip, direction_id, table_id, interface_id,
+                    hits, rx_bytes, tx_bytes, total_bytes, last_seen_ts
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(hour_ts, client_id, site, direction_id, table_id, interface_id) DO UPDATE SET
+                    hits = hits + excluded.hits,
+                    rx_bytes = rx_bytes + excluded.rx_bytes,
+                    tx_bytes = tx_bytes + excluded.tx_bytes,
+                    total_bytes = total_bytes + excluded.total_bytes,
+                    last_seen_ts = MAX(last_seen_ts, excluded.last_seen_ts),
+                    is_ip = MIN(is_ip, excluded.is_ip)
+                """,
+                hourly_rows,
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO site_usage_daily (
+                    day, client_id, site, is_ip, direction_id, table_id, interface_id,
+                    hits, rx_bytes, tx_bytes, total_bytes, last_seen_ts
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, client_id, site, direction_id, table_id, interface_id) DO UPDATE SET
+                    hits = hits + excluded.hits,
+                    rx_bytes = rx_bytes + excluded.rx_bytes,
+                    tx_bytes = tx_bytes + excluded.tx_bytes,
+                    total_bytes = total_bytes + excluded.total_bytes,
+                    last_seen_ts = MAX(last_seen_ts, excluded.last_seen_ts),
+                    is_ip = MIN(is_ip, excluded.is_ip)
+                """,
+                daily_rows,
+            )
+
+        return len(hourly_rows)
+
+    def query_site_usage(
+        self,
+        *,
+        hours: int | None = None,
+        days: int | None = None,
+        granularity: str = "auto",
+        client_ids: Sequence[str] | None = None,
+        site_query: str | None = None,
+        direction_ids: Sequence[str] | None = None,
+        table_id: str | None = None,
+        interface_id: str | None = None,
+        hide_ip_only: bool = False,
+        sort_by: str = "date",
+        sort_dir: str = "desc",
+        limit: int = 100,
+        offset: int = 0,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Query aggregated site usage with filtering, sorting, pagination, and summary."""
+        if granularity not in VALID_SITE_USAGE_GRANULARITIES:
+            raise ValueError(
+                f"Invalid granularity {granularity!r}; "
+                f"expected one of {VALID_SITE_USAGE_GRANULARITIES}"
+            )
+
+        if granularity == "hourly":
+            effective = "hourly"
+        elif granularity == "daily":
+            effective = "daily"
+        else:
+            effective = "hourly" if hours is not None else "daily"
+
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if effective == "hourly":
+            if hours is not None:
+                clamped_hours = max(1, min(SITE_USAGE_HOURLY_RETENTION_HOURS, int(hours)))
+            elif days is not None:
+                clamped_hours = max(1, min(SITE_USAGE_HOURLY_RETENTION_HOURS, int(days) * 24))
+            else:
+                clamped_hours = 24
+            since_hour = utc_hour_ts(now - clamped_hours * 3600)
+            table_name = "site_usage_hourly"
+            time_col = "hour_ts"
+            clauses.append("hour_ts >= ?")
+            params.append(since_hour)
+        else:
+            if days is not None:
+                clamped_days = max(1, min(SITE_USAGE_DAILY_RETENTION_DAYS, int(days)))
+            elif hours is not None:
+                clamped_days = max(
+                    1,
+                    min(SITE_USAGE_DAILY_RETENTION_DAYS, (max(1, int(hours)) + 23) // 24),
+                )
+            else:
+                clamped_days = 7
+            since_day = utc_day_from_ts(now - (clamped_days - 1) * 86400)
+            table_name = "site_usage_daily"
+            time_col = "day"
+            clauses.append("day >= ?")
+            params.append(since_day)
+
+        filter_clients = _normalize_id_filter(None, client_ids)
+        filter_dirs = _normalize_id_filter(None, direction_ids)
+        _append_id_filter_clause(clauses, params, "client_id", filter_clients)
+        _append_id_filter_clause(clauses, params, "direction_id", filter_dirs)
+
+        if isinstance(site_query, str):
+            cleaned_site = site_query.strip().lower()
+            if cleaned_site:
+                escaped_site = (
+                    cleaned_site.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                clauses.append("site LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped_site}%")
+
+        if isinstance(table_id, str):
+            cleaned_table = table_id.strip()
+            if cleaned_table == "__none__":
+                clauses.append("table_id = ''")
+            elif cleaned_table:
+                clauses.append("table_id = ?")
+                params.append(cleaned_table)
+
+        if isinstance(interface_id, str):
+            cleaned_iface = interface_id.strip()
+            if cleaned_iface == "__direct__":
+                clauses.append("interface_id = ''")
+            elif cleaned_iface:
+                clauses.append("interface_id = ?")
+                params.append(cleaned_iface)
+
+        if hide_ip_only:
+            clauses.append("is_ip = 0")
+
+        where_sql = " AND ".join(clauses)
+
+        sort_key = sort_by.strip().lower() if isinstance(sort_by, str) else "date"
+        if sort_key not in VALID_SITE_USAGE_SORT_BY:
+            sort_key = "date"
+        dir_key = sort_dir.strip().lower() if isinstance(sort_dir, str) else "desc"
+        sql_dir = "ASC" if dir_key == "asc" else "DESC"
+
+        sort_column_map = {
+            "date": time_col,
+            "client": "client_id",
+            "site": "site",
+            "hits": "hits",
+            "bytes": "total_bytes",
+            "route": "direction_id",
+            "table": "table_id",
+            "tunnel": "interface_id",
+        }
+        primary_col = sort_column_map[sort_key]
+        if sort_key == "date":
+            order_sql = (
+                f"{primary_col} {sql_dir}, total_bytes DESC, "
+                "client_id ASC, site ASC, direction_id ASC, table_id ASC, interface_id ASC"
+            )
+        elif sort_key == "bytes":
+            order_sql = (
+                f"total_bytes {sql_dir}, {time_col} DESC, "
+                "client_id ASC, site ASC, direction_id ASC, table_id ASC, interface_id ASC"
+            )
+        else:
+            order_sql = (
+                f"{primary_col} {sql_dir}, {time_col} DESC, total_bytes DESC, "
+                "client_id ASC, site ASC, direction_id ASC, table_id ASC, interface_id ASC"
+            )
+
+        safe_limit = max(1, min(10000, int(limit)))
+        safe_offset = max(0, int(offset))
+
+        with self._lock:
+            agg = self._conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_count,
+                    COALESCE(SUM(hits), 0) AS total_hits,
+                    COALESCE(SUM(rx_bytes), 0) AS rx_bytes,
+                    COALESCE(SUM(tx_bytes), 0) AS tx_bytes,
+                    COALESCE(SUM(total_bytes), 0) AS total_bytes,
+                    COUNT(DISTINCT site) AS unique_sites
+                FROM {table_name}
+                WHERE {where_sql}
+                """,
+                params,
+            ).fetchone()
+
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    {time_col},
+                    last_seen_ts,
+                    client_id,
+                    site,
+                    is_ip,
+                    hits,
+                    rx_bytes,
+                    tx_bytes,
+                    total_bytes,
+                    direction_id,
+                    table_id,
+                    interface_id
+                FROM {table_name}
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                [*params, safe_limit, safe_offset],
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            if effective == "hourly":
+                hour_val = int(row["hour_ts"])
+                date_str = utc_day_from_ts(hour_val)
+                hour_ts_out: int | None = hour_val
+            else:
+                date_str = str(row["day"])
+                hour_ts_out = None
+            items.append(
+                {
+                    "date": date_str,
+                    "hour_ts": hour_ts_out,
+                    "last_seen_ts": int(row["last_seen_ts"]),
+                    "client_id": str(row["client_id"]),
+                    "site": str(row["site"]),
+                    "is_ip": bool(row["is_ip"]),
+                    "hits": int(row["hits"]),
+                    "rx_bytes": int(row["rx_bytes"]),
+                    "tx_bytes": int(row["tx_bytes"]),
+                    "total_bytes": int(row["total_bytes"]),
+                    "direction_id": str(row["direction_id"]),
+                    "table_id": str(row["table_id"]),
+                    "interface_id": str(row["interface_id"]),
+                }
+            )
+
+        return {
+            "granularity": effective,
+            "total_count": int(agg["total_count"]) if agg is not None else 0,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "summary": {
+                "total_hits": int(agg["total_hits"]) if agg is not None else 0,
+                "rx_bytes": int(agg["rx_bytes"]) if agg is not None else 0,
+                "tx_bytes": int(agg["tx_bytes"]) if agg is not None else 0,
+                "total_bytes": int(agg["total_bytes"]) if agg is not None else 0,
+                "unique_sites": int(agg["unique_sites"]) if agg is not None else 0,
+            },
+            "items": items,
+        }
+
+    def get_site_usage_counts(self) -> dict[str, int]:
+        """Return row counts for site_usage_hourly and site_usage_daily."""
+        with self._lock:
+            hourly_cnt = self._conn.execute(
+                "SELECT COUNT(*) FROM site_usage_hourly"
+            ).fetchone()[0]
+            daily_cnt = self._conn.execute(
+                "SELECT COUNT(*) FROM site_usage_daily"
+            ).fetchone()[0]
+        return {
+            "hourly_rows": int(hourly_cnt),
+            "daily_rows": int(daily_cnt),
+        }
+
+    def clear_site_usage(self) -> dict[str, int]:
+        """Delete all rows from site_usage_hourly and site_usage_daily without touching other tables."""
+        with self._lock, self._conn:
+            deleted_hourly = self._conn.execute(
+                "DELETE FROM site_usage_hourly"
+            ).rowcount
+            deleted_daily = self._conn.execute(
+                "DELETE FROM site_usage_daily"
+            ).rowcount
+        return {
+            "deleted_hourly": max(0, int(deleted_hourly)),
+            "deleted_daily": max(0, int(deleted_daily)),
+        }
