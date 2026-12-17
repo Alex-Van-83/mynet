@@ -332,7 +332,7 @@ function renderStatusCell(item, dnsEnabled) {
   return `
     <div>
       <span class="badge badge-online" title="Список успешно загружен в ipset">
-        <span class="status-dot"></span>OK
+        <span class="status-dot"></span>Активен
       </span>
       <div class="cell-sub">Загружен</div>
     </div>

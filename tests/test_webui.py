@@ -2310,6 +2310,7 @@ loadHandle.destroy();
                     "'disabled'",
                     "row-disabled",
                     "Отключена",
+                    "Активен",
                     "flushed_ipset_ids",
                 ),
             ),
@@ -2322,6 +2323,7 @@ loadHandle.destroy();
                     "row-paused",
                     "row-disabled",
                     "Отключён",
+                    "Активен",
                 ),
             ),
             (
@@ -2380,6 +2382,35 @@ loadHandle.destroy();
             r"""case\s+['"]disabled['"]\s*:""",
             "В webui/js/views/domain_groups.js должна обрабатываться ветка фильтра case 'disabled':",
         )
+
+        ipsets_clean = _strip_js_comments(
+            (WEBUI_DIR / "js" / "views" / "ipsets.js").read_text(encoding="utf-8")
+        )
+        badge_online_re = re.compile(
+            r'<span\s+class="badge badge-online"[^>]*>\s*'
+            r'<span\s+class="status-dot"></span>\s*([^<\s][^<]*?)\s*</span>'
+        )
+        for view_file, clean_content, expected_count in (
+            ("domain_groups.js", domain_groups_clean, 1),
+            ("ipsets.js", ipsets_clean, 2),
+        ):
+            with self.subTest(active_badge=view_file):
+                self.assertNotIn(
+                    '<span class="status-dot"></span>OK',
+                    clean_content,
+                    f"В webui/js/views/{view_file} остался устаревший бейдж OK",
+                )
+                labels = badge_online_re.findall(clean_content)
+                self.assertEqual(
+                    clean_content.count("badge-online"),
+                    expected_count,
+                    f"В webui/js/views/{view_file} ожидалось {expected_count} вхождений badge-online",
+                )
+                self.assertEqual(
+                    labels,
+                    ["Активен"] * expected_count,
+                    f"В webui/js/views/{view_file} все бейджи badge-online должны содержать 'Активен', найдено: {labels}",
+                )
 
     def test_cascade_ui_helpers_with_node(self) -> None:
         node_bin = shutil.which("node")

@@ -263,7 +263,7 @@ function renderStatusCell(item) {
   return `
     <div>
       <span class="badge badge-online" title="Доменная группа успешно загружена">
-        <span class="status-dot"></span>OK
+        <span class="status-dot"></span>Активен
       </span>
       ${timeHtml}
     </div>
