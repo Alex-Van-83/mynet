@@ -88,7 +88,7 @@ _IP_RULE_FWMARK_RE: re.Pattern[str] = re.compile(
 )
 _STATS_COUNTERS_RE: re.Pattern[str] = re.compile(r"^\s*(\d+)\s+(\d+)\b")
 _STATS_CONNMARK_RE: re.Pattern[str] = re.compile(
-    r"\bconnmark\s+match\s+0x([0-9a-fA-F]+)/0x([0-9a-fA-F]+)\b"
+    r"\bconnmark\s+match\s+0x([0-9a-fA-F]+)(?:/0x([0-9a-fA-F]+))?\b"
 )
 _CHAIN_HEADER_RE: re.Pattern[str] = re.compile(r"^Chain\s+(\S+)\b")
 _ROUTE_TABLE_TOKEN_RE: re.Pattern[str] = re.compile(r"\btable\s+(\d+)\b")
@@ -485,7 +485,7 @@ def parse_mynet_stats_output(
             continue
 
         mark_val = int(cm_match.group(1), 16)
-        mask_val = int(cm_match.group(2), 16)
+        mask_val = CONNMARK_FULL_MASK if cm_match.group(2) is None else int(cm_match.group(2), 16)
         if mask_val != CONNMARK_HIGH_MASK:
             continue
 
@@ -601,7 +601,7 @@ def parse_mynet_mangle_stats_output(
             continue
 
         mark_val = int(cm_match.group(1), 16)
-        mask_val = int(cm_match.group(2), 16)
+        mask_val = CONNMARK_FULL_MASK if cm_match.group(2) is None else int(cm_match.group(2), 16)
         if mask_val == CONNMARK_FULL_MASK:
             high_mark = mark_val & CONNMARK_HIGH_MASK
             low_mark = mark_val & CONNMARK_LOW_MASK

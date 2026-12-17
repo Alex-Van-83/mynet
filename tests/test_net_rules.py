@@ -1565,6 +1565,105 @@ class ParseMynetStatsTests(unittest.TestCase):
             },
         )
 
+    def test_parse_mynet_mangle_stats_output_omitted_full_mask_real_iptables(self) -> None:
+        raw = "\n".join(
+            [
+                "Chain MYNET_STATS (3 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "      39       6687 MYNET_SC_OUT  all  --  awg0   *       0.0.0.0/0            0.0.0.0/0",
+                "      54      16500 MYNET_SC_IN   all  --  *      awg0    0.0.0.0/0            0.0.0.0/0",
+                "",
+                "Chain MYNET_SCO_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "   19     3767 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0100",
+                "   10     2000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0101",
+                "    2      120 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0200",
+                "    5      500 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0000/0xffff0000",
+                "    3      300 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+                "",
+                "Chain MYNET_SCI_0 (1 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "   40    12000 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0100",
+                "   14     4500 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0101/0xffffffff",
+            ]
+        )
+        direction_marks = {
+            "local": DIR_LOCAL_MARK,
+            "direct": DIR_DIRECT_MARK,
+            "route_vpn": 0x7A3E0000,
+        }
+        client_stats_map = {"0": "cli_1"}
+        interface_stats_map = {
+            "0x0100": "if_tun0",
+            "0x0101": "if_tun1",
+        }
+
+        snapshot = parse_mynet_mangle_stats_output(
+            raw,
+            direction_marks,
+            client_stats_map=client_stats_map,
+            interface_stats_map=interface_stats_map,
+        )
+
+        # 3D matrix entries: omitted /0xffffffff and explicit /0xffffffff both resolve to CONNMARK_FULL_MASK
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "route_vpn", "if_tun0")],
+            ClientRouteCounter(rx_packets=40, rx_bytes=12000, tx_packets=19, tx_bytes=3767),
+        )
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "route_vpn", "if_tun1")],
+            ClientRouteCounter(rx_packets=14, rx_bytes=4500, tx_packets=10, tx_bytes=2000),
+        )
+        # DROP_MARK (0x7a3e0200 without mask -> 2/120 TX) + fallback 0x7a3e0000/0xffff0000 (5/500 TX) -> interface_id == ""
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "route_vpn", "")],
+            ClientRouteCounter(rx_packets=0, rx_bytes=0, tx_packets=7, tx_bytes=620),
+        )
+        # Short hex 0x20000/0xffff0000 -> direct
+        self.assertEqual(
+            snapshot.client_route_interfaces[("cli_1", "direct", "")],
+            ClientRouteCounter(rx_packets=0, rx_bytes=0, tx_packets=3, tx_bytes=300),
+        )
+
+        # 2D client_routes aggregation
+        self.assertEqual(
+            snapshot.client_routes[("cli_1", "route_vpn")],
+            ClientRouteCounter(rx_packets=54, rx_bytes=16500, tx_packets=36, tx_bytes=6387),
+        )
+        self.assertEqual(
+            snapshot.client_routes[("cli_1", "direct")],
+            ClientRouteCounter(rx_packets=0, rx_bytes=0, tx_packets=3, tx_bytes=300),
+        )
+
+        # 1D direction totals
+        self.assertEqual(
+            snapshot["route_vpn"],
+            TrafficCounter(packets=54 + 36, bytes=16500 + 6387),
+        )
+        self.assertEqual(
+            snapshot["direct"],
+            TrafficCounter(packets=3, bytes=300),
+        )
+
+        # Legacy flat parser must not fail on omitted full-mask lines and must only count /0xffff0000
+        flat_raw = "\n".join(
+            [
+                "Chain MYNET_STATS (3 references)",
+                "    pkts      bytes target     prot opt in     out     source               destination",
+                "   19     3767 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0100",
+                "    5      500 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x7a3e0000/0xffff0000",
+                "    3      300 RETURN     all  --  *      *       0.0.0.0/0            0.0.0.0/0            connmark match  0x20000/0xffff0000",
+            ]
+        )
+        flat_counters = parse_mynet_stats_output(flat_raw, direction_marks)
+        self.assertEqual(
+            flat_counters,
+            {
+                "route_vpn": TrafficCounter(packets=5, bytes=500),
+                "direct": TrafficCounter(packets=3, bytes=300),
+            },
+        )
+
 
 class NetRulesExecutorTests(unittest.TestCase):
     def _make_fake_runner(
