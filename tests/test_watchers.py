@@ -26,6 +26,7 @@ from mynet.watchers import (
     DOCKER_EVENTS_COMMAND,
     DockerEventsWatcher,
     IPSetUpdater,
+    _default_process_factory,
     is_amnezia_start_event,
     parse_docker_event_line,
 )
@@ -580,6 +581,22 @@ class TestIPSetUpdater(unittest.TestCase):
 
 class TestDockerEventsWatcher(unittest.TestCase):
     """Tests for `DockerEventsWatcher`."""
+
+    def test_default_process_factory_redirects_stderr_to_devnull(self) -> None:
+        fake_proc = mock.MagicMock()
+        with mock.patch("mynet.watchers.subprocess.Popen", return_value=fake_proc) as popen_mock:
+            proc = _default_process_factory(["docker", "events"])
+
+        self.assertIs(proc, fake_proc)
+        popen_mock.assert_called_once_with(
+            ["docker", "events"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

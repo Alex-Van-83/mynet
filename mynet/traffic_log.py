@@ -1435,25 +1435,128 @@ def _wait_process(proc: Any, timeout: float) -> int | None:
         return None
 
 
-def _read_stderr_snippet(proc: Any) -> str:
-    stderr = getattr(proc, "stderr", None)
-    if stderr is None:
+_STDERR_DRAIN_CHUNK_SIZE: int = 4096
+
+
+def _normalize_stderr_snippet(text: str, max_len: int = 300) -> str:
+    limit = max(0, int(max_len))
+    if limit == 0 or not text:
         return ""
-    read_fn = getattr(stderr, "read", None)
-    if not callable(read_fn):
-        return ""
-    try:
-        raw = read_fn(4096)
-    except Exception:
-        return ""
-    if not raw:
-        return ""
-    if isinstance(raw, bytes):
-        text = raw.decode("utf-8", errors="replace")
-    else:
-        text = str(raw)
     cleaned = " ".join(text.strip().split())
-    return cleaned[:300]
+    if len(cleaned) > limit:
+        return cleaned[-limit:]
+    return cleaned
+
+
+class _StderrDrain:
+    """Continuously drains a subprocess stderr pipe into a bounded tail buffer."""
+
+    def __init__(
+        self,
+        stream: Any,
+        *,
+        worker_name: str,
+        max_buffer_bytes: int = 4096,
+        warn_interval_seconds: float = 60.0,
+    ) -> None:
+        self._stream: Any = stream
+        self._read_fn: Callable[[int], Any] | None = (
+            getattr(stream, "read", None) if stream is not None else None
+        )
+        if not callable(self._read_fn):
+            self._read_fn = None
+        self._worker_name: str = str(worker_name)
+        self._max_buffer_bytes: int = max(0, int(max_buffer_bytes))
+        self._warn_interval_seconds: float = max(0.0, float(warn_interval_seconds))
+        self._lock: threading.Lock = threading.Lock()
+        self._buffer: str = ""
+        self._last_warn_monotonic: float | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background daemon thread if the stream is readable."""
+        if self._read_fn is None:
+            return
+        with self._lock:
+            if self._thread is not None:
+                return
+            thread = threading.Thread(
+                target=self._drain_loop,
+                name=f"mynet-tlog-{self._worker_name}-stderr",
+                daemon=True,
+            )
+            self._thread = thread
+        thread.start()
+
+    def _drain_loop(self) -> None:
+        read_fn = self._read_fn
+        if read_fn is None:
+            return
+        while True:
+            try:
+                chunk = read_fn(_STDERR_DRAIN_CHUNK_SIZE)
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            if isinstance(chunk, (bytes, bytearray, memoryview)):
+                text_chunk = bytes(chunk).decode("utf-8", errors="replace")
+            else:
+                text_chunk = str(chunk)
+            if not text_chunk:
+                continue
+
+            should_warn = False
+            preview = _normalize_stderr_snippet(text_chunk, max_len=300)
+            now_mono = time.monotonic()
+            with self._lock:
+                limit = self._max_buffer_bytes
+                if limit > 0:
+                    if len(text_chunk) >= limit:
+                        self._buffer = text_chunk[-limit:]
+                    else:
+                        keep = limit - len(text_chunk)
+                        self._buffer = self._buffer[-keep:] + text_chunk
+                if preview and (
+                    self._last_warn_monotonic is None
+                    or (now_mono - self._last_warn_monotonic) >= self._warn_interval_seconds
+                ):
+                    self._last_warn_monotonic = now_mono
+                    should_warn = True
+
+            if should_warn:
+                logger.warning(
+                    "stderr воркера журнала трафика '%s': %s",
+                    self._worker_name,
+                    preview,
+                )
+
+    def join(self, timeout: float = 0.5) -> None:
+        """Wait for the drain thread to exit without joining the current thread."""
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def snippet(self, max_len: int = 300) -> str:
+        """Return a normalized tail snippet of collected stderr output."""
+        with self._lock:
+            text = self._buffer
+        return _normalize_stderr_snippet(text, max_len=max_len)
+
+
+def _worker_pkill_pattern(
+    worker_name: str,
+    amz_iface: str = DEFAULT_AMNEZIA_INTERFACE,
+) -> str | None:
+    """Return a BusyBox/Alpine-compatible anchored ERE pattern for ``pkill -f``."""
+    if worker_name == "conntrack":
+        return r"^conntrack -E"
+    if worker_name == "dns":
+        return rf"^tail -n 0 -F {re.escape(TRAFFIC_LOG_DNS_LOG_PATH)}"
+    if worker_name == "sni":
+        clean_iface = (amz_iface or DEFAULT_AMNEZIA_INTERFACE).strip() or DEFAULT_AMNEZIA_INTERFACE
+        return rf"^tcpdump -i (nflog:{int(TRAFFIC_LOG_NFLOG_GROUP)}|{re.escape(clean_iface)}) -U -s 1600 -w -"
+    return None
 
 
 def _terminate_process(proc: Any) -> None:
@@ -1507,10 +1610,19 @@ class _StreamWorker:
     lock: threading.Lock = field(default_factory=threading.Lock)
     thread: threading.Thread | None = None
     process: Any | None = None
+    container_name: str = ""
 
     def is_alive(self) -> bool:
         t = self.thread
         return t is not None and t.is_alive()
+
+    def set_container_name(self, container_name: str) -> None:
+        with self.lock:
+            self.container_name = container_name
+
+    def get_container_name(self) -> str:
+        with self.lock:
+            return self.container_name
 
     def set_process(self, proc: Any | None) -> bool:
         """Register active child process; returns False if stop was already requested."""
@@ -1536,6 +1648,34 @@ class _StreamWorker:
         t = self.thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout=timeout)
+
+
+def _worker_amz_iface(worker: _StreamWorker) -> str:
+    if worker.name == "sni" and len(worker.config_key) >= 2:
+        return str(worker.config_key[1] or DEFAULT_AMNEZIA_INTERFACE)
+    return DEFAULT_AMNEZIA_INTERFACE
+
+
+def _finalize_worker_process(
+    worker: _StreamWorker,
+    proc: Any,
+    stderr_drain: _StderrDrain,
+) -> tuple[int | None, str]:
+    """Wait/terminate subprocess and drain stderr without losing fast-exit messages."""
+    stderr_msg = ""
+    rc = _wait_process(proc, timeout=0.5)
+    if rc is not None and not worker.stop_event.is_set():
+        stderr_drain.join(timeout=0.5)
+        stderr_msg = stderr_drain.snippet(300)
+        worker.clear_process(proc)
+        _terminate_process(proc)
+    else:
+        worker.clear_process(proc)
+        _terminate_process(proc)
+        stderr_drain.join(timeout=0.5)
+        if not worker.stop_event.is_set():
+            stderr_msg = stderr_drain.snippet(300)
+    return rc, stderr_msg
 
 
 class TrafficLogCollector:
@@ -1687,6 +1827,61 @@ class TrafficLogCollector:
             return configured_container.strip()
         return self._docker.find_amnezia_container()
 
+    def _cleanup_container_worker_process(
+        self,
+        container_name: str,
+        worker_name: str,
+        *,
+        amz_iface: str = DEFAULT_AMNEZIA_INTERFACE,
+    ) -> None:
+        """Best-effort cleanup of orphaned streaming helper processes inside Amnezia container."""
+        clean_container = container_name.strip() if isinstance(container_name, str) else ""
+        if not clean_container:
+            return
+        pattern = _worker_pkill_pattern(worker_name, amz_iface=amz_iface)
+        if pattern is None:
+            return
+        q_pat = shlex.quote(pattern)
+        script = (
+            f"pkill -TERM -f {q_pat} 2>/dev/null || true; "
+            f"sleep 0.2; "
+            f"pkill -KILL -f {q_pat} 2>/dev/null || true"
+        )
+        try:
+            self._docker.exec_in_container(
+                clean_container,
+                ["sh", "-c", script],
+                check=False,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Не удалось очистить процесс воркера '%s' в контейнере '%s': %s",
+                worker_name,
+                clean_container,
+                exc,
+            )
+
+    def _should_cleanup_stopped_worker(self, worker: _StreamWorker, container_name: str) -> bool:
+        """Return False if an active replacement worker runs on the same container."""
+        with self._lifecycle_lock:
+            active = self._workers.get(worker.name)
+            if active is None or active is worker:
+                return True
+            active_container = active.get_container_name()
+            if not active_container and active.config_key:
+                active_container = str(active.config_key[0] or "").strip()
+            return bool(active_container) and active_container != container_name
+
+    def _cleanup_stopped_workers(self, workers: Sequence[_StreamWorker]) -> None:
+        for worker in workers:
+            container_name = worker.get_container_name()
+            if container_name and self._should_cleanup_stopped_worker(worker, container_name):
+                self._cleanup_container_worker_process(
+                    container_name,
+                    worker.name,
+                    amz_iface=_worker_amz_iface(worker),
+                )
+
     def _invalidate_context(self) -> None:
         with self._context_lock:
             self._context_generation += 1
@@ -1760,6 +1955,7 @@ class TrafficLogCollector:
         for worker in workers_to_stop:
             remaining = max(0.05, deadline - time.monotonic())
             worker.join(timeout=remaining)
+        self._cleanup_stopped_workers(workers_to_stop)
         if flush_thread is not None and flush_thread is not threading.current_thread():
             remaining = max(0.05, deadline - time.monotonic())
             flush_thread.join(timeout=remaining)
@@ -1902,6 +2098,7 @@ class TrafficLogCollector:
         for worker in workers:
             remaining = max(0.05, deadline - time.monotonic())
             worker.join(timeout=remaining)
+        self._cleanup_stopped_workers(workers)
         if flush_thread is not None and flush_thread is not threading.current_thread():
             remaining = max(0.05, deadline - time.monotonic())
             flush_thread.join(timeout=remaining)
@@ -2066,6 +2263,13 @@ class TrafficLogCollector:
                 backoff = min(backoff * 2.0, self._backoff_max)
                 continue
 
+            worker.set_container_name(container_name)
+            if worker.stop_event.is_set():
+                break
+            self._cleanup_container_worker_process(container_name, worker.name)
+            if worker.stop_event.is_set():
+                break
+
             cmd = [
                 "docker",
                 "exec",
@@ -2094,6 +2298,12 @@ class TrafficLogCollector:
                 _terminate_process(proc)
                 break
 
+            stderr_drain = _StderrDrain(
+                getattr(proc, "stderr", None),
+                worker_name=worker.name,
+            )
+            stderr_drain.start()
+
             with self._status_lock:
                 self._conntrack_ok = True
             self._set_worker_error("conntrack", None)
@@ -2120,12 +2330,7 @@ class TrafficLogCollector:
                         ctx = self._get_routing_context()
                         self._correlator.on_conntrack_event(event, context=ctx)
             finally:
-                stderr_msg = ""
-                rc = _wait_process(proc, timeout=0.5)
-                if not worker.stop_event.is_set():
-                    stderr_msg = _read_stderr_snippet(proc)
-                worker.clear_process(proc)
-                _terminate_process(proc)
+                rc, stderr_msg = _finalize_worker_process(worker, proc, stderr_drain)
 
             if worker.stop_event.is_set():
                 break
@@ -2161,6 +2366,13 @@ class TrafficLogCollector:
                 backoff = min(backoff * 2.0, self._backoff_max)
                 continue
 
+            worker.set_container_name(container_name)
+            if worker.stop_event.is_set():
+                break
+            self._cleanup_container_worker_process(container_name, worker.name)
+            if worker.stop_event.is_set():
+                break
+
             cmd = [
                 "docker",
                 "exec",
@@ -2188,6 +2400,12 @@ class TrafficLogCollector:
                 _terminate_process(proc)
                 break
 
+            stderr_drain = _StderrDrain(
+                getattr(proc, "stderr", None),
+                worker_name=worker.name,
+            )
+            stderr_drain.start()
+
             with self._status_lock:
                 self._dns_ok = True
             self._set_worker_error("dns", None)
@@ -2213,12 +2431,7 @@ class TrafficLogCollector:
                         backoff = self._backoff_base
                         self._correlator.on_dns_event(event)
             finally:
-                stderr_msg = ""
-                rc = _wait_process(proc, timeout=0.5)
-                if not worker.stop_event.is_set():
-                    stderr_msg = _read_stderr_snippet(proc)
-                worker.clear_process(proc)
-                _terminate_process(proc)
+                rc, stderr_msg = _finalize_worker_process(worker, proc, stderr_drain)
 
             if worker.stop_event.is_set():
                 break
@@ -2255,6 +2468,17 @@ class TrafficLogCollector:
                     break
                 backoff = min(backoff * 2.0, self._backoff_max)
                 continue
+
+            worker.set_container_name(container_name)
+            if worker.stop_event.is_set():
+                break
+            self._cleanup_container_worker_process(
+                container_name,
+                worker.name,
+                amz_iface=amz_iface,
+            )
+            if worker.stop_event.is_set():
+                break
 
             mode = "bpf" if use_bpf_fallback else "nflog"
             if use_bpf_fallback:
@@ -2315,6 +2539,12 @@ class TrafficLogCollector:
                 _terminate_process(proc)
                 break
 
+            stderr_drain = _StderrDrain(
+                getattr(proc, "stderr", None),
+                worker_name=worker.name,
+            )
+            stderr_drain.start()
+
             with self._status_lock:
                 self._sni_ok = True
                 self._sni_mode = mode
@@ -2331,12 +2561,7 @@ class TrafficLogCollector:
                         backoff = self._backoff_base
                         self._correlator.on_tcp_packet(pkt)
             finally:
-                stderr_msg = ""
-                rc = _wait_process(proc, timeout=0.5)
-                if not worker.stop_event.is_set():
-                    stderr_msg = _read_stderr_snippet(proc)
-                worker.clear_process(proc)
-                _terminate_process(proc)
+                rc, stderr_msg = _finalize_worker_process(worker, proc, stderr_drain)
 
             if worker.stop_event.is_set():
                 break

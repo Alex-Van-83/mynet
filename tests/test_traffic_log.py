@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 import io
 import ipaddress
+import os
 from pathlib import Path
 import queue
+import re
 import struct
 import tempfile
 import threading
@@ -37,6 +39,8 @@ from mynet.traffic_log import (
     TcpPacket,
     TrafficLogCollector,
     TrafficLogCorrelator,
+    _StderrDrain,
+    _worker_pkill_pattern,
     extract_root_domain,
     iter_pcap_ipv4_tcp_packets,
     parse_conntrack_event_line,
@@ -1181,8 +1185,15 @@ class TestTrafficLogCollector(unittest.TestCase):
             # 3. DNS log rotation check invokes docker exec with SIGUSR2
             rotated = collector._maybe_rotate_dns_log(force=True)
             self.assertTrue(rotated)
-            self.docker.exec_in_container.assert_called()
-            rot_args = self.docker.exec_in_container.call_args.args
+            rot_calls = [
+                call
+                for call in self.docker.exec_in_container.call_args_list
+                if len(call.args) >= 2
+                and len(call.args[1]) >= 3
+                and "kill -USR2" in call.args[1][2]
+            ]
+            self.assertTrue(rot_calls)
+            rot_args = rot_calls[-1].args
             self.assertEqual(rot_args[0], "amnezia-awg2")
             rot_script = rot_args[1][2]
             self.assertIn(TRAFFIC_LOG_DNS_LOG_PATH, rot_script)
@@ -1367,6 +1378,369 @@ class TestTrafficLogCollector(unittest.TestCase):
             self.assertIn("conntrack: not found", collector.get_runtime_status()["last_error"] or "")
         finally:
             collector.stop()
+
+    def test_conntrack_large_stderr_pipe_does_not_deadlock_stdout(self) -> None:
+        self.store.update_traffic_log({"enabled": True, "sni_enabled": False})
+        ct_stream = _BlockingTextStream()
+        r_fd, w_fd = os.pipe()
+        r_stream = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
+        w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
+
+        def factory(cmd: Sequence[str], *, binary: bool = False) -> _FakeStreamPopen:
+            if "conntrack" in cmd:
+                return _FakeStreamPopen(stdout=ct_stream, stderr=r_stream)
+            return _FakeStreamPopen(stdout=_BlockingTextStream())
+
+        collector = TrafficLogCollector(
+            self.store,
+            self.docker,
+            self.metrics_db,
+            flush_interval_seconds=0.1,
+            process_factory=factory,
+            reconnect_backoff_base=0.05,
+        )
+        written_event = threading.Event()
+        write_error: list[BaseException] = []
+
+        def writer() -> None:
+            try:
+                line = "conntrack: ENOBUFS no buffer space available\n"
+                for _ in range(3200):  # ~144 KB (> 128 KB)
+                    w_stream.write(line)
+                w_stream.flush()
+                written_event.set()
+            except BaseException as exc:  # pragma: no cover - diagnostic only
+                write_error.append(exc)
+
+        with mock.patch("mynet.traffic_log.logger.warning") as mock_warn:
+            collector.start()
+            try:
+                self.assertTrue(
+                    _wait_until(lambda: collector.get_runtime_status()["conntrack_ok"], timeout=3.0)
+                )
+                writer_thread = threading.Thread(target=writer, daemon=True)
+                writer_thread.start()
+                self.assertTrue(
+                    written_event.wait(timeout=5.0),
+                    msg=f"stderr pipe writer blocked (errors={write_error!r})",
+                )
+                writer_thread.join(timeout=2.0)
+                self.assertEqual(write_error, [])
+
+                ct_stream.push(
+                    "[DESTROY] ipv4 2 tcp 6 src=10.8.1.2 dst=93.184.216.34 sport=54321 dport=443 "
+                    "packets=4 bytes=1024 src=93.184.216.34 dst=10.8.1.2 sport=443 dport=54321 "
+                    f"packets=8 bytes=8192 [ASSURED] mark={DIR_DIRECT_MARK}\n"
+                )
+                self.assertTrue(
+                    _wait_until(
+                        lambda: self.metrics_db.get_site_usage_counts()["hourly_rows"] >= 1,
+                        timeout=3.0,
+                    )
+                )
+                self.assertEqual(mock_warn.call_count, 1)
+            finally:
+                try:
+                    w_stream.close()
+                except OSError:
+                    pass
+                collector.stop()
+                try:
+                    r_stream.close()
+                except OSError:
+                    pass
+
+    def test_cleanup_container_processes_on_start_stop_and_reconfigure_no_race(self) -> None:
+        self.store.update_dns({"enabled": False})
+        self.store.update_traffic_log({"enabled": True, "sni_enabled": True})
+
+        events: list[tuple[str, str, str]] = []
+        events_lock = threading.Lock()
+        conntrack_spawns: list[tuple[str, _FakeStreamPopen]] = []
+
+        def fake_exec(container: str, args: Sequence[str], *, check: bool = True, **kwargs: Any) -> CommandResult:
+            script = args[2] if len(args) >= 3 else ""
+            with events_lock:
+                events.append(("exec", container, script))
+            return CommandResult(0, "", "")
+
+        self.docker.exec_in_container.side_effect = fake_exec
+
+        def factory(cmd: Sequence[str], *, binary: bool = False) -> _FakeStreamPopen:
+            cmd_list = list(cmd)
+            container = cmd_list[2]
+            if "conntrack" in cmd_list:
+                proc = _FakeStreamPopen(stdout=_BlockingTextStream())
+                with events_lock:
+                    events.append(("spawn", container, "conntrack"))
+                    conntrack_spawns.append((container, proc))
+                return proc
+            if "tcpdump" in cmd_list:
+                with events_lock:
+                    events.append(("spawn", container, "sni"))
+                return _FakeStreamPopen(stdout=_BlockingBinaryStream())
+            return _FakeStreamPopen(stdout=_BlockingTextStream())
+
+        collector = TrafficLogCollector(
+            self.store,
+            self.docker,
+            self.metrics_db,
+            flush_interval_seconds=60.0,
+            dns_log_rotate_interval_seconds=3600.0,
+            process_factory=factory,
+            reconnect_backoff_base=0.05,
+        )
+        collector.start()
+        try:
+            self.assertTrue(
+                _wait_until(
+                    lambda: (
+                        collector.get_runtime_status()["conntrack_ok"]
+                        and collector.get_runtime_status()["sni_ok"]
+                    ),
+                    timeout=3.0,
+                )
+            )
+            with events_lock:
+                start_events = list(events)
+
+            ct_exec_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(start_events)
+                if kind == "exec"
+                and cid == "amnezia-awg2"
+                and "pkill -TERM -f" in payload
+                and "pkill -KILL -f" in payload
+                and "^conntrack -E" in payload
+            )
+            ct_spawn_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(start_events)
+                if kind == "spawn" and cid == "amnezia-awg2" and payload == "conntrack"
+            )
+            self.assertLess(ct_exec_idx, ct_spawn_idx)
+
+            sni_exec_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(start_events)
+                if kind == "exec" and cid == "amnezia-awg2" and "^tcpdump -i " in payload
+            )
+            sni_spawn_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(start_events)
+                if kind == "spawn" and cid == "amnezia-awg2" and payload == "sni"
+            )
+            self.assertLess(sni_exec_idx, sni_spawn_idx)
+
+            # 1. Disable SNI -> pkill called for sni, not for conntrack
+            with events_lock:
+                events.clear()
+            self.store.update_traffic_log({"sni_enabled": False})
+            collector.reconfigure()
+            with events_lock:
+                disable_sni_events = list(events)
+            self.assertTrue(
+                any(
+                    kind == "exec" and cid == "amnezia-awg2" and "^tcpdump -i " in payload
+                    for kind, cid, payload in disable_sni_events
+                )
+            )
+            self.assertFalse(
+                any(
+                    kind == "exec" and "^conntrack -E" in payload
+                    for kind, _cid, payload in disable_sni_events
+                )
+            )
+
+            # 2. Restart on SAME container -> only 1 pkill (before new worker spawn), none from stopping old worker
+            with events_lock:
+                events.clear()
+            collector.notify_amnezia_restarted("amnezia-awg2")
+            self.assertTrue(_wait_until(lambda: len(conntrack_spawns) == 2, timeout=3.0))
+            with events_lock:
+                same_restart_events = list(events)
+            same_pkill_indices = [
+                i
+                for i, (kind, cid, payload) in enumerate(same_restart_events)
+                if kind == "exec" and cid == "amnezia-awg2" and "^conntrack -E" in payload
+            ]
+            same_spawn_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(same_restart_events)
+                if kind == "spawn" and cid == "amnezia-awg2" and payload == "conntrack"
+            )
+            self.assertEqual(len(same_pkill_indices), 1)
+            self.assertLess(same_pkill_indices[0], same_spawn_idx)
+
+            # 3. Restart on DIFFERENT container -> old container cleaned AND new container cleaned before spawn
+            with events_lock:
+                events.clear()
+            collector.notify_amnezia_restarted("amnezia-awg-new")
+            self.assertTrue(_wait_until(lambda: len(conntrack_spawns) == 3, timeout=3.0))
+            with events_lock:
+                diff_restart_events = list(events)
+            self.assertTrue(
+                any(
+                    kind == "exec" and cid == "amnezia-awg2" and "^conntrack -E" in payload
+                    for kind, cid, payload in diff_restart_events
+                )
+            )
+            new_pkill_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(diff_restart_events)
+                if kind == "exec" and cid == "amnezia-awg-new" and "^conntrack -E" in payload
+            )
+            new_spawn_idx = next(
+                i
+                for i, (kind, cid, payload) in enumerate(diff_restart_events)
+                if kind == "spawn" and cid == "amnezia-awg-new" and payload == "conntrack"
+            )
+            self.assertLess(new_pkill_idx, new_spawn_idx)
+
+            # 4. stop() cleans up active worker container
+            with events_lock:
+                events.clear()
+        finally:
+            collector.stop()
+
+        with events_lock:
+            stop_events = list(events)
+        self.assertTrue(
+            any(
+                kind == "exec" and cid == "amnezia-awg-new" and "^conntrack -E" in payload
+                for kind, cid, payload in stop_events
+            )
+        )
+
+    def test_cleanup_container_worker_process_ignores_errors(self) -> None:
+        self.docker.exec_in_container.side_effect = RuntimeError("container stopped")
+        collector = TrafficLogCollector(self.store, self.docker, self.metrics_db)
+        collector._cleanup_container_worker_process("amnezia-awg2", "conntrack")
+        collector._cleanup_container_worker_process("", "conntrack")
+        collector._cleanup_container_worker_process("amnezia-awg2", "unknown")
+        self.assertEqual(self.docker.exec_in_container.call_count, 1)
+
+
+class TestStderrDrainAndCleanupHelpers(unittest.TestCase):
+    def test_stderr_drain_large_pipe_text_and_binary_no_deadlock(self) -> None:
+        for is_binary in (False, True):
+            with self.subTest(binary=is_binary):
+                r_fd, w_fd = os.pipe()
+                if is_binary:
+                    r_stream: Any = os.fdopen(r_fd, "rb")
+                    w_stream: Any = os.fdopen(w_fd, "wb")
+                else:
+                    r_stream = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
+                    w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
+
+                drain = _StderrDrain(
+                    r_stream,
+                    worker_name="conntrack" if not is_binary else "sni",
+                    max_buffer_bytes=512,
+                    warn_interval_seconds=60.0,
+                )
+                marker = "FINAL_STDERR_MARKER_98765"
+                write_errors: list[BaseException] = []
+
+                def writer() -> None:
+                    try:
+                        chunk_str = ("W" * 4095) + "\n"
+                        for _ in range(40):  # 160 KB (> 128 KB)
+                            w_stream.write(chunk_str.encode("utf-8") if is_binary else chunk_str)
+                        tail = f"last error:   {marker}\n"
+                        w_stream.write(tail.encode("utf-8") if is_binary else tail)
+                        w_stream.close()
+                    except BaseException as exc:  # pragma: no cover - diagnostic only
+                        write_errors.append(exc)
+
+                with mock.patch("mynet.traffic_log.logger.warning") as mock_warn:
+                    drain.start()
+                    writer_thread = threading.Thread(target=writer, daemon=True)
+                    writer_thread.start()
+                    try:
+                        writer_thread.join(timeout=5.0)
+                        self.assertFalse(writer_thread.is_alive(), "stderr writer deadlocked")
+                        self.assertEqual(write_errors, [])
+                        drain.join(timeout=2.0)
+                        self.assertLessEqual(len(drain._buffer), 512)
+                        snip = drain.snippet(300)
+                        self.assertLessEqual(len(snip), 300)
+                        self.assertTrue(snip.endswith(marker), msg=f"Unexpected snippet: {snip!r}")
+                        self.assertIn(f"last error: {marker}", snip)
+                        self.assertEqual(mock_warn.call_count, 1)
+                    finally:
+                        try:
+                            w_stream.close()
+                        except OSError:
+                            pass
+                        drain.join(timeout=1.0)
+                        try:
+                            r_stream.close()
+                        except OSError:
+                            pass
+
+    def test_stderr_drain_none_non_readable_and_rate_limit(self) -> None:
+        drain_none = _StderrDrain(None, worker_name="none")
+        drain_none.start()
+        drain_none.join(timeout=0.5)
+        self.assertEqual(drain_none.snippet(), "")
+
+        drain_bad = _StderrDrain(object(), worker_name="bad")
+        drain_bad.start()
+        drain_bad.join(timeout=0.5)
+        self.assertEqual(drain_bad.snippet(), "")
+
+        stream = _BlockingBinaryStream()
+        now_box = [100.0]
+
+        def _wait_steps(predicate: Any, steps: int = 150) -> bool:
+            for _ in range(steps):
+                if predicate():
+                    return True
+                time.sleep(0.02)
+            return bool(predicate())
+
+        with mock.patch("mynet.traffic_log.logger.warning") as mock_warn:
+            with mock.patch("mynet.traffic_log.time.monotonic", side_effect=lambda: now_box[0]):
+                drain = _StderrDrain(stream, worker_name="sni", warn_interval_seconds=60.0)
+                drain.start()
+                stream.push(b"first warning\n")
+                self.assertTrue(_wait_steps(lambda: mock_warn.call_count == 1))
+                now_box[0] = 110.0
+                stream.push(b"suppressed warning\n")
+                self.assertTrue(_wait_steps(lambda: "suppressed warning" in drain.snippet(5000)))
+                self.assertEqual(mock_warn.call_count, 1)
+                now_box[0] = 165.0
+                stream.push(b"third warning\n")
+                stream.close()
+                drain.join(timeout=2.0)
+                self.assertEqual(mock_warn.call_count, 2)
+                self.assertTrue(drain.snippet(300).endswith("third warning"))
+
+    def test_worker_pkill_pattern_matches_only_collector_processes(self) -> None:
+        ct_pat = _worker_pkill_pattern("conntrack")
+        dns_pat = _worker_pkill_pattern("dns")
+        sni_pat = _worker_pkill_pattern("sni", amz_iface="wg1")
+        self.assertIsNone(_worker_pkill_pattern("other"))
+        assert ct_pat is not None and dns_pat is not None and sni_pat is not None
+
+        self.assertTrue(ct_pat.startswith("^"))
+        self.assertTrue(dns_pat.startswith("^"))
+        self.assertTrue(sni_pat.startswith("^"))
+
+        self.assertIsNotNone(re.search(ct_pat, "conntrack -E -e NEW,DESTROY -o extended"))
+        self.assertIsNone(re.search(ct_pat, "sh -c pkill -TERM -f '^conntrack -E'"))
+
+        self.assertIsNotNone(re.search(dns_pat, f"tail -n 0 -F {TRAFFIC_LOG_DNS_LOG_PATH}"))
+        self.assertIsNone(re.search(dns_pat, "tail -f /dev/null"))
+        self.assertIsNone(re.search(dns_pat, "dnsmasq --no-daemon"))
+
+        self.assertIsNotNone(
+            re.search(sni_pat, f"tcpdump -i nflog:{TRAFFIC_LOG_NFLOG_GROUP} -U -s 1600 -w -")
+        )
+        self.assertIsNotNone(re.search(sni_pat, "tcpdump -i wg1 -U -s 1600 -w - (tcp dst port 443)"))
+        self.assertIsNone(re.search(sni_pat, "tcpdump -i awg0 -U -s 1600 -w -"))
+        self.assertIsNone(re.search(sni_pat, "amneziawg-go awg0"))
 
 
 if __name__ == "__main__":

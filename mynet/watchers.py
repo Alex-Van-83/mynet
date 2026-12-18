@@ -55,7 +55,7 @@ def _default_process_factory(cmd: Sequence[str]) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [str(part) for part in cmd],
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
